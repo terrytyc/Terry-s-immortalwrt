@@ -1,0 +1,44 @@
+name: Build the x86 toolchain and kernel
+
+on:
+  workflow_call:
+    outputs:
+      toolchain-id:
+        description: Prepared source tree, toolchain and kernel checkpoint
+        value: ${{ jobs.toolchain.outputs.artifact-id }}
+
+permissions:
+  contents: read
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      artifact-id: ${{ steps.save.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/runner-setup
+      - name: Resolve stable feeds and configure the firmware
+        run: |
+          bash scripts/prepare-source.sh "$SOURCE_DIR"
+          bash scripts/configure-firmware.sh "$SOURCE_DIR"
+      - name: Download sources and compile tools, cross-toolchain and kernel
+        run: |
+          make -C "$SOURCE_DIR" -j8 download
+          make -C "$SOURCE_DIR" -j"$(nproc)" prepare V=s
+      - name: Pack the prepared build tree
+        run: |
+          cd "$SOURCE_DIR"
+          printf '%s\n' "$SOURCE_DIR" "$GITHUB_SHA" "$GITHUB_RUN_ID" > .terry-build-origin
+          tar --format=posix --sparse --exclude=./logs -cf - . \
+            | zstd -T2 -3 -o "$RUNNER_TEMP/state.tar.zst"
+      - id: save
+        uses: ./.github/actions/save-state
+        with:
+          stage: toolchain

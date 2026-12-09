@@ -1,0 +1,22 @@
+name: Restore a build checkpoint
+description: Restore the producing job's archive at the original absolute build path
+inputs:
+  artifact-id:
+    description: Artifact ID returned by the producing job
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{ inputs.artifact-id }}
+        path: ${{ runner.temp }}/checkpoint
+        merge-multiple: true
+        digest-mismatch: error
+    - shell: bash
+      run: |
+        archive="$RUNNER_TEMP/checkpoint/state.tar.zst"
+        mkdir -p -- "$SOURCE_DIR"
+        tar --zstd -xf "$archive" -C "$SOURCE_DIR"
+        rm -- "$archive"
+        printf '%s\n' "$SOURCE_DIR" "$GITHUB_SHA" "$GITHUB_RUN_ID" | cmp - "$SOURCE_DIR/.terry-build-origin"

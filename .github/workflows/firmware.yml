@@ -1,0 +1,154 @@
+name: Assemble ImmortalWrt firmware
+
+on:
+  workflow_call:
+    inputs:
+      toolchain-id:
+        required: true
+        type: string
+      rust-id:
+        required: true
+        type: string
+    secrets:
+      PPPOE_PROVISIONING_SCRIPT:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/runner-setup
+
+      - name: Restore the toolchain and kernel
+        uses: ./.github/actions/restore-state
+        with:
+          artifact-id: ${{ inputs.toolchain-id }}
+
+      - name: Restore the Rust compiler and libraries
+        uses: ./.github/actions/restore-state
+        with:
+          artifact-id: ${{ inputs.rust-id }}
+
+      - name: Verify the restored Rust compiler
+        run: |
+          shopt -s nullglob
+          compilers=("$SOURCE_DIR"/staging_dir/target-*/host/bin/rustc)
+          if (( ${#compilers[@]} != 1 )) || [[ ! -x "${compilers[0]}" ]]; then
+            echo '::error::Expected one restored executable Rust compiler.'
+            exit 1
+          fi
+          rustc=${compilers[0]}
+          "$rustc" --version
+          target_libdir=$("$rustc" --print target-libdir --target x86_64-unknown-linux-musl)
+          std=("$target_libdir"/libstd-*.rlib)
+          if (( ${#std[@]} == 0 )); then
+            echo '::error::Restored Rust compiler is missing the x86_64 musl standard library.'
+            exit 1
+          fi
+
+      - name: Compile the firmware packages from source
+        run: |
+          df -h "$SOURCE_DIR"
+          shopt -s nullglob
+          target_stamps=("$SOURCE_DIR"/staging_dir/target-*/stamp)
+          (( ${#target_stamps[@]} == 1 ))
+          # Build world's package prerequisite, including its cleanup and completion stamp.
+          make -C "$SOURCE_DIR" -j"$(nproc)" "${target_stamps[0]}/.package_compile" V=s
+
+      - name: Add the private PPPoE provisioning file
+        env:
+          PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
+        run: |
+          if [[ -z "$PPPOE_PROVISIONING_SCRIPT" ]]; then
+            echo '::error::Set the PPPOE_PROVISIONING_SCRIPT Actions secret to the private provisioning script.'
+            exit 1
+          fi
+          umask 077
+          path="$SOURCE_DIR/files/etc/uci-defaults/99-terry-pppoe-local"
+          mkdir -p "$(dirname "$path")"
+          printf '%s\n' "$PPPOE_PROVISIONING_SCRIPT" > "$path"
+          if ! sh -n "$path" >/dev/null 2>&1; then
+            echo '::error::The PPPoE provisioning script is not valid shell syntax.'
+            exit 1
+          fi
+
+      - name: Assemble the firmware from the compiled packages
+        run: |
+          df -h "$SOURCE_DIR"
+          # Run the remaining world targets in order, without scheduling package/compile again.
+          for goal in package/install target/install package/index json_overview_image_info checksum; do
+            make -C "$SOURCE_DIR" -j"$(nproc)" "$goal" V=s
+          done
+
+      - name: Validate and collect the firmware
+        run: |
+          cd "$SOURCE_DIR/bin/targets/x86/64"
+          shopt -s nullglob
+          images=(*-ext4-combined-efi.img.gz)
+          manifests=(*.manifest)
+          if (( ${#images[@]} != 1 || ${#manifests[@]} != 1 )); then
+            echo '::error::Expected one compressed ext4 UEFI image and its package manifest.'
+            exit 1
+          fi
+          image=${images[0]}
+          # A signed image can have an OpenWrt metadata trailer after the gzip stream.
+          status=0
+          gzip -tq -- "$image" || status=$?
+          (( status == 0 || status == 2 ))
+          python3 - "$image" <<'PY'
+          import gzip
+          import struct
+          import sys
+
+          sector = 512
+          with gzip.open(sys.argv[1], 'rb') as image:
+              image.seek(sector)
+              header = image.read(sector)
+              if header[:8] != b'EFI PART':
+                  raise SystemExit('UEFI image does not contain a GPT header')
+              table, count, entry_size = struct.unpack_from('<QII', header, 72)
+              if count < 2 or entry_size < 128:
+                  raise SystemExit('UEFI image has an invalid partition table')
+              image.seek(table * sector)
+              boot_start, boot_end = struct.unpack_from('<QQ', image.read(entry_size), 32)
+              root_start, root_end = struct.unpack_from('<QQ', image.read(entry_size), 32)
+              for name, start, end, mib in [('boot', boot_start, boot_end, 500), ('root', root_start, root_end, 8192)]:
+                  if (end - start + 1) * sector != mib * 1024**2:
+                      raise SystemExit(f'Unexpected {name} partition size')
+              image.seek(root_start * sector + 1024 + 56)
+              if image.read(2) != b'\x53\xef':
+                  raise SystemExit('Root partition does not contain an ext filesystem')
+          print('Verified GPT, 500 MiB boot, 8192 MiB root and the ext superblock')
+          PY
+          artifact="$RUNNER_TEMP/firmware-artifact"
+          mkdir -m 700 -- "$artifact"
+          sha256sum -- "$image" > "$artifact/SHA256SUMS"
+          mv -- "$image" "$artifact/"
+          cp -- "${manifests[0]}" "$artifact/"
+          {
+            printf '### Firmware verified\n\n```text\n'
+            cat "$artifact/SHA256SUMS"
+            printf '\nSelected package versions:\n'
+            awk '$1 ~ /^(apk-openssl|dnsmasq-full|adguardhome|luci-app-adguardhome|luci-app-passwall|luci-app-oaf|luci-app-onliner|luci-app-pushbot|sing-box|xray-core)$/ { print }' "${manifests[0]}"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the private firmware artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: immortalwrt-x86-64-uefi-${{ github.run_number }}${{ github.run_attempt != 1 && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/firmware-artifact/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

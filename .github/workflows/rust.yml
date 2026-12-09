@@ -1,0 +1,61 @@
+name: Build the Rust toolchain
+
+on:
+  workflow_call:
+    inputs:
+      toolchain-id:
+        required: true
+        type: string
+    outputs:
+      rust-id:
+        value: ${{ jobs.rust.outputs.artifact-id }}
+
+permissions:
+  contents: read
+
+jobs:
+  llvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      artifact-id: ${{ steps.save.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/runner-setup
+      - uses: ./.github/actions/restore-state
+        with:
+          artifact-id: ${{ inputs.toolchain-id }}
+      - name: Compile the bundled LLVM
+        run: bash scripts/build-rust-stage.sh llvm
+      - uses: ./.github/actions/save-state
+        id: save
+        with:
+          stage: llvm
+
+  rust:
+    needs: llvm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      artifact-id: ${{ steps.save.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/runner-setup
+      - uses: ./.github/actions/restore-state
+        with:
+          artifact-id: ${{ inputs.toolchain-id }}
+      - name: Configure Rust before restoring LLVM
+        run: bash scripts/build-rust-stage.sh configure
+      - uses: ./.github/actions/restore-state
+        with:
+          artifact-id: ${{ needs.llvm.outputs.artifact-id }}
+      - name: Compile and install the Rust toolchain
+        run: bash scripts/build-rust-stage.sh rust
+      - uses: ./.github/actions/save-state
+        id: save
+        with:
+          stage: rust

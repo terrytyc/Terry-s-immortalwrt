@@ -27,6 +27,15 @@ IPv4 启用 Full Cone NAT，`packet_steering` 为 `2`，软件和硬件流量卸
 
 ## 编译固件
 
-在仓库的 Actions 页面手动运行编译工作流。标准 Ubuntu Runner 会先清理可用空间并检查构建环境，然后从源码编译 x86/64 UEFI ext4 固件。编译使用官方 ImmortalWrt 25.12.2 固件基线、对应稳定 APK 源的官方软件包源码及指定的独立上游项目。
+在仓库 **Actions → Build ImmortalWrt → Run workflow** 选择 `main`，一次启动全部阶段。每个阶段使用独立的标准 Ubuntu Runner，先清理磁盘，并检查至少有 25 GiB 可用空间。
 
-启动分区为 500 MiB，根分区为 8 GiB，`/tmp` 沿用系统按内存计算的 tmpfs 默认值。系统发行描述追加 `by Terry`。编译成功后，在该次运行的 Artifacts 中下载固件、校验文件和软件包清单。
+| 阶段 | 编译内容 | 传给下一阶段的内容 |
+| --- | --- | --- |
+| 工具链与内核 | 按官方 ImmortalWrt 25.12.2 和稳定 APK 源解析软件包，下载源码，编译主机工具、交叉工具链和 x86/64 内核 | 准备好的源码和构建目录 |
+| LLVM | 从 Rust 发布源码编译 x86 后端 | 已安装的 LLVM 和编译完成标记 |
+| Rust | 使用上述 LLVM 编译 Rust 编译器、Cargo 和 musl 标准库 | 已安装的 Rust 工具链和 OpenWrt 构建标记 |
+| 软件包与固件 | 从源码编译选中的软件包，从 Actions Secret 注入拨号配置，再组装并校验 UEFI ext4 镜像 | 固件、SHA-256 校验文件和软件包清单 |
+
+中间产物名称以 `checkpoint-` 开头，在私有仓库中保留 1 天。有效期内可在原运行页选择 **Re-run failed jobs**，继续使用已成功阶段的产物。若所需产物已过期，重新运行整个流程。最终固件产物名为 `immortalwrt-x86-64-uefi-<运行编号>`，保留 7 天。重跑生成的固件会追加 `-attempt-<尝试编号>`。
+
+启动分区为 500 MiB，根分区为 8 GiB，`/tmp` 沿用系统按内存计算的 tmpfs 默认值。系统发行描述追加 `by Terry`。编译成功后，可在该次运行的 **Artifacts** 中下载固件。
