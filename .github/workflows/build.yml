@@ -2,13 +2,23 @@ name: Build ImmortalWrt
 
 on:
   workflow_dispatch:
+    inputs:
+      reuse-toolchain-run-id:
+        description: Optional completed main run ID with a reusable toolchain checkpoint
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   toolchain:
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/toolchain.yml
+    with:
+      reuse-toolchain-run-id: ${{ inputs.reuse-toolchain-run-id }}
 
   rust:
     needs: toolchain

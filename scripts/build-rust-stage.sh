@@ -30,6 +30,19 @@ archive="${RUNNER_TEMP:?Set RUNNER_TEMP to the archive staging directory}/state.
 
 if [[ "$stage" == llvm ]]; then
     (
+        # This standalone bootstrap needs the same tools that OpenWrt exports to package builds.
+        target_dirs=("$SOURCE_DIR"/staging_dir/target-*)
+        cross_bins=("$SOURCE_DIR"/staging_dir/toolchain-*/bin)
+        if (( ${#target_dirs[@]} != 1 || ${#cross_bins[@]} != 1 )); then
+            printf 'Expected one restored target sysroot and cross-toolchain.\n' >&2
+            exit 1
+        fi
+        export STAGING_DIR="${target_dirs[0]}"
+        export STAGING_DIR_HOST="$SOURCE_DIR/staging_dir/host"
+        export STAGING_DIR_HOSTPKG="$SOURCE_DIR/staging_dir/hostpkg"
+        export PATH="$STAGING_DIR/host/bin:$STAGING_DIR_HOSTPKG/bin:${cross_bins[0]}:$STAGING_DIR_HOST/bin:$PATH"
+        x86_64-openwrt-linux-musl-gcc --version
+        x86_64-openwrt-linux-musl-g++ --version
         cd -- "$rust_dir"
         CARGO_HOME="$SOURCE_DIR/dl/cargo" python3 x.py --ci false \
             --build-dir "$PWD/build" build src/llvm-project
