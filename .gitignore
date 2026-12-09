@@ -8,6 +8,8 @@
 /logs/
 
 # Local secrets and editor files
+id_rsa
+id_rsa.*
 .env
 .env.*
 !.env.example
