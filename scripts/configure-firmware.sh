@@ -6,6 +6,12 @@ cd -- "${1:?Usage: configure-firmware.sh SOURCE-DIR}"
 test -f include/toplevel.mk
 test -f feeds/luci/luci.mk
 
+# Rust's matching LLVM CI archive can expire. Build the bundled LLVM for x86 instead.
+rust_recipe=feeds/packages/lang/rust/Makefile
+if grep -Fq -- '--set=llvm.download-ci-llvm=true' "$rust_recipe"; then
+    sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false --set=llvm.targets=X86 --set=llvm.link-jobs=1/' "$rust_recipe"
+fi
+
 custom_packages="$PWD/package/terry"
 mkdir -p -- "$custom_packages"
 scratch=$(mktemp -d)
