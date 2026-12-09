@@ -10,6 +10,7 @@
 # Local secrets and editor files
 id_rsa
 id_rsa.*
+/files/etc/uci-defaults/99-terry-pppoe-local*
 .env
 .env.*
 !.env.example
