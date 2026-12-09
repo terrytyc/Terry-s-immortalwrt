@@ -7,6 +7,10 @@ on:
         description: Optional completed main run ID with a reusable toolchain checkpoint
         required: false
         type: string
+      reuse-rust-run-id:
+        description: Optional main run ID to reuse both toolchains, taking precedence over the base-only input
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -18,13 +22,18 @@ jobs:
       contents: read
     uses: ./.github/workflows/toolchain.yml
     with:
-      reuse-toolchain-run-id: ${{ inputs.reuse-toolchain-run-id }}
+      reuse-toolchain-run-id: ${{ inputs.reuse-rust-run-id || inputs.reuse-toolchain-run-id }}
 
   rust:
     needs: toolchain
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/rust.yml
     with:
       toolchain-id: ${{ needs.toolchain.outputs.toolchain-id }}
+      reuse-rust-run-id: ${{ inputs.reuse-rust-run-id }}
+      prior-toolchain-attempt: ${{ needs.toolchain.outputs.prior-toolchain-attempt }}
 
   firmware:
     needs: [toolchain, rust]

@@ -10,6 +10,9 @@ on:
       toolchain-id:
         description: Prepared source tree, toolchain and kernel checkpoint
         value: ${{ jobs.toolchain.outputs.artifact-id }}
+      prior-toolchain-attempt:
+        description: Producing attempt of the imported base toolchain, when reused
+        value: ${{ jobs.toolchain.outputs.prior-toolchain-attempt }}
 
 permissions:
   actions: read
@@ -24,6 +27,7 @@ jobs:
         shell: bash
     outputs:
       artifact-id: ${{ steps.save.outputs.artifact-id }}
+      prior-toolchain-attempt: ${{ steps.checkpoint.outputs.attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

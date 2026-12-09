@@ -66,6 +66,9 @@ jobs:
           # Build world's package prerequisite, including its cleanup and completion stamp.
           make -C "$SOURCE_DIR" -j"$(nproc)" "${target_stamps[0]}/.package_compile" V=s
 
+      - name: Prepare sparse firmware image assembly
+        run: bash scripts/prepare-image-space.sh "$SOURCE_DIR"
+
       - name: Add the private PPPoE provisioning file
         env:
           PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
@@ -85,7 +88,14 @@ jobs:
 
       - name: Assemble the firmware from the compiled packages
         run: |
+          available=$(df -B1 --output=avail "$SOURCE_DIR" | tail -1)
+          printf 'Image assembly started with %s MiB free.\n\n' \
+            "$((available / 1024 / 1024))" >> "$GITHUB_STEP_SUMMARY"
           df -h "$SOURCE_DIR"
+          if (( available < 2 * 1024 * 1024 * 1024 )); then
+            echo '::error::Less than 2 GiB remains for package installation and sparse image assembly.'
+            exit 1
+          fi
           # Run the remaining world targets in order, without scheduling package/compile again.
           for goal in package/install target/install package/index json_overview_image_info checksum; do
             make -C "$SOURCE_DIR" -j"$(nproc)" "$goal" V=s

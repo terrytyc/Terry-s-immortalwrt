@@ -6,6 +6,12 @@ on:
       toolchain-id:
         required: true
         type: string
+      reuse-rust-run-id:
+        required: false
+        type: string
+      prior-toolchain-attempt:
+        required: false
+        type: string
     outputs:
       rust-id:
         value: ${{ jobs.rust.outputs.artifact-id }}
@@ -15,6 +21,7 @@ permissions:
 
 jobs:
   llvm:
+    if: inputs.reuse-rust-run-id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     outputs:
@@ -36,6 +43,10 @@ jobs:
 
   rust:
     needs: llvm
+    if: ${{ !cancelled() && (inputs.reuse-rust-run-id != '' || needs.llvm.result == 'success') }}
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     outputs:
@@ -43,18 +54,63 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: ${{ inputs.reuse-rust-run-id != '' && '0' || '1' }}
           persist-credentials: false
       - uses: ./.github/actions/runner-setup
       - uses: ./.github/actions/restore-state
+        if: inputs.reuse-rust-run-id == ''
         with:
           artifact-id: ${{ inputs.toolchain-id }}
       - name: Configure Rust before restoring LLVM
+        if: inputs.reuse-rust-run-id == ''
         run: bash scripts/build-rust-stage.sh configure
       - uses: ./.github/actions/restore-state
+        if: inputs.reuse-rust-run-id == ''
         with:
           artifact-id: ${{ needs.llvm.outputs.artifact-id }}
       - name: Compile and install the Rust toolchain
+        if: inputs.reuse-rust-run-id == ''
         run: bash scripts/build-rust-stage.sh rust
+      - name: Verify the prior main Rust checkpoint
+        id: checkpoint
+        if: inputs.reuse-rust-run-id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR_RUN_ID: ${{ inputs.reuse-rust-run-id }}
+          PRIOR_TOOLCHAIN_ATTEMPT: ${{ inputs.prior-toolchain-attempt }}
+        run: bash scripts/resolve-toolchain-checkpoint.sh rust
+      - name: Download the verified prior Rust checkpoint
+        if: inputs.reuse-rust-run-id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.checkpoint.outputs.run-id }}
+          artifact-ids: ${{ steps.checkpoint.outputs.artifact-id }}
+          path: ${{ runner.temp }}/prior-rust
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Restore and rebind the verified prior Rust checkpoint
+        if: inputs.reuse-rust-run-id != ''
+        env:
+          PRIOR_RUN_ID: ${{ steps.checkpoint.outputs.run-id }}
+          PRIOR_SHA: ${{ steps.checkpoint.outputs.sha }}
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/prior-rust/state.tar.zst"
+          members="$RUNNER_TEMP/prior-rust/members"
+          mkdir -p -- "$(dirname "$SOURCE_DIR")"
+          mkdir -- "$SOURCE_DIR"
+          tar --zstd --quoting-style=literal -tf "$archive" > "$members"
+          tar --zstd -xf "$archive" -C "$SOURCE_DIR"
+          cd "$SOURCE_DIR"
+          printf '%s\n' "$SOURCE_DIR" "$PRIOR_SHA" "$PRIOR_RUN_ID" | cmp - .terry-build-origin
+          test -f staging_dir/hostpkg/stamp/.rust_installed
+          rm -- "$archive"
+          printf '%s\n' "$SOURCE_DIR" "$GITHUB_SHA" "$GITHUB_RUN_ID" > .terry-build-origin
+          # Keep the delta's exact members so it does not write metadata for base build directories.
+          tar --format=posix --no-recursion --verbatim-files-from -cf - -T "$members" \
+            | zstd -T2 -3 -o "$RUNNER_TEMP/state.tar.zst"
       - uses: ./.github/actions/save-state
         id: save
         with:
