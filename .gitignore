@@ -1,0 +1,19 @@
+# Downloaded source and build outputs
+/immortalwrt/
+/dl/
+/bin/
+/build_dir/
+/staging_dir/
+/tmp/
+/logs/
+
+# Local secrets and editor files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
