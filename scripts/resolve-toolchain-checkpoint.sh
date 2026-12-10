@@ -26,8 +26,7 @@ run=$(gh api "$endpoint")
 prior_sha=$(jq -er --arg repo "$GITHUB_REPOSITORY_ID" --arg id "$PRIOR_RUN_ID" '
   select((.id | tostring) == $id and (.repository.id | tostring) == $repo
     and (.head_repository.id | tostring) == $repo and .event == "workflow_dispatch"
-    and .head_branch == "main" and .status == "completed"
-    and (.path | split("@")[0]) == ".github/workflows/build.yml")
+    and .head_branch == "main" and .status == "completed")
   | .head_sha | select(test("^[a-f0-9]{40}$"))' <<< "$run") \
   || reject 'The prior run must be a completed manual build from main in this repository.'
 git merge-base --is-ancestor "$prior_sha" "$GITHUB_SHA" \
@@ -36,8 +35,20 @@ git merge-base --is-ancestor "$prior_sha" "$GITHUB_SHA" \
 allowed_changes=(
   ':(exclude,literal).github/workflows/firmware.yml'
   ':(exclude,literal)scripts/prepare-image-space.sh'
+  ':(exclude,literal)scripts/collect-firmware.sh'
   ':(exclude,literal)README.md'
 )
+one_click=false
+case "$(jq -er '.path' <<< "$run")" in
+  .github/workflows/build.yml) ;;
+  .github/workflows/build-router.yml)
+    one_click=true
+    producer="build / $producer"
+    # The producer checks below require a fresh compile. It did not run this resolver.
+    allowed_changes+=(':(exclude,literal)scripts/resolve-toolchain-checkpoint.sh')
+    ;;
+  *) reject 'Unrecognized checkpoint workflow.' ;;
+esac
 if [[ "$stage" == toolchain ]]; then
   allowed_changes+=(
     ':(exclude,literal).github/workflows/rust.yml'
@@ -85,12 +96,23 @@ artifact=$(gh api --paginate --slurp "$endpoint/artifacts?per_page=100" \
 attempt=$(jq -r '.attempt' <<< "$artifact")
 artifact_id=$(jq -r '.id' <<< "$artifact")
 gh api "$endpoint/attempts/$attempt/jobs?per_page=100" \
-  | jq -e --arg sha "$prior_sha" --arg producer "$producer" --arg stage "$stage" '
-      any(.jobs[]; .name == $producer and .head_sha == $sha
-        and .conclusion == "success"
-        and any(.steps[]?; .name == "Run ./.github/actions/save-state" and .conclusion == "success")
-        and ($stage != "rust" or any(.steps[]?; .conclusion == "success"
-          and (.name == "Compile and install the Rust toolchain" or .name == "Restore and rebind the verified prior Rust checkpoint"))))' >/dev/null \
+  | jq -e --arg sha "$prior_sha" --arg producer "$producer" --arg stage "$stage" \
+      --arg id "$PRIOR_RUN_ID" --argjson attempt "$attempt" --argjson one_click "$one_click" '
+      def step($name; $conclusion): any(.steps[]?; .name == $name and .conclusion == $conclusion);
+      any(.jobs[]; .name == $producer and .head_sha == $sha and .head_branch == "main"
+        and (.run_id | tostring) == $id and .run_attempt == $attempt and .conclusion == "success"
+        and step("Run ./.github/actions/save-state"; "success")
+        and (if $one_click and $stage == "toolchain" then
+               step("Resolve stable feeds and configure the firmware"; "success")
+               and step("Download sources and compile tools, cross-toolchain and kernel"; "success")
+               and step("Restore and check the prior toolchain build tree"; "skipped")
+             elif $one_click then
+               step("Compile and install the Rust toolchain"; "success")
+               and step("Restore and rebind the verified prior Rust checkpoint"; "skipped")
+             else
+               $stage != "rust" or step("Compile and install the Rust toolchain"; "success")
+               or step("Restore and rebind the verified prior Rust checkpoint"; "success")
+             end))' >/dev/null \
   || reject "The checkpoint must come from a successful $stage job and upload step."
 printf 'run-id=%s\nsha=%s\nartifact-id=%s\nattempt=%s\n' \
   "$PRIOR_RUN_ID" "$prior_sha" "$artifact_id" "$attempt" >> "$GITHUB_OUTPUT"
