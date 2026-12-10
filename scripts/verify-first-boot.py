@@ -49,17 +49,22 @@ def boot(disk, release, ports, temp, expected):
                     "&& printf '\\n%s%s\\n' TERRY_ MEDIA_OK")
         vm.expect_exact("TERRY_MEDIA_OK", timeout=30)
         stage = "first-boot network and package checks"
-        vm.sendline(f"(sh /tmp/terry-check {ports} {release} {int(expected is not None)} "
-                    ">/tmp/terry-results 2>/dev/null; echo $? >/tmp/terry-status) &")
-        for _ in range(36):
-            vm.sendline("test ! -s /tmp/terry-status || { cat /tmp/terry-results; "
-                        "printf '\\n%s%s %s\\n' TERRY_ DONE \"$(cat /tmp/terry-status)\"; }")
-            if vm.expect([r"(?m)^TERRY_DONE ([0-9]+)\r?$", pexpect.TIMEOUT], timeout=5) == 0:
+        # Run in the foreground; the guest reports completion without another serial command.
+        for _ in range(3):
+            vm.sendline(f"sh /tmp/terry-check {ports} {release} {int(expected is not None)} 2>/dev/null")
+            if vm.expect([r"(?m)^TERRY_START\r*$", pexpect.TIMEOUT], timeout=10) == 0:
                 break
         else:
-            raise SystemExit(f"{ports}-port guest did not complete its first-boot checks")
+            raise SystemExit(f"{ports}-port guest did not acknowledge the first-boot checks")
+        # Service readiness and two LuCI attempts can legitimately take over 180 seconds.
+        result = vm.expect([r"(?m)^TERRY_DONE ([01])\r*$", pexpect.TIMEOUT], timeout=360)
+        output = vm.before
+        if result:
+            checks = re.findall(r"(?m)^TERRY_CHECK ([a-z0-9-]{1,48})\r*$", output)
+            last = checks[-1] if checks else "startup"
+            raise SystemExit(f"{ports}-port guest timed out during check {last}")
         if vm.match.group(1) != "0":
-            failed = re.findall(r"(?m)^TERRY_FAIL ([a-z0-9-]+)\r*$", vm.before)
+            failed = re.findall(r"(?m)^TERRY_FAIL ([a-z0-9-]{1,48})\r*$", output)
             raise SystemExit(f"{ports}-port guest failed: " + ", ".join(failed))
         print(f"PASS {ports}-port UEFI first boot and factory settings", flush=True)
     except (pexpect.EOF, pexpect.TIMEOUT):

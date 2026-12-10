@@ -1,10 +1,14 @@
 #!/bin/sh
+# Serial retries may enqueue the same command twice on a slow guest.
+mkdir /tmp/terry-check-started 2>/dev/null || exit 1
+printf '\nTERRY_START\n'
 ports=$1
 release=$2
 failed=0
 check() {
     name=$1
     shift
+    printf '\nTERRY_CHECK %s\n' "$name"
     if "$@" >/dev/null 2>&1; then return; fi
     printf '\nTERRY_FAIL %s\n' "$name"
     failed=1
@@ -59,8 +63,9 @@ luci_empty_login() {
     [ "$code" = 200 ]
 }
 # netifd, the firewall and dnsmasq start asynchronously after UCI defaults have run.
+printf '\nTERRY_CHECK service-startup\n'
 for i in $(seq 1 90); do
-    if [ -d /sys/class/net/br-lan/brif ] && pidof dnsmasq >/dev/null && pidof uhttpd >/dev/null && nft list table inet fw4 >/dev/null 2>&1; then break; fi
+    if [ ! -e /etc/.terry-network-pending ] && [ -d /sys/class/net/br-lan/brif ] && pidof dnsmasq >/dev/null && pidof uhttpd >/dev/null && nft list table inet fw4 >/dev/null 2>&1; then break; fi
     sleep 1
 done
 check uefi test -d /sys/firmware/efi
@@ -119,10 +124,12 @@ check firewall nft list table inet fw4
 check luci pidof uhttpd
 check root-password-empty awk -F: '$1=="root" {found++; empty=($2=="")} END {exit !(found==1 && empty)}' /etc/shadow
 umask 077
+printf '\nTERRY_CHECK luci-empty-login\n'
 if ! luci_empty_login >/dev/null 2>&1; then
     sleep 2
     check luci-empty-login luci_empty_login
 fi
 rm -f /tmp/terry-luci-cookies
 check tmpfs awk '$2=="/tmp" && $3=="tmpfs" {found=1} END {exit !found}' /proc/mounts
+printf '\nTERRY_DONE %s\n' "$failed"
 exit "$failed"
