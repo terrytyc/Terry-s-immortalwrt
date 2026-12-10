@@ -14,7 +14,9 @@ cp "$project/scripts/checkpoint-key.sh" scripts/
 printf 'CONFIG_TARGET_x86=y\n' > configs/x86-64.config
 cp configs/x86-64.config source/.config
 printf 'test repo v1\n' > source/.terry-source-versions
-git add scripts configs
+overlay=files/etc/uci-defaults/zz-terry-network-defaults
+echo original > "$overlay"
+git add scripts configs "$overlay"
 git commit -qm initial
 key() { "$BASH" scripts/checkpoint-key.sh "$fixture/source"; }
 
@@ -38,10 +40,14 @@ git add configs/x86-64.config
 git commit -qm seed
 [[ $(key) != "$initial" ]]
 with_seed=$(key)
-printf 'network defaults\n' > files/etc/uci-defaults/zz-terry-network-defaults
-git add files/etc/uci-defaults/zz-terry-network-defaults
-git commit -qm overlay
+echo updated > "$overlay"
+git add "$overlay"
+git commit -qm runtime-policy
+[[ $(key) == "$with_seed" ]]
+echo other > "$overlay-extra"
+git add "$overlay-extra"
+git commit -qm other-overlay
 [[ $(key) != "$with_seed" ]]
 rm source/.config
 if key >/dev/null 2>&1; then exit 1; fi
-echo 'Checkpoint key tracks sources, configuration and runner; delivery changes and local credentials preserve it.'
+echo 'Sources, configuration, runner and other overlays affect the key; delivery, local credentials and the refreshed network policy preserve it.'

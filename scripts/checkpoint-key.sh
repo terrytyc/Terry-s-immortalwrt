@@ -15,6 +15,12 @@ inputs=(
 )
 {
     printf 'checkpoint-v1\0%s\0%s\0%s\0%s\0' "${RUNNER_OS:-}" "${RUNNER_ARCH:-}" "${ImageOS:-}" "${ImageVersion:-}"
-    git -C "$project" ls-tree --full-tree -rz HEAD -- "${inputs[@]}" || exit 1
+    # This first-boot file is refreshed from the new tree on every restore.
+    git -C "$project" ls-tree --full-tree -rz HEAD -- "${inputs[@]}" |
+        while IFS= read -r -d '' entry; do
+            if [[ ${entry#*$'\t'} != files/etc/uci-defaults/zz-terry-network-defaults ]]; then
+                printf '%s\0' "$entry"
+            fi
+        done || exit 1
     b2sum -l 256 -- .config .terry-source-versions
 } | b2sum -l 256 | cut -d ' ' -f 1

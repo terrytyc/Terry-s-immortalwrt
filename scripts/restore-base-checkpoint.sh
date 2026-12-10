@@ -29,6 +29,12 @@ compilers=("$tree"/staging_dir/toolchain-*/bin/x86_64-openwrt-linux-musl-gcc)
 (( ${#compilers[@]} == 1 ))
 "${compilers[0]}" --version >/dev/null
 
+# The first-boot network policy is applied at image assembly, after the cached build stages.
+overlay=files/etc/uci-defaults/zz-terry-network-defaults
+[[ -f "$SOURCE_DIR/$overlay" && ! -L "$SOURCE_DIR/$overlay" ]]
+[[ $(realpath -m -- "$tree/$overlay") == "$(realpath -- "$tree")/$overlay" ]]
+install -D -T -m 0644 -- "$SOURCE_DIR/$overlay" "$tree/$overlay"
+
 # Swap only after all checks pass, on the same filesystem and at the original build path.
 mv -- "$SOURCE_DIR" "$work/fresh"
 if ! mv -- "$tree" "$SOURCE_DIR"; then

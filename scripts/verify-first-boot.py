@@ -87,5 +87,5 @@ if __name__ == "__main__":
             # Compare inside the isolated guest; only named pass/fail checks cross the console.
             script += b"\n# TERRY_EXPECTED " + expected.encode("ascii") + b"\n"
         (Path(name) / "checks.raw").write_bytes(script + b"\n" * (-len(script) % 512))
-        for ports in (2, 4):
+        for ports in (1, 2, 4):
             boot(disk, release, ports, Path(name), expected)

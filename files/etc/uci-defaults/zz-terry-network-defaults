@@ -37,10 +37,14 @@ done
 uci -q add_list 'dhcp.@dnsmasq[0].interface=lan' || exit 1
 
 for setting in \
+	"$lan_bridge.igmp_snooping=1" \
+	"$lan_bridge.stp=0" \
+	"$lan_bridge.bridge_empty=1" \
 	"$lan_bridge.ipv6=0" \
 	network.terry_eth0=device \
 	network.terry_eth0.name=eth0 \
 	network.terry_eth0.ipv6=0 \
+	network.lan.force_link=1 \
 	network.lan.delegate=0 \
 	network.wan.ipv6=0 \
 	network.wan.delegate=0 \

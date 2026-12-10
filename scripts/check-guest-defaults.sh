@@ -10,9 +10,28 @@ check() {
     failed=1
 }
 eq() { [ "$(uci -q get "$1")" = "$2" ]; }
+lan_bridge_section() {
+    local i=0 section
+    while eq "network.@device[$i]" device; do
+        section="network.@device[$i]"
+        if eq "$section.name" br-lan && eq "$section.type" bridge; then
+            printf '%s\n' "$section"
+            return
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
 bridge_ports() {
+    local i port
+    [ -d /sys/class/net/eth0 ] && [ -d /sys/class/net/br-lan/brif ] || return 1
     set -- /sys/class/net/eth[0-9]*; [ "$#" -eq "$ports" ] || return 1
-    set -- /sys/class/net/br-lan/brif/*; [ "$#" -eq "$((ports - 1))" ] || return 1
+    set -- /sys/class/net/br-lan/brif/*
+    [ -e "$1" ] || shift
+    [ "$#" -eq "$((ports - 1))" ] || return 1
+    set -- $(uci -q get "$lan_bridge.ports")
+    [ "$#" -eq "$((ports - 1))" ] || return 1
+    for port do [ -d "/sys/class/net/br-lan/brif/$port" ] || return 1; done
     i=1
     while [ "$i" -lt "$ports" ]; do
         [ -e "/sys/class/net/br-lan/brif/eth$i" ] || return 1
@@ -48,6 +67,16 @@ check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
 check official-stable-apk official_feeds
 check initial-network-applied test ! -e /etc/.terry-network-pending
+lan_bridge=$(lan_bridge_section)
+check lan-bridge test -n "$lan_bridge"
+check lan-device eq network.lan.device br-lan
+check lan-protocol eq network.lan.proto static
+check lan-force-link eq network.lan.force_link 1
+check lan-bridge-empty eq "$lan_bridge.bridge_empty" 1
+check lan-igmp-snooping eq "$lan_bridge.igmp_snooping" 1
+check lan-stp eq "$lan_bridge.stp" 0
+check lan-kernel-igmp-snooping grep -qx 1 /sys/class/net/br-lan/bridge/multicast_snooping
+check lan-kernel-stp grep -qx 0 /sys/class/net/br-lan/bridge/stp_state
 check lan-members bridge_ports
 check lan-address sh -c "ip -4 addr show br-lan | grep -q 'inet 192\\.168\\.1\\.254/24'"
 check wan-port eq network.wan.device eth0

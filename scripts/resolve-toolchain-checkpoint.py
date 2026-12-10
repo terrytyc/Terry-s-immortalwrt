@@ -11,10 +11,8 @@ from pathlib import Path
 
 LEGACY_BUILD = "dc6781db8b9258e31ab1e6746cd7c748225a7755"
 LEGACY_SOURCES = "e3254ded5bc84e27c6023ca7503b0af567213dc6c5de8fbe385ae70bfd52a7ec"
-LEGACY_RECIPES = {
-    "f61acc54a6e0771e3566bc2fd71ad10337789e8b1f47887e65e3fcfbbf56c27e",  # initial migration
-    "61abf49f867c29124615f6e0d6e64b1364cc08c0b4957fca099cee04f49f4291",  # read-only tree cleanup
-}
+# This audited reader replaces the archived first-boot network script before use.
+LEGACY_RECIPE = "ec0c264ad1ba09d74a186fa4622a10650b6b07a2da4eacf831b16d7ca32067e3"
 WORKFLOW_PREFIX = {".github/workflows/build.yml": "", ".github/workflows/build-router.yml": "build / "}
 NAME = re.compile(r"checkpoint-(toolchain|llvm|rust)-([1-9]\d*)-([1-9]\d*)(?:-([a-f0-9]{64}))?")
 
@@ -38,7 +36,7 @@ def audited_legacy_recipe(current):
                                        ".github/actions/save-state", ".github/actions/restore-state",
                                        "scripts/checkpoint-key.sh", "scripts/rebind-checkpoint.sh",
                                        "scripts/restore-base-checkpoint.sh"])
-    return hashlib.sha256(entries).hexdigest() in LEGACY_RECIPES
+    return hashlib.sha256(entries).hexdigest() == LEGACY_RECIPE
 
 
 @lru_cache(maxsize=None)
@@ -50,7 +48,8 @@ def compatible_revision(prior, current, legacy):
     # Only the audited, originally cold-built revision can migrate unkeyed archives.
     if prior != LEGACY_BUILD or not git_ok("diff", "--quiet", prior, current, "--", "configs", "files",
                                           ".github/actions/runner-setup", "scripts/build-rust-stage.sh",
-                                          "scripts/prepare-source.sh", "scripts/configure-firmware.sh"):
+                                          "scripts/prepare-source.sh", "scripts/configure-firmware.sh",
+                                          ":(exclude)files/etc/uci-defaults/zz-terry-network-defaults"):
         return False
     return audited_legacy_recipe(current)
 
