@@ -6,6 +6,8 @@ link=terryaclink
 state=/run/terry-fw-validation
 case "${1:?Expected start, verify or stop}" in
   start)
+    modprobe ppp_generic
+    modprobe ppp_async
     ip netns add "$ns"
     ip link add "$bridge" type bridge
     ip link set "$bridge" up
@@ -14,6 +16,7 @@ case "${1:?Expected start, verify or stop}" in
     ip link set "$link" up
     ip link set ttywan0 master "$bridge"
     ip -n "$ns" link set lo up
+    iptables -w -I FORWARD 1 -i "$bridge" -o "$bridge" -j ACCEPT
     ip -n "$ns" link set aceth0 up
     ip netns exec "$ns" unshare --mount --propagation private sh -c '
         mount --bind "$1/ppp" /etc/ppp
@@ -40,6 +43,7 @@ case "${1:?Expected start, verify or stop}" in
       ip netns del "$ns" || true
     fi
     ip link set ttywan0 nomaster 2>/dev/null || true
+    iptables -w -D FORWARD -i "$bridge" -o "$bridge" -j ACCEPT 2>/dev/null || true
     ip link del "$bridge" 2>/dev/null || true
     rm -f "$state/ac.log" "$state/ac.pid" "$state/ppp/chap-secrets"
     ;;

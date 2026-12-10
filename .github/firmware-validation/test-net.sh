@@ -115,6 +115,12 @@ test_clients() {
         check "$iface LAN DNS $host.lan" "$answer" "$expected"
     done
     if ((count == 2)); then
+        ip -n ttyns1 route replace default via "$gateway" dev ttyclient1
+        if ip netns exec ttyns1 ping -c 2 -W 3 -w 9 198.18.0.1 >/dev/null; then
+            passed 'LAN client reached isolated PPPoE peer through WAN forwarding and NAT'
+        else
+            failed 'LAN client did not reach isolated PPPoE gateway'
+        fi
         if ip netns exec ttyns1 ping -c 2 -W 3 -w 9 192.168.1.101 >/dev/null; then
             passed 'guest bridged traffic from eth1 client to eth2 client'
         else

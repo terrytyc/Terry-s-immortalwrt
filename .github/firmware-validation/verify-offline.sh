@@ -14,7 +14,7 @@ cleanup() {
   if mountpoint -q "$work/root"; then sudo umount "$work/root"; fi
   if [[ -n "$rootdev" ]]; then sudo losetup -d "$rootdev"; fi
   if [[ -n "$bootdev" ]]; then sudo losetup -d "$bootdev"; fi
-  rm -f -- "$work/geometry" "$work/fsck-log"
+  rm -f -- "$work/geometry" "$work/fsck-log" "$work/fsck-copy" "$work/fsck-repair-log"
   rmdir "$work/boot" "$work/root" "$work" 2>/dev/null || :
 }
 trap cleanup EXIT
@@ -61,6 +61,12 @@ else
   # Only the diagnostic codes/counters are needed; absolute guest paths stay private.
   grep -Ei 'error|uncorrect|warning|inconsisten|bitmap|wrong|free.*count' "$work/fsck-log" | head -12 || :
   failed=1
+  sudo dd if="$rootdev" bs=4M status=none | dd of="$work/fsck-copy" bs=4M iflag=fullblock conv=sparse status=none
+  repaired=0
+  e2fsck -fy "$work/fsck-copy" > "$work/fsck-repair-log" 2>&1 || repaired=$?
+  if ((repaired == 1)) && e2fsck -fn "$work/fsck-copy" >> "$work/fsck-repair-log" 2>&1; then
+    echo 'PASS disposable copy passes full ext4 check after metadata repair'
+  fi
 fi
 sudo mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$rootdev" "$work/root"
 sudo mount -t vfat -o ro,nosuid,nodev,noexec "$bootdev" "$work/boot"

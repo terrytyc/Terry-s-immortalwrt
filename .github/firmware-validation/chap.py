@@ -14,6 +14,8 @@ for line in os.environ.pop("PPPOE_PROVISIONING_SCRIPT").splitlines():
     words = shlex.split(line)
     if words[:2] == ["uci", "-q"]:
         words.pop(1)
+    if words[-1:] == ["&&"]:
+        words.pop()
     if words[:2] == ["uci", "set"] and len(words) == 3:
         name, _, value = words[2].partition("=")
         if name in ("network.wan.username", "network.wan.password"):
