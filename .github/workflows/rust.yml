@@ -76,7 +76,9 @@ jobs:
       - name: Discard an unavailable Rust checkpoint
         if: inputs.rust-id != '' && steps.rebind.outcome != 'success'
         run: |
+          chmod -R u+w -- "$RUNNER_TEMP/prior-rust" 2>/dev/null || true
           rm -rf -- "$RUNNER_TEMP/prior-rust"
+          rm -f -- "$RUNNER_TEMP/state.tar.zst"
           echo 'Rust checkpoint unavailable or invalid. Continuing with the LLVM stage.' >> "$GITHUB_STEP_SUMMARY"
       - name: Download the prior LLVM checkpoint
         id: download-llvm
@@ -103,7 +105,9 @@ jobs:
       - name: Discard an unavailable LLVM checkpoint
         if: steps.rebind.outcome != 'success' && inputs.llvm-id != '' && steps.rebind-llvm.outcome != 'success'
         run: |
+          chmod -R u+w -- "$RUNNER_TEMP/prior-llvm" 2>/dev/null || true
           rm -rf -- "$RUNNER_TEMP/prior-llvm"
+          rm -f -- "$RUNNER_TEMP/state.tar.zst"
           echo 'LLVM checkpoint unavailable or invalid. Compiling LLVM from source.' >> "$GITHUB_STEP_SUMMARY"
       - uses: ./.github/actions/restore-state
         if: steps.rebind.outcome != 'success' && steps.rebind-llvm.outcome != 'success'

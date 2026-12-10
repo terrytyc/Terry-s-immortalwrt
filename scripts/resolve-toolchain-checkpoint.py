@@ -11,6 +11,10 @@ from pathlib import Path
 
 LEGACY_BUILD = "dc6781db8b9258e31ab1e6746cd7c748225a7755"
 LEGACY_SOURCES = "e3254ded5bc84e27c6023ca7503b0af567213dc6c5de8fbe385ae70bfd52a7ec"
+LEGACY_RECIPES = {
+    "f61acc54a6e0771e3566bc2fd71ad10337789e8b1f47887e65e3fcfbbf56c27e",  # initial migration
+    "61abf49f867c29124615f6e0d6e64b1364cc08c0b4957fca099cee04f49f4291",  # read-only tree cleanup
+}
 WORKFLOW_PREFIX = {".github/workflows/build.yml": "", ".github/workflows/build-router.yml": "build / "}
 NAME = re.compile(r"checkpoint-(toolchain|llvm|rust)-([1-9]\d*)-([1-9]\d*)(?:-([a-f0-9]{64}))?")
 
@@ -27,6 +31,16 @@ def git_ok(*args):
     return subprocess.run(["git", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
+def audited_legacy_recipe(current):
+    # ls-tree records names, object types, modes and blob/tree IDs without checkout filters.
+    entries = subprocess.check_output(["git", "ls-tree", "--full-tree", "-z", current, "--",
+                                       ".github/workflows/rust.yml", ".github/workflows/toolchain.yml",
+                                       ".github/actions/save-state", ".github/actions/restore-state",
+                                       "scripts/checkpoint-key.sh", "scripts/rebind-checkpoint.sh",
+                                       "scripts/restore-base-checkpoint.sh"])
+    return hashlib.sha256(entries).hexdigest() in LEGACY_RECIPES
+
+
 @lru_cache(maxsize=None)
 def compatible_revision(prior, current, legacy):
     if not git_ok("merge-base", "--is-ancestor", prior, current):
@@ -38,14 +52,7 @@ def compatible_revision(prior, current, legacy):
                                           ".github/actions/runner-setup", "scripts/build-rust-stage.sh",
                                           "scripts/prepare-source.sh", "scripts/configure-firmware.sh"):
         return False
-    additions = subprocess.check_output(["git", "log", "--first-parent", "--reverse", "--diff-filter=A",
-                                         "--format=%H", current, "--", "scripts/checkpoint-key.sh"], text=True)
-    migration = additions.splitlines()
-    return bool(migration) and git_ok("diff", "--quiet", migration[0], current, "--",
-                                      ".github/workflows/rust.yml", ".github/workflows/toolchain.yml",
-                                      ".github/actions/save-state", ".github/actions/restore-state",
-                                      "scripts/checkpoint-key.sh", "scripts/rebind-checkpoint.sh",
-                                      "scripts/restore-base-checkpoint.sh")
+    return audited_legacy_recipe(current)
 
 
 def legacy_inputs_match(source_dir, image_version):

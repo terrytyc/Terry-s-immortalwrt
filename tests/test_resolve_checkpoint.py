@@ -89,6 +89,20 @@ class CheckpointTest(unittest.TestCase):
         self.assertFalse(resolver.candidate_groups([item], "10", "4", KEY))
         self.assertTrue(resolver.candidate_groups([item], "10", "4", KEY, True))
 
+    def test_legacy_migration_cannot_accept_a_different_modern_key(self):
+        item = artifact(1, "toolchain", 5)
+        item["workflow_run"]["head_sha"] = resolver.LEGACY_BUILD
+        self.assertFalse(resolver.candidate_groups([item], "10", "4", "c" * 64, True))
+
+    def test_keyed_artifacts_do_not_depend_on_legacy_recipes(self):
+        resolver.compatible_revision.cache_clear()
+        self.addCleanup(resolver.compatible_revision.cache_clear)
+        with patch.object(resolver, "git_ok", return_value=True), \
+                patch.object(resolver, "audited_legacy_recipe", return_value=False) as audit:
+            self.assertFalse(resolver.compatible_revision(resolver.LEGACY_BUILD, SHA, True))
+            self.assertTrue(resolver.compatible_revision(resolver.LEGACY_BUILD, SHA, False))
+            audit.assert_called_once_with(SHA)
+
     def test_legacy_source_or_runner_change_is_a_miss(self):
         with tempfile.TemporaryDirectory() as temp:
             lock = Path(temp) / ".terry-source-versions"
