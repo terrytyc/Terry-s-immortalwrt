@@ -37,6 +37,8 @@ status=0
 sudo e2fsck -fy "$loop" || status=$?
 (( status <= 1 ))
 sudo mount -t ext4 -o nodev,noexec,nosuid "$loop" "$root"
+sudo sed -i 's/^root:[^:]*:/root::/' "$root/etc/shadow"
+sudo awk -F: '$1 == "root" {found = $2 == ""} END {exit !found}' "$root/etc/shadow"
 sudo rm -- "$root/etc/uci-defaults/98-terry-network-defaults" "$root/etc/uci-defaults/99-terry-pppoe-local"
 for path in etc/board.d/98-terry-network lib/preinit/81-terry-network etc/uci-defaults/zz-terry-network-defaults; do
     sudo install -Dm 0644 "files/$path" "$root/$path"
@@ -47,5 +49,7 @@ sudo grep -Fq 'apk_mirror="https://downloads.immortalwrt.org"' "$defaults"
 export PPPOE_EXPECTED_FILE="$RUNNER_TEMP/private-expected"
 sudo --preserve-env=PPPOE_CREDENTIALS,REQUEST_ID,PPPOE_EXPECTED_FILE python3 scripts/provision-pppoe.py "$root/etc/uci-defaults/99-terry-pppoe-local"
 sudo test -s "$PPPOE_EXPECTED_FILE"
+# Restore these factory scripts on the saved-configuration simulation after setting the custom password.
+sudo cp -a "$root/etc/uci-defaults" "$root/usr/share/terry-smoke-uci-defaults"
 sudo umount "$root"
 sudo e2fsck -fn "$loop"

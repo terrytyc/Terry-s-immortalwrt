@@ -37,6 +37,24 @@ with tempfile.TemporaryDirectory() as dirname:
         machine.start_shell()
         hook(ac, "verify")
         hook(net, "run")
+        luci = Path("scripts/smoke-luci.sh").resolve()
+        hook(luci, "factory")
+        upgrade = r"""
+check() { label=$1; shift; if "$@" >/dev/null 2>&1; then ok=1; else ok=0; fi; printf '\nTERRY_CHECK %s %s\n' "$label" "$ok"; }
+install_saved_password() { printf '%s\n%s\n' 'Terry-Smoke-After-Upgrade-7' 'Terry-Smoke-After-Upgrade-7' | passwd root; }
+check saved.password-set install_saved_password
+check saved.network-retained test -s /etc/config/network
+check saved.defaults-restored cp -a /usr/share/terry-smoke-uci-defaults/. /etc/uci-defaults/
+check saved.flushed sync
+"""
+        machine.probes(upgrade, 4, "upgrade")
+        if not all(vm["CHECKS"].values()):
+            raise RuntimeError("Could not prepare the saved-configuration guest")
+        machine.close()
+        machine = vm["Machine"](overlay, code, nvram, 4)
+        machine.start_shell()
+        hook(luci, "empty-after-upgrade")
+        hook(luci, "saved")
     finally:
         if machine:
             machine.close()
