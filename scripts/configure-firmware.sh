@@ -18,17 +18,30 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
 fetch_package() {
-    local name=$1 repository=$2 revision=$3
+    local name=$1 repository=$2 ref=HEAD tag
+    if [[ $# == 3 ]]; then
+        tag=$(curl --fail --silent --show-error --location --retry 3 \
+            "https://api.github.com/repos/$repository/releases/latest" \
+            | jq -er --arg pattern "$3" 'select(.draft == false and .prerelease == false) | .tag_name | select(test($pattern))')
+        ref="refs/tags/$tag"
+    fi
     git init -q "$scratch/$name"
-    git -C "$scratch/$name" fetch -q --depth=1 "https://github.com/$repository.git" "$revision"
+    git -C "$scratch/$name" fetch -q --depth=1 "https://github.com/$repository.git" "$ref"
     git -C "$scratch/$name" archive FETCH_HEAD | tar -xf - -C "$scratch/$name"
-    printf '%s %s %s\n' "$name" "$repository" "$revision"
+    printf '%s https://github.com/%s %s %s\n' "$name" "$repository" "$ref" \
+        "$(git -C "$scratch/$name" rev-parse 'FETCH_HEAD^{commit}')" >> .terry-source-versions
 }
 
-fetch_package adguardhome terrytyc/luci-app-adguardhome ef97199186e43750d288398d5d541dd0b87cd594
-fetch_package oaf destan19/OpenAppFilter 0814b87f57181ef238b9a21604c999e98de73cf2
-fetch_package onliner danchexiaoyang/luci-app-onliner ac5fa96fa0d9fa01738692a86c74d58eb73b11f0
-fetch_package pushbot zzsj0928/luci-app-pushbot c8c78508501226ed02ad3ddc255defd592991332
+fetch_package adguardhome terrytyc/luci-app-adguardhome '^v[0-9]+(\.[0-9]+)*(-r[0-9]+)?$'
+fetch_package oaf destan19/OpenAppFilter '^v[0-9]+(\.[0-9]+)+$'
+# This repository publishes releases for other packages; Onliner lives on its default branch.
+fetch_package onliner danchexiaoyang/luci-app-onliner
+fetch_package pushbot zzsj0928/luci-app-pushbot '^luci-app-pushbot-v[0-9]+(\.[0-9]+)*(-r[0-9]+)?$'
+test -s "$scratch/pushbot/Makefile" && test -s "$scratch/pushbot/po/zh_Hans/pushbot.po" || {
+    echo 'Expected the PushBot source recipe and Simplified Chinese translation in its release.' >&2
+    exit 1
+}
+cat .terry-source-versions
 
 # Use one provider for each package name from the specified upstreams.
 rm -f -- package/feeds/packages/open-app-filter \
@@ -45,7 +58,12 @@ mkdir -p -- "$custom_packages/luci-app-pushbot"
 git -C "$scratch/pushbot" archive FETCH_HEAD | tar -xf - -C "$custom_packages/luci-app-pushbot"
 
 install -D -m 0644 "$project/files/etc/board.d/98-terry-network" files/etc/board.d/98-terry-network
-install -D -m 0644 "$project/files/etc/uci-defaults/98-terry-network-defaults" files/etc/uci-defaults/98-terry-network-defaults
+install -D -m 0644 "$project/files/lib/preinit/81-terry-network" files/lib/preinit/81-terry-network
+install -D -m 0644 "$project/files/etc/uci-defaults/zz-terry-network-defaults" files/etc/uci-defaults/zz-terry-network-defaults
+
+# Keep the stable official URL as the Chinese defaults' fallback; retain an explicitly configured mirror.
+sed -i 's|apk_mirror="https://mirrors.vsean.net/openwrt"|apk_mirror="https://downloads.immortalwrt.org"|' \
+    package/emortal/default-settings/files/99-default-settings-chinese
 
 os_release=package/base-files/files/usr/lib/os-release
 openwrt_release=package/base-files/files/etc/openwrt_release
@@ -54,7 +72,13 @@ sed -i -e "s/^DISTRIB_DESCRIPTION='%D %V %C'$/DISTRIB_DESCRIPTION='%D %V by Terr
 grep -Fxq 'PRETTY_NAME="%D %V by Terry"' "$os_release"
 grep -Fxq "DISTRIB_DESCRIPTION='%D %V by Terry'" "$openwrt_release"
 
-seed="$project/configs/x86-64.config"
+release_tag=$(git describe --tags --exact-match HEAD)
+[[ $release_tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo 'Expected a stable ImmortalWrt release tag.' >&2; exit 1; }
+release=${BASH_REMATCH[1]}
+seed="$scratch/x86-64.config"
+cp -- "$project/configs/x86-64.config" "$seed"
+printf 'CONFIG_VERSION_NUMBER="%s"\nCONFIG_VERSION_REPO="https://downloads.immortalwrt.org/releases/%s"\n' \
+    "$release" "$release" >> "$seed"
 cp -- "$seed" .config
 make defconfig
 

@@ -1,8 +1,13 @@
 name: Build ImmortalWrt
+run-name: ${{ inputs.request_id && format('Build ImmortalWrt · {0}', inputs.request_id) || 'Build ImmortalWrt' }}
 
 on:
   workflow_dispatch:
     inputs:
+      request_id:
+        description: One-click request ID (filled by the launcher)
+        required: false
+        type: string
       reuse-toolchain-run-id:
         description: Optional completed main run ID with a reusable toolchain checkpoint
         required: false
@@ -16,7 +21,28 @@ permissions:
   contents: read
 
 jobs:
+  check-request:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check private repository and branch
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          test "$PRIVATE" = true && test "$GITHUB_REF" = "$DEFAULT_REF"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify credentials before starting the compilers
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          PPPOE_CREDENTIALS: ${{ inputs.request_id && secrets[format('PPPOE_BUILD_{0}', inputs.request_id)] || '' }}
+          PPPOE_PROVISIONING_SCRIPT: ${{ !inputs.request_id && secrets.PPPOE_PROVISIONING_SCRIPT || '' }}
+        run: python3 scripts/provision-pppoe.py --check
+
   toolchain:
+    needs: check-request
     permissions:
       actions: read
       contents: read
@@ -41,5 +67,7 @@ jobs:
     with:
       toolchain-id: ${{ needs.toolchain.outputs.toolchain-id }}
       rust-id: ${{ needs.rust.outputs.rust-id }}
+      request_id: ${{ inputs.request_id }}
     secrets:
-      PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
+      PPPOE_CREDENTIALS: ${{ inputs.request_id && secrets[format('PPPOE_BUILD_{0}', inputs.request_id)] || '' }}
+      PPPOE_PROVISIONING_SCRIPT: ${{ !inputs.request_id && secrets.PPPOE_PROVISIONING_SCRIPT || '' }}

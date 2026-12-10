@@ -6,7 +6,9 @@ if [[ $# != 1 || $1 != /* ]]; then
     exit 2
 fi
 
-release=25.12.2
+downloads=https://downloads.immortalwrt.org
+release=$(curl --fail --silent --show-error --location --retry 3 "$downloads/.versions.json" \
+    | jq -er '.stable_version | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))')
 release_tag="v$release"
 core_url=https://github.com/immortalwrt/immortalwrt.git
 
@@ -18,7 +20,7 @@ if [[ -n $(find . -maxdepth 1 -mindepth 1 -print -quit) ]]; then
 fi
 
 curl --fail --silent --show-error --location --retry 3 \
-    "https://downloads.immortalwrt.org/releases/$release/packages/x86_64/feeds.conf" \
+    "$downloads/releases/$release/packages/x86_64/feeds.conf" \
     --output stable-apk-feeds.conf
 
 declare -A feed_urls=(
@@ -58,6 +60,10 @@ git fetch --depth=1 origin \
     "refs/tags/$release_tag:refs/tags/$release_tag" \
     "${commits[base]}:refs/heads/stable-apk-base"
 git checkout --detach "$release_tag"
+{
+    printf 'ImmortalWrt %s %s %s\n' "$release_tag" "$core_url" "$(git rev-parse HEAD)"
+    cat stable-apk-feeds.conf
+} > .terry-source-versions
 
 # Pull in the stable APK recipes while keeping the release target, kernel and version files.
 git restore --source stable-apk-base --staged --worktree -- \

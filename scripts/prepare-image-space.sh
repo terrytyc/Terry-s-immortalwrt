@@ -19,12 +19,15 @@ git apply <<'PATCH'
 diff --git a/scripts/gen_image_generic.sh b/scripts/gen_image_generic.sh
 --- a/scripts/gen_image_generic.sh
 +++ b/scripts/gen_image_generic.sh
-@@ -47,14 +47,14 @@ dos_dircopy() {
+@@ -47,14 +47,17 @@ dos_dircopy() {
  }
 
 -[ -n "$PADDING" ] && dd if=/dev/zero of="$OUTPUT" bs=512 seek="$ROOTFSOFFSET" conv=notrunc count="$ROOTFSSIZE"
 -dd if="$ROOTFSIMAGE" of="$OUTPUT" bs=512 seek="$ROOTFSOFFSET" conv=notrunc
 +[ -n "$PADDING" ] && truncate --size="$(((ROOTFSOFFSET + ROOTFSSIZE) * 512))" "$OUTPUT"
++# make_ext4fs leaves inode bitmap padding clear. Fix it before image metadata is signed.
++# e2fsck returns 1 after a successful repair; other nonzero statuses fail assembly.
++e2fsck -fp "$ROOTFSIMAGE" || [ "$?" = 1 ]
 +dd if="$ROOTFSIMAGE" of="$OUTPUT" bs=64K oflag=seek_bytes seek="$((ROOTFSOFFSET * 512))" conv=notrunc,sparse
 
  if [ -n "$GUID" ]; then

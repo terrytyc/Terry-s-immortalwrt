@@ -17,7 +17,7 @@ config_load network || exit 1
 config_foreach find_lan_bridge device
 [ -n "$lan_bridge" ] || exit 1
 
-# The boot service runs this after loading the network drivers.
+# Run after the drivers and the upstream x86 packet-steering defaults.
 uci -q delete "$lan_bridge.ports"
 for path in /sys/class/net/eth[1-9]*; do
 	[ -d "$path" ] || continue

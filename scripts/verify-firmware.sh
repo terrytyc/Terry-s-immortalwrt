@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Check the exact compressed delivery, then boot disposable snapshots of those bytes.
+set -euo pipefail
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+image=${1:?Expected compressed UEFI firmware}
+manifest=${2:?Expected APK manifest}
+release=${3:?Expected stable release number}
+[[ $release =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+umask 077
+work=$(mktemp -d)
+loop=
+cleanup() {
+    if [[ -n $loop ]]; then sudo losetup -d "$loop"; fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+set +e
+gzip -dcq -- "$image" | dd of="$work/disk.img" bs=1M iflag=fullblock conv=sparse status=none
+status=("${PIPESTATUS[@]}")
+set -e
+# OpenWrt may append metadata after the validated gzip stream (gzip status 2).
+(( (status[0] == 0 || status[0] == 2) && status[1] == 0 ))
+python3 - "$work/disk.img" "$manifest" "$project/configs/x86-64.config" > "$work/root-partition" <<'PY'
+import os, re, struct, sys, zlib
+from pathlib import Path
+
+disk, manifest, config = map(Path, sys.argv[1:])
+installed = {line.split(" - ", 1)[0] for line in manifest.read_text().splitlines() if " - " in line}
+selected = set(re.findall(r"^CONFIG_PACKAGE_(.+)=y$", config.read_text(), re.M))
+if not selected or selected - installed:
+    sys.exit("Missing selected packages: " + ", ".join(sorted(selected - installed)))
+with disk.open("rb") as f:
+    f.seek(512)
+    header = bytearray(f.read(512))
+    if header[:8] != b"EFI PART":
+        sys.exit("Missing primary GPT")
+    length, crc = struct.unpack_from("<II", header, 12)
+    header[16:20] = bytes(4)
+    if not 92 <= length <= 512 or zlib.crc32(header[:length]) != crc:
+        sys.exit("Invalid primary GPT checksum")
+    lba, count, width, crc = struct.unpack_from("<QIII", header, 72)
+    if not (2 <= count <= 1024 and 128 <= width <= 4096):
+        sys.exit("Invalid GPT entry table")
+    f.seek(lba * 512)
+    table = f.read(count * width)
+    if len(table) != count * width or zlib.crc32(table) != crc:
+        sys.exit("Invalid GPT partition table checksum")
+    size = os.fstat(f.fileno()).st_size
+    previous = lba * 512 + len(table)
+    for index, mib in enumerate((500, 8192)):
+        first, last = struct.unpack_from("<QQ", table, index * width + 32)
+        offset, length = first * 512, (last - first + 1) * 512
+        if offset < previous or length != mib * 1024**2 or offset + length > size:
+            sys.exit(f"Unexpected bounds for partition {index+1}")
+        previous = offset + length
+    print(offset, length)
+PY
+read -r offset length < "$work/root-partition"
+loop=$(sudo losetup --read-only --find --show --offset "$offset" --sizelimit "$length" "$work/disk.img")
+[[ $(sudo blkid -s TYPE -o value "$loop") == ext4 ]]
+sudo e2fsck -fn "$loop"
+sudo losetup -d "$loop"
+loop=
+/usr/bin/python3 "$project/scripts/verify-first-boot.py" "$work/disk.img" "$release"

@@ -3,6 +3,9 @@ name: Assemble ImmortalWrt firmware
 on:
   workflow_call:
     inputs:
+      request_id:
+        required: false
+        type: string
       toolchain-id:
         required: true
         type: string
@@ -11,7 +14,9 @@ on:
         type: string
     secrets:
       PPPOE_PROVISIONING_SCRIPT:
-        required: true
+        required: false
+      PPPOE_CREDENTIALS:
+        required: false
 
 permissions:
   contents: read
@@ -67,24 +72,17 @@ jobs:
           make -C "$SOURCE_DIR" -j"$(nproc)" "${target_stamps[0]}/.package_compile" V=s
 
       - name: Prepare sparse firmware image assembly
-        run: bash scripts/prepare-image-space.sh "$SOURCE_DIR"
+        run: |
+          sudo apt-get install -y --no-install-recommends e2fsprogs qemu-system-x86 ovmf python3-pexpect
+          bash scripts/prepare-image-space.sh "$SOURCE_DIR"
 
       - name: Add the private PPPoE provisioning file
         env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          PPPOE_CREDENTIALS: ${{ secrets.PPPOE_CREDENTIALS }}
+          PPPOE_EXPECTED_FILE: ${{ inputs.request_id && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
           PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
-        run: |
-          if [[ -z "$PPPOE_PROVISIONING_SCRIPT" ]]; then
-            echo '::error::Set the PPPOE_PROVISIONING_SCRIPT Actions secret to the private provisioning script.'
-            exit 1
-          fi
-          umask 077
-          path="$SOURCE_DIR/files/etc/uci-defaults/99-terry-pppoe-local"
-          mkdir -p "$(dirname "$path")"
-          printf '%s\n' "$PPPOE_PROVISIONING_SCRIPT" > "$path"
-          if ! sh -n "$path" >/dev/null 2>&1; then
-            echo '::error::The PPPoE provisioning script is not valid shell syntax.'
-            exit 1
-          fi
+        run: python3 scripts/provision-pppoe.py "$SOURCE_DIR/files/etc/uci-defaults/99-terry-pppoe-local"
 
       - name: Assemble the firmware from the compiled packages
         run: |
@@ -102,6 +100,8 @@ jobs:
           done
 
       - name: Validate and collect the firmware
+        env:
+          PPPOE_EXPECTED_FILE: ${{ inputs.request_id && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
         run: |
           cd "$SOURCE_DIR/bin/targets/x86/64"
           shopt -s nullglob
@@ -112,40 +112,14 @@ jobs:
             exit 1
           fi
           image=${images[0]}
-          # A signed image can have an OpenWrt metadata trailer after the gzip stream.
-          status=0
-          gzip -tq -- "$image" || status=$?
-          (( status == 0 || status == 2 ))
-          python3 - "$image" <<'PY'
-          import gzip
-          import struct
-          import sys
-
-          sector = 512
-          with gzip.open(sys.argv[1], 'rb') as image:
-              image.seek(sector)
-              header = image.read(sector)
-              if header[:8] != b'EFI PART':
-                  raise SystemExit('UEFI image does not contain a GPT header')
-              table, count, entry_size = struct.unpack_from('<QII', header, 72)
-              if count < 2 or entry_size < 128:
-                  raise SystemExit('UEFI image has an invalid partition table')
-              image.seek(table * sector)
-              boot_start, boot_end = struct.unpack_from('<QQ', image.read(entry_size), 32)
-              root_start, root_end = struct.unpack_from('<QQ', image.read(entry_size), 32)
-              for name, start, end, mib in [('boot', boot_start, boot_end, 500), ('root', root_start, root_end, 8192)]:
-                  if (end - start + 1) * sector != mib * 1024**2:
-                      raise SystemExit(f'Unexpected {name} partition size')
-              image.seek(root_start * sector + 1024 + 56)
-              if image.read(2) != b'\x53\xef':
-                  raise SystemExit('Root partition does not contain an ext filesystem')
-          print('Verified GPT, 500 MiB boot, 8192 MiB root and the ext superblock')
-          PY
+          release=$(sed -n 's/^CONFIG_VERSION_NUMBER="\([0-9.]*\)"$/\1/p' "$SOURCE_DIR/.config")
+          bash "$GITHUB_WORKSPACE/scripts/verify-firmware.sh" "$image" "${manifests[0]}" "$release"
           artifact="$RUNNER_TEMP/firmware-artifact"
           mkdir -m 700 -- "$artifact"
           sha256sum -- "$image" > "$artifact/SHA256SUMS"
           mv -- "$image" "$artifact/"
           cp -- "${manifests[0]}" "$artifact/"
+          cp -- "$SOURCE_DIR/.terry-source-versions" "$artifact/source-versions.txt"
           {
             printf '### Firmware verified\n\n```text\n'
             cat "$artifact/SHA256SUMS"
