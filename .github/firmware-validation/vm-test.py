@@ -256,6 +256,14 @@ def main():
                     record(scope + ".ac.verify", hook(args.wan_hook, "verify"))
                     machine.probes(WAN, count, scope)
                 record(scope + ".clients", hook(net, "run" if count == 4 else "run2", 240))
+                if count == 2:
+                    password_fixture = r"""
+check() { label=$1; shift; if "$@" >/dev/null 2>&1; then ok=1; else ok=0; fi; printf '\nTERRY_CHECK %s %s\n' "$label" "$ok"; }
+set_test_password() { printf '%s\n%s\n' 'Terry-Disposable-VM-Test-Only-9Qx' 'Terry-Disposable-VM-Test-Only-9Qx' | passwd root; }
+check disposable.login_fixture set_test_password
+"""
+                    machine.probes(password_fixture, count, scope)
+                    record(scope + ".authenticated_ui", hook(net, "login", 135))
                 if count == 4:
                     machine.send("echo retained >/etc/.terry-vm-test-marker; sync")
                     machine.close()

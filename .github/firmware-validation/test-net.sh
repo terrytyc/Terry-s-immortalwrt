@@ -140,10 +140,14 @@ test_clients() {
         code=$(ip netns exec ttyns1 curl --noproxy '*' --proto '=http,https' --proto-redir '=http,https' \
             --location --max-redirs 5 --insecure --silent --connect-timeout 5 --max-time 25 \
             -o "$state/luci.html" -w '%{http_code}' "http://$gateway/cgi-bin/luci/") || :
-        [[ "$code" == 200 ]] && break
+        [[ "$code" == 200 || "$code" == 403 ]] && break
         sleep 2
     done
-    check 'LAN LuCI HTTP status after redirects' "$code" 200
+    if [[ "$code" == 403 ]] && grep -qi 'luci_password' "$state/luci.html"; then
+        passed 'LAN LuCI returned its login form with HTTP 403 to an unauthenticated client'
+    else
+        check 'LAN LuCI HTTP status after redirects' "$code" 200
+    fi
     if [[ -s "$state/luci.html" ]] && grep -Eiq 'LuCI|/luci-static/|/cgi-bin/luci' "$state/luci.html"; then
         passed 'LAN page contains LuCI assets or application links'
     else
@@ -152,10 +156,50 @@ test_clients() {
     (( failures == 0 ))
 }
 
+test_login() {
+    local base="http://$gateway/cgi-bin/luci" endpoint code
+    local client=(ip netns exec ttyns1 curl --noproxy '*' --silent --show-error --insecure
+        --location --max-redirs 5 --connect-timeout 5 --max-time 25
+        --proto '=http,https' --proto-redir '=http,https')
+    endpoint=$("${client[@]}" -o /dev/null -w '%{url_effective}' "$base/")
+    base=${endpoint%%/cgi-bin/luci*}/cgi-bin/luci
+    "${client[@]}" --no-location --cookie-jar "$state/cookies" -o "$state/login.html" \
+        --data-urlencode 'luci_username=root' --data-urlencode 'luci_password=Terry-Disposable-VM-Test-Only-9Qx' "$base/admin/status/overview"
+    grep -Eq '[[:space:]]sysauth[^[:space:]]*[[:space:]]' "$state/cookies" || { echo 'FAIL LuCI did not issue an authenticated cookie'; return 1; }
+    code=$("${client[@]}" --cookie "$state/cookies" -o "$state/status.html" -w '%{http_code}' "$base/admin/status/overview")
+    if [[ "$code" != 200 ]] || grep -qi 'name="luci_password"' "$state/status.html"; then
+        echo "FAIL authenticated LuCI status page (HTTP $code)"; return 1
+    fi
+    passed 'authenticated LuCI login and status page from LAN'
+    "${client[@]}" --cookie "$state/cookies" -o "$state/pushbot.json" "$base/admin/services/pushbot/detect_pkgmgr"
+    "${client[@]}" --cookie "$state/cookies" -o "$state/onliner.json" "$base/admin/status/onliner/onliner?status=1"
+    python3 - "$state" <<'PY'
+import json, sys
+from pathlib import Path
+state = Path(sys.argv[1])
+def read(name):
+    try:
+        result = json.loads((state / (name + ".json")).read_bytes())
+        return result if isinstance(result, dict) else {}
+    except (ValueError, OSError):
+        return {}
+pkgmgr = read("pushbot").get("pkgmgr") == "apk"
+clients = read("onliner").get("onlines")
+listed = isinstance(clients, list)
+visible = listed and "02:ce:00:00:00:01" in json.dumps(clients).lower()
+for ok, label in [(pkgmgr, "PushBot detected APK through its authenticated LuCI endpoint"),
+                  (listed, "Onliner returned its client list through LuCI"),
+                  (visible, "Onliner identified the test LAN client")]:
+    print(("PASS " if ok else "FAIL ") + label)
+sys.exit(not (pkgmgr and listed and visible))
+PY
+}
+
 case "${1:-}" in
     setup) setup ;;
     run) test_clients 2 ;;
     run2) test_clients 1 ;;
+    login) test_login ;;
     cleanup) cleanup ;;
     *) echo 'Usage: test-net.sh setup|run|run2|cleanup' >&2; exit 2 ;;
 esac
