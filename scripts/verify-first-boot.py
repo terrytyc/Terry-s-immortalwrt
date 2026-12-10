@@ -65,6 +65,13 @@ def boot(disk, release, ports, temp, expected):
         if expected is not None:
             actual = re.findall(r"(?m)^TERRY_WAN_DIGEST ([0-9a-f]{64})\r?$", vm.before)
             if len(actual) != 1 or not hmac.compare_digest(actual[0], expected):
+                lines = [line for line in vm.before.splitlines() if "TERRY_WAN_DIGEST" in line]
+                generic = re.findall(r"TERRY_WAN_DIGEST ([0-9a-f]{64})", vm.before)
+                print(f"Digest diagnostics: strict={len(actual)}, matching-lines={len(lines)}, "
+                      f"generic={len(generic)}, generic-matches={expected in generic}", flush=True)
+                for kind in ("SHA_OK", "HASH_SAMPLE_OK", "HASH_SAMPLE_BAD", "SHA_MISSING"):
+                    if kind in vm.before:
+                        print("Guest diagnostic: " + kind, flush=True)
                 raise SystemExit(f"{ports}-port guest PPPoE credentials differ from the request")
         print(f"PASS {ports}-port UEFI first boot and factory settings", flush=True)
     except (pexpect.EOF, pexpect.TIMEOUT):

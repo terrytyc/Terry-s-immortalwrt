@@ -42,6 +42,9 @@ check wan-port eq network.wan.device eth0
 check wan-protocol eq network.wan.proto pppoe
 check wan-credentials sh -c '[ -n "$(uci -q get network.wan.username)" ] && [ -n "$(uci -q get network.wan.password)" ]'
 if [ "$3" = 1 ]; then
+    if command -v sha256sum >/dev/null; then echo SHA_OK; else echo SHA_MISSING; fi
+    sample=$(printf '%s\0%s' 'a' 'b' | sha256sum)
+    if [ "${sample%% *}" = 59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138 ]; then echo HASH_SAMPLE_OK; else echo HASH_SAMPLE_BAD; fi
     digest=$(printf '%s\0%s' "$(uci -q get network.wan.username)" "$(uci -q get network.wan.password)" | sha256sum)
     printf '\nTERRY_WAN_DIGEST %s\n' "${digest%% *}"
 fi
