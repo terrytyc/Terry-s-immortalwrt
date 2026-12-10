@@ -18,11 +18,16 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
 fetch_package() {
-    local name=$1 repository=$2 ref=HEAD tag
+    local name=$1 repository=$2 ref=HEAD prefix redirect tag
     if [[ $# == 3 ]]; then
-        tag=$(curl --fail --silent --show-error --location --retry 3 \
-            "https://api.github.com/repos/$repository/releases/latest" \
-            | jq -er --arg pattern "$3" 'select(.draft == false and .prerelease == false) | .tag_name | select(test($pattern))')
+        prefix="302 https://github.com/$repository/releases/tag/"
+        redirect=$(curl --fail --silent --show-error --retry 3 --head --proto '=https' \
+            --output /dev/null --write-out '%{http_code} %{redirect_url}' "https://github.com/$repository/releases/latest")
+        tag=${redirect#"$prefix"}
+        if [[ $redirect != "$prefix"* || ! $tag =~ $3 ]]; then
+            printf 'Unexpected latest release redirect for %s\n' "$repository" >&2
+            return 1
+        fi
         ref="refs/tags/$tag"
     fi
     git init -q "$scratch/$name"
