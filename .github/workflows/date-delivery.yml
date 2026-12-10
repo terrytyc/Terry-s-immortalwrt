@@ -1,0 +1,51 @@
+name: Save the accepted 2026-12-10 private delivery with dated names
+
+on:
+  push:
+    branches: [codex/delivery-accept]
+    paths: [.github/workflows/date-delivery.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    if: github.event.repository.private && github.repository == 'terrytyc/Terry-s-immortalwrt'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download the accepted artifact and verify its archive and image
+        id: old
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/inspect-delivery.py
+      - name: Package existing bytes under their dated name
+        env:
+          IMAGE: ${{ steps.old.outputs.image }}
+          MANIFEST: ${{ steps.old.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/dated"
+          versions="${IMAGE%/*}/source-versions.txt"
+          bash scripts/collect-firmware.sh "$IMAGE" "$MANIFEST" "$versions" "$dir" 2026-12-10
+          name=immortalwrt-25.12.2-x86-64-generic-2026-12-10-ext4-combined-efi.img.gz
+          digest=b21f2a6a60006ecb0363f718618bbb83683f25fa73d9fbd9f9370141b971f539
+          test "$(find "$dir" -mindepth 1 -maxdepth 1 | wc -l)" -eq 4
+          cmp "$IMAGE" "$dir/$name"
+          cmp "$MANIFEST" "$dir/${MANIFEST##*/}"
+          cmp "$versions" "$dir/source-versions.txt"
+          cd "$dir"
+          printf '%s  %s\n' "$digest" "$name" | cmp - SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+      - name: Save the private dated delivery for seven days
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: immortalwrt-x86-64-uefi-2026-12-10-2
+          path: ${{ runner.temp }}/dated/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
