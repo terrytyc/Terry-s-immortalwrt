@@ -96,8 +96,8 @@ jobs:
             echo '::error::Less than 2 GiB remains for package installation and sparse image assembly.'
             exit 1
           fi
-          # Run the remaining world targets in order, without scheduling package/compile again.
-          for goal in package/install target/install package/index json_overview_image_info checksum; do
+          # Build the private image and its manifest. profiles.json is for a firmware selector.
+          for goal in package/install target/install; do
             make -C "$SOURCE_DIR" -j"$(nproc)" "$goal" V=s
           done
 
