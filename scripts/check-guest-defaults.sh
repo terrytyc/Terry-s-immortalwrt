@@ -41,6 +41,10 @@ check lan-address sh -c "ip -4 addr show br-lan | grep -q 'inet 192\\.168\\.1\\.
 check wan-port eq network.wan.device eth0
 check wan-protocol eq network.wan.proto pppoe
 check wan-credentials sh -c '[ -n "$(uci -q get network.wan.username)" ] && [ -n "$(uci -q get network.wan.password)" ]'
+if [ "$3" = 1 ]; then
+    digest=$(printf '%s\0%s' "$(uci -q get network.wan.username)" "$(uci -q get network.wan.password)" | sha256sum)
+    printf '\nTERRY_WAN_DIGEST %s\n' "${digest%% *}"
+fi
 check lan-ipv6 no_v6 br-lan
 check wan-ipv6 no_v6 eth0
 check wan6-absent sh -c '! uci -q get network.wan6'

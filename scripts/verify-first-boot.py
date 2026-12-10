@@ -1,5 +1,6 @@
 """Exercise the distributed bytes on fresh UEFI disks. The serial stream stays private."""
 import os
+import hmac
 import re
 import shutil
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 import pexpect
 
 
-def boot(disk, release, ports, temp):
+def boot(disk, release, ports, temp, expected):
     ovmf = Path("/usr/share/OVMF")
     nvram = temp / f"vars-{ports}.fd"
     shutil.copyfile(ovmf / "OVMF_VARS_4M.fd", nvram)
@@ -48,12 +49,16 @@ def boot(disk, release, ports, temp):
         for line in Path(__file__).with_name("check-guest-defaults.sh").read_text().splitlines():
             vm.sendline(line)
         vm.sendline("END_TERRY_CHECKS")
-        vm.sendline(f"sh /tmp/check-terry-defaults {ports} {release} 2>/dev/null; "
+        vm.sendline(f"sh /tmp/check-terry-defaults {ports} {release} {int(expected is not None)} 2>/dev/null; "
                     "printf '\\nTERRY_DONE %s\\n' \"$?\"")
         vm.expect(r"(?m)^TERRY_DONE ([0-9]+)\r?$", timeout=180)
         if vm.match.group(1) != "0":
             failed = re.findall(r"(?m)^TERRY_FAIL ([a-z0-9-]+)\r?$", vm.before)
             raise SystemExit(f"{ports}-port guest failed: " + ", ".join(failed))
+        if expected is not None:
+            actual = re.findall(r"(?m)^TERRY_WAN_DIGEST ([0-9a-f]{64})\r?$", vm.before)
+            if len(actual) != 1 or not hmac.compare_digest(actual[0], expected):
+                raise SystemExit(f"{ports}-port guest PPPoE credentials differ from the request")
         print(f"PASS {ports}-port UEFI first boot and factory settings", flush=True)
     except (pexpect.EOF, pexpect.TIMEOUT):
         # A raw console dump may include private router data.
@@ -67,6 +72,12 @@ if __name__ == "__main__":
     release = sys.argv[2]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release):
         raise SystemExit("Expected stable release number")
+    expected = None
+    path = os.getenv("PPPOE_EXPECTED_FILE")
+    if path:
+        expected = Path(path).read_text(encoding="ascii").removesuffix("\n")
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise SystemExit("Invalid private PPPoE verification file")
     with tempfile.TemporaryDirectory() as name:
         for ports in (2, 4):
-            boot(disk, release, ports, Path(name))
+            boot(disk, release, ports, Path(name), expected)

@@ -1,4 +1,5 @@
 """Validate a dispatch and write first-boot credentials only during final assembly."""
+import hashlib
 import json
 import os
 import re
@@ -45,9 +46,10 @@ def private_script(request_id, credentials, legacy):
 
 
 if __name__ == "__main__":
+    raw = os.environ.pop("PPPOE_CREDENTIALS", "")
     try:
         script = private_script(os.environ.get("REQUEST_ID", ""),
-                                os.environ.pop("PPPOE_CREDENTIALS", ""),
+                                raw,
                                 os.environ.pop("PPPOE_PROVISIONING_SCRIPT", ""))
     except (ValueError, UnicodeError) as error:
         # Encoding errors may include fragments of the input.
@@ -60,3 +62,9 @@ if __name__ == "__main__":
         # The checkpoint is credential-free. Refuse to follow or reuse an existing file.
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
             handle.write(script.encode("utf-8"))
+        expected_file = os.environ.get("PPPOE_EXPECTED_FILE")
+        if expected_file:
+            fields = json.loads(raw)
+            credentials = (fields["username"] + "\0" + fields["password"]).encode("utf-8")
+            with os.fdopen(os.open(expected_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+                handle.write(hashlib.sha256(credentials).hexdigest())

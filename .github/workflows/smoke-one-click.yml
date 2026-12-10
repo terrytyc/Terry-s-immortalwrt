@@ -42,7 +42,7 @@ jobs:
         run: bash scripts/smoke-repack.sh
       - name: Verify both hardware profiles with the release gate
         if: ${{ !cancelled() && steps.disk.outcome == 'success' }}
-        run: sudo /usr/bin/python3 scripts/verify-first-boot.py "$RUNNER_TEMP/router.img" 25.12.2
+        run: sudo env PPPOE_EXPECTED_FILE="$RUNNER_TEMP/private-expected" /usr/bin/python3 scripts/verify-first-boot.py "$RUNNER_TEMP/router.img" 25.12.2
       - name: Test DHCP clients on eth1 and eth2, LAN DNS, LuCI and an isolated PPPoE uplink
         if: ${{ !cancelled() && steps.disk.outcome == 'success' }}
         run: |
