@@ -1,0 +1,62 @@
+name: Verify private firmware 6
+on:
+  push:
+    branches: [codex/verify-firmware-6]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    if: github.event.repository.private && github.ref == 'refs/heads/codex/verify-firmware-6'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install the isolated test environment
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends -y qemu-system-x86 qemu-utils ovmf iproute2 iputils-ping udhcpc curl dnsutils pppoe ppp e2fsprogs fdisk dosfstools file >/dev/null
+      - name: Download the delivered private artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48443091380'
+          artifact-ids: '16357709779'
+          path: ${{ runner.temp }}/delivery
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Check delivered bytes and unpack the sparse disk
+        id: disk
+        run: |
+          cd "$RUNNER_TEMP/delivery"
+          image=immortalwrt-25.12.2-x86-64-generic-ext4-combined-efi.img.gz
+          printf '%s  %s\n' b0d4aac379874cb4e4dc8c7a9bd3ab5862e5e5bdb6576eaedd16b5ade8181a86 "$image" | sha256sum --check -
+          sha256sum --check SHA256SUMS
+          set +e
+          gzip -dcq -- "$image" | dd of="$RUNNER_TEMP/router.img" bs=1M iflag=fullblock conv=sparse status=none
+          code=("${PIPESTATUS[@]}")
+          set -e
+          (( (code[0] == 0 || code[0] == 2) && code[1] == 0 ))
+          chmod 600 "$RUNNER_TEMP/router.img"
+      - name: Check delivered filesystem read-only
+        id: offline
+        env:
+          PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
+        run: bash .github/firmware-validation/verify-offline.sh "$RUNNER_TEMP/router.img" "$RUNNER_TEMP"/delivery/*.manifest
+      - name: Prepare isolated CHAP authenticator
+        if: ${{ !cancelled() && steps.disk.outcome == 'success' }}
+        id: chap
+        env:
+          PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
+        run: sudo --preserve-env=PPPOE_PROVISIONING_SCRIPT python3 .github/firmware-validation/chap.py
+      - name: Boot two fresh virtual routers and test their clients
+        if: ${{ !cancelled() && steps.disk.outcome == 'success' && steps.chap.outcome == 'success' }}
+        run: sudo python3 .github/firmware-validation/vm-test.py "$RUNNER_TEMP/router.img"
