@@ -1,22 +1,8 @@
 name: Build ImmortalWrt
-run-name: ${{ inputs.request_id && format('Build ImmortalWrt · {0}', inputs.request_id) || 'Build ImmortalWrt' }}
 
 on:
   workflow_call:
   workflow_dispatch:
-    inputs:
-      request_id:
-        description: One-click request ID (filled by the launcher)
-        required: false
-        type: string
-      reuse-toolchain-run-id:
-        description: Optional completed main run ID with a reusable toolchain checkpoint
-        required: false
-        type: string
-      reuse-rust-run-id:
-        description: Optional main run ID to reuse both toolchains, taking precedence over the base-only input
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -37,9 +23,7 @@ jobs:
           persist-credentials: false
       - name: Verify credentials before starting the compilers
         env:
-          REQUEST_ID: ${{ inputs.request_id }}
-          PPPOE_CREDENTIALS: ${{ inputs.request_id && secrets[format('PPPOE_BUILD_{0}', inputs.request_id)] || '' }}
-          PPPOE_PROVISIONING_SCRIPT: ${{ !inputs.request_id && secrets.PPPOE_PROVISIONING_SCRIPT || '' }}
+          PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
         run: python3 scripts/provision-pppoe.py --check
 
   toolchain:
@@ -48,8 +32,6 @@ jobs:
       actions: read
       contents: read
     uses: ./.github/workflows/toolchain.yml
-    with:
-      reuse-toolchain-run-id: ${{ inputs.reuse-rust-run-id || inputs.reuse-toolchain-run-id || '' }}
 
   rust:
     needs: toolchain
@@ -59,8 +41,12 @@ jobs:
     uses: ./.github/workflows/rust.yml
     with:
       toolchain-id: ${{ needs.toolchain.outputs.toolchain-id }}
-      reuse-rust-run-id: ${{ inputs.reuse-rust-run-id || '' }}
-      prior-toolchain-attempt: ${{ needs.toolchain.outputs.prior-toolchain-attempt }}
+      cache-key: ${{ needs.toolchain.outputs.cache-key }}
+      run-id: ${{ needs.toolchain.outputs.run-id }}
+      sha: ${{ needs.toolchain.outputs.sha }}
+      attempt: ${{ needs.toolchain.outputs.attempt }}
+      llvm-id: ${{ needs.toolchain.outputs.llvm-id }}
+      rust-id: ${{ needs.toolchain.outputs.rust-id }}
 
   firmware:
     needs: [toolchain, rust]
@@ -68,7 +54,5 @@ jobs:
     with:
       toolchain-id: ${{ needs.toolchain.outputs.toolchain-id }}
       rust-id: ${{ needs.rust.outputs.rust-id }}
-      request_id: ${{ inputs.request_id || '' }}
     secrets:
-      PPPOE_CREDENTIALS: ${{ inputs.request_id && secrets[format('PPPOE_BUILD_{0}', inputs.request_id)] || '' }}
-      PPPOE_PROVISIONING_SCRIPT: ${{ !inputs.request_id && secrets.PPPOE_PROVISIONING_SCRIPT || '' }}
+      PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}

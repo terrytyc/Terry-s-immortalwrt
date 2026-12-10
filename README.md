@@ -30,7 +30,7 @@ IPv4 启用 Full Cone NAT，`packet_steering` 为 `2`，软件和硬件流量卸
 
 ## 编译固件
 
-每个编译阶段使用独立的 GitHub 标准 Ubuntu Runner，先清理磁盘，并检查至少有 25 GiB 可用空间。需要沿用仓库里预设的 `PPPOE_PROVISIONING_SCRIPT` 时，也可以在 **Actions → Build ImmortalWrt → Run workflow** 选择 `main`，留空请求编号。
+每个编译阶段使用独立的 GitHub 标准 Ubuntu Runner，先清理磁盘，并检查至少有 25 GiB 可用空间。需要沿用仓库里预设的 `PPPOE_PROVISIONING_SCRIPT` 时，也可以在 **Actions → Build ImmortalWrt → Run workflow** 选择 `main`，直接运行。
 
 | 阶段 | 编译内容 | 传给下一阶段的内容 |
 | --- | --- | --- |
@@ -43,6 +43,6 @@ IPv4 启用 Full Cone NAT，`packet_steering` 为 `2`，软件和硬件流量卸
 
 中间产物名称以 `checkpoint-` 开头，在私有仓库中保留 1 天。有效期内可在原运行页选择 **Re-run failed jobs**，继续使用已成功阶段的产物。若所需产物已过期，重新运行整个流程。最终产物名为 `immortalwrt-x86-64-uefi-<YYYY-MM-DD>-<运行编号>`，保留 7 天。日期取打包时的北京时间，压缩镜像文件名也包含同一天的日期，包内 `SHA256SUMS` 可直接校验。重跑生成的产物会追加 `-attempt-<尝试编号>`。
 
-需要用同一批源码再次出包时，在 **Actions → Build ImmortalWrt → Run workflow** 选择 `main`，用上次已完成运行的网址末尾数字指定中间产物。填写 `reuse-rust-run-id` 会同时复用已保存的源码、交叉工具链、内核和 Rust，跳过 LLVM 和 Rust 编译；仅有基础工具链时可填 `reuse-toolchain-run-id`。高级入口可使用仓库预设的拨号配置。工作流会核对来源、编译输入和产物有效期。需要拉取最新源码时，使用两字段的一键入口。
+每次构建都会先解析最新源码并生成实际编译配置，再自动检查本仓库 `main` 上尚未过期的工具链、LLVM 和 Rust 检查点。匹配时复用已完成的阶段；缺少或无法恢复的阶段自动编译。更改拨号账号或密码可以继续使用同一套工具链。运行摘要会列出实际复用和重新编译的阶段，最终镜像每次都会重新组装和验收。
 
 启动分区为 500 MiB，根分区为 8 GiB，`/tmp` 沿用系统按内存计算的 tmpfs 默认值。系统发行描述追加 `by Terry`。编译成功后，可在该次运行的 **Artifacts** 中下载固件。
