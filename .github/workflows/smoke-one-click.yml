@@ -1,0 +1,49 @@
+name: Smoke test the one-click firmware defaults
+on:
+  push:
+    branches: [codex/smoke-one-click]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Synthetic values for the isolated CHAP authenticator.
+      REQUEST_ID: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      PPPOE_CREDENTIALS: >-
+        {"username":"one-click-lab","password":"test 'quoted' $123 # smoke"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0fb359cc52e37983ef189558d87e62abeed7144b
+          path: baseline-probes
+          persist-credentials: false
+          sparse-checkout: .github/firmware-validation
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48443091380'
+          artifact-ids: '16357709779'
+          path: ${{ runner.temp }}/delivery
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Install QEMU and isolated network clients
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends -y qemu-system-x86 qemu-utils ovmf python3-pexpect e2fsprogs fdisk pppoe ppp udhcpc dnsutils >/dev/null
+      - name: Apply the new defaults and synthetic credentials to a copy
+        id: disk
+        run: bash scripts/smoke-repack.sh
+      - name: Verify both hardware profiles with the release gate
+        if: ${{ !cancelled() && steps.disk.outcome == 'success' }}
+        run: sudo /usr/bin/python3 scripts/verify-first-boot.py "$RUNNER_TEMP/router.img" 25.12.2
+      - name: Test DHCP clients on eth1 and eth2, LAN DNS, LuCI and an isolated PPPoE uplink
+        if: ${{ !cancelled() && steps.disk.outcome == 'success' }}
+        run: |
+          sudo --preserve-env=PPPOE_CREDENTIALS /usr/bin/python3 scripts/smoke-clients.py "$RUNNER_TEMP/router.img"

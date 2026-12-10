@@ -1,0 +1,62 @@
+"""Validate a dispatch and write first-boot credentials only during final assembly."""
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+
+def private_script(request_id, credentials, legacy):
+    if not request_id:
+        if not legacy or subprocess.run(
+            ["/bin/sh", "-n"], input=legacy.encode(), capture_output=True
+        ).returncode:
+            raise ValueError("Missing or invalid saved PPPoE provisioning script.")
+        return legacy.rstrip("\n") + "\n"
+
+    if not re.fullmatch(r"[0-9A-F]{32}", request_id):
+        raise ValueError("Invalid build request ID.")
+    try:
+        fields = json.loads(credentials)
+    except ValueError:
+        raise ValueError("Missing or invalid Actions Secret for this request.") from None
+    if not isinstance(fields, dict) or fields.keys() != {"username", "password"}:
+        raise ValueError("The request must contain a PPPoE username and password.")
+    for value in fields.values():
+        if (not isinstance(value, str) or not 1 <= len(value.encode("utf-8")) <= 255
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
+            raise ValueError("Invalid character or length in PPPoE credentials.")
+    assignments = [
+        "uci -q set " + shlex.quote(f"network.wan.{key}={fields[key]}") + " || exit 1"
+        for key in ("username", "password")
+    ]
+    return "\n".join([
+        "#!/bin/sh",
+        "[ -f /etc/.terry-network-pending ] || exit 0",
+        '[ "$(uci -q get network.wan.device)" = eth0 ] || exit 1',
+        '[ "$(uci -q get network.wan.proto)" = pppoe ] || exit 1',
+        "chmod 600 /etc/config/network || exit 1",
+        *assignments,
+        "uci -q commit network",
+        "",
+    ])
+
+
+if __name__ == "__main__":
+    try:
+        script = private_script(os.environ.get("REQUEST_ID", ""),
+                                os.environ.pop("PPPOE_CREDENTIALS", ""),
+                                os.environ.pop("PPPOE_PROVISIONING_SCRIPT", ""))
+    except (ValueError, UnicodeError) as error:
+        # Encoding errors may include fragments of the input.
+        sys.exit("Invalid credential encoding." if isinstance(error, UnicodeError) else str(error))
+    if sys.argv[1:] != ["--check"]:
+        if len(sys.argv) != 2:
+            sys.exit("Expected --check or a destination filename.")
+        path = Path(sys.argv[1])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # The checkpoint is credential-free. Refuse to follow or reuse an existing file.
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+            handle.write(script.encode("utf-8"))

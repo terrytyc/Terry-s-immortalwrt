@@ -5,6 +5,4 @@
 board_config_update
 ucidef_set_interface lan device eth1 protocol static ipaddr 192.168.1.254
 ucidef_set_interface_wan eth0 pppoe
-board_config_flush || exit 1
-
-[ -s /etc/config/network ] || touch /etc/.terry-network-pending
+board_config_flush

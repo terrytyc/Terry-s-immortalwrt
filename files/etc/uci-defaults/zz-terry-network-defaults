@@ -1,0 +1,68 @@
+#!/bin/sh
+
+[ -f /etc/.terry-network-pending ] || exit 0
+. /lib/functions.sh
+
+find_lan_bridge() {
+	local name type
+	config_get name "$1" name
+	config_get type "$1" type
+	if [ "$name" = br-lan ] && [ "$type" = bridge ]; then
+		lan_bridge="network.$1"
+	fi
+}
+
+lan_bridge=
+config_load network || exit 1
+config_foreach find_lan_bridge device
+[ -n "$lan_bridge" ] || exit 1
+
+# Run after the drivers and the upstream x86 packet-steering defaults.
+uci -q delete "$lan_bridge.ports"
+for path in /sys/class/net/eth[1-9]*; do
+	[ -d "$path" ] || continue
+	port=${path##*/}
+	case "${port#eth}" in
+		*[!0-9]*) continue ;;
+	esac
+	uci -q add_list "$lan_bridge.ports=$port" || {
+		uci -q revert "$lan_bridge.ports"
+		exit 1
+	}
+done
+
+for section_or_option in network.wan6 network.lan.ip6assign network.globals.ula_prefix 'dhcp.@dnsmasq[0].interface'; do
+	uci -q delete "$section_or_option" || :
+done
+uci -q add_list 'dhcp.@dnsmasq[0].interface=lan' || exit 1
+
+for setting in \
+	"$lan_bridge.ipv6=0" \
+	network.terry_eth0=device \
+	network.terry_eth0.name=eth0 \
+	network.terry_eth0.ipv6=0 \
+	network.lan.delegate=0 \
+	network.wan.ipv6=0 \
+	network.wan.delegate=0 \
+	network.globals.packet_steering=2 \
+	dhcp.lan.ra=disabled \
+	dhcp.lan.dhcpv6=disabled \
+	dhcp.lan.ndp=disabled \
+	dhcp.lan.start=100 \
+	dhcp.lan.limit=100 \
+	dhcp.lan.leasetime=24h \
+	'dhcp.@dnsmasq[0].authoritative=1' \
+	'dhcp.@dnsmasq[0].localservice=1' \
+	'dhcp.@dnsmasq[0].domain=lan' \
+	'dhcp.@dnsmasq[0].local=/lan/' \
+	'dhcp.@dnsmasq[0].expandhosts=1' \
+	'dhcp.@dnsmasq[0].rebind_protection=0' \
+	'dhcp.@dnsmasq[0].sequential_ip=1' \
+	'dhcp.@dnsmasq[0].cachesize=0' \
+	'firewall.@defaults[0].fullcone=1' \
+	'firewall.@defaults[0].flow_offloading=0' \
+	'firewall.@defaults[0].flow_offloading_hw=0'; do
+	uci -q set "$setting" || exit 1
+done
+
+uci -q commit network && uci -q commit dhcp && uci -q commit firewall && rm -f /etc/.terry-network-pending
