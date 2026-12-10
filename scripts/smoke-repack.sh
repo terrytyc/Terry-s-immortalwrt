@@ -46,8 +46,16 @@ done
 defaults="$root/etc/uci-defaults/99-default-settings-chinese"
 sudo sed -i 's|apk_mirror="https://mirrors.vsean.net/openwrt"|apk_mirror="https://downloads.immortalwrt.org"|' "$defaults"
 sudo grep -Fq 'apk_mirror="https://downloads.immortalwrt.org"' "$defaults"
-export PPPOE_EXPECTED_FILE="$RUNNER_TEMP/private-expected"
-sudo --preserve-env=PPPOE_CREDENTIALS,REQUEST_ID,PPPOE_EXPECTED_FILE python3 scripts/provision-pppoe.py "$root/etc/uci-defaults/99-terry-pppoe-local"
+export GITHUB_EVENT_PATH="$RUNNER_TEMP/synthetic-form.json" PPPOE_EXPECTED_FILE="$RUNNER_TEMP/private-expected"
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+fields = json.loads(os.environ["PPPOE_CREDENTIALS"])
+Path(os.environ["GITHUB_EVENT_PATH"]).write_text(json.dumps({"inputs": {
+    "pppoe_username": fields["username"], "pppoe_password": fields["password"]}}))
+PY
+sudo --preserve-env=GITHUB_EVENT_PATH,PPPOE_EXPECTED_FILE python3 scripts/provision-pppoe.py "$root/etc/uci-defaults/99-terry-pppoe-local"
+rm -- "$GITHUB_EVENT_PATH"
 sudo test -s "$PPPOE_EXPECTED_FILE"
 # Restore these factory scripts on the saved-configuration simulation after setting the custom password.
 sudo cp -a "$root/etc/uci-defaults" "$root/usr/share/terry-smoke-uci-defaults"
