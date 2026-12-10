@@ -27,6 +27,18 @@ official_feeds() {
         case "$url" in "https://downloads.immortalwrt.org/releases/$release/"*/packages.adb) ;; *) return 1 ;; esac
     done
 }
+luci_request() {
+    curl --noproxy '*' --silent --show-error --insecure --connect-timeout 3 --max-time 15 "$@"
+}
+luci_empty_login() {
+    local overview url code jar=/tmp/terry-luci-cookies
+    overview=http://127.0.0.1/cgi-bin/luci/admin/status/overview
+    url=$(luci_request -L --max-redirs 3 -o /dev/null -w '%{url_effective}' "$overview") || return 1
+    code=$(luci_request -c "$jar" -o /dev/null -w '%{http_code}' --data 'luci_username=root&luci_password=' "$url") || return 1
+    [ "$code" = 302 ] && grep -Eq '[[:space:]]sysauth[^[:space:]]*[[:space:]]' "$jar" || return 1
+    code=$(luci_request -b "$jar" -o /dev/null -w '%{http_code}' "$url") || return 1
+    [ "$code" = 200 ]
+}
 # netifd, the firewall and dnsmasq start asynchronously after UCI defaults have run.
 for i in $(seq 1 90); do
     if [ -d /sys/class/net/br-lan/brif ] && pidof dnsmasq >/dev/null && pidof uhttpd >/dev/null && nft list table inet fw4 >/dev/null 2>&1; then break; fi
@@ -76,5 +88,12 @@ check software-offload eq 'firewall.@defaults[0].flow_offloading' 0
 check hardware-offload eq 'firewall.@defaults[0].flow_offloading_hw' 0
 check firewall nft list table inet fw4
 check luci pidof uhttpd
+check root-password-empty awk -F: '$1=="root" {found++; empty=($2=="")} END {exit !(found==1 && empty)}' /etc/shadow
+umask 077
+if ! luci_empty_login >/dev/null 2>&1; then
+    sleep 2
+    check luci-empty-login luci_empty_login
+fi
+rm -f /tmp/terry-luci-cookies
 check tmpfs awk '$2=="/tmp" && $3=="tmpfs" {found=1} END {exit !found}' /proc/mounts
 exit "$failed"

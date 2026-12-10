@@ -2,6 +2,7 @@ name: Build ImmortalWrt
 run-name: ${{ inputs.request_id && format('Build ImmortalWrt · {0}', inputs.request_id) || 'Build ImmortalWrt' }}
 
 on:
+  workflow_call:
   workflow_dispatch:
     inputs:
       request_id:
@@ -48,7 +49,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/toolchain.yml
     with:
-      reuse-toolchain-run-id: ${{ inputs.reuse-rust-run-id || inputs.reuse-toolchain-run-id }}
+      reuse-toolchain-run-id: ${{ inputs.reuse-rust-run-id || inputs.reuse-toolchain-run-id || '' }}
 
   rust:
     needs: toolchain
@@ -58,7 +59,7 @@ jobs:
     uses: ./.github/workflows/rust.yml
     with:
       toolchain-id: ${{ needs.toolchain.outputs.toolchain-id }}
-      reuse-rust-run-id: ${{ inputs.reuse-rust-run-id }}
+      reuse-rust-run-id: ${{ inputs.reuse-rust-run-id || '' }}
       prior-toolchain-attempt: ${{ needs.toolchain.outputs.prior-toolchain-attempt }}
 
   firmware:
@@ -67,7 +68,7 @@ jobs:
     with:
       toolchain-id: ${{ needs.toolchain.outputs.toolchain-id }}
       rust-id: ${{ needs.rust.outputs.rust-id }}
-      request_id: ${{ inputs.request_id }}
+      request_id: ${{ inputs.request_id || '' }}
     secrets:
       PPPOE_CREDENTIALS: ${{ inputs.request_id && secrets[format('PPPOE_BUILD_{0}', inputs.request_id)] || '' }}
       PPPOE_PROVISIONING_SCRIPT: ${{ !inputs.request_id && secrets.PPPOE_PROVISIONING_SCRIPT || '' }}

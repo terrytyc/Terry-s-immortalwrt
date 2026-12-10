@@ -9,20 +9,30 @@ import sys
 from pathlib import Path
 
 
-def private_script(request_id, credentials, legacy):
-    if not request_id:
+def form_credentials(event_path):
+    if not event_path:
+        return None
+    # A reusable workflow receives the original workflow_dispatch event.
+    inputs = json.loads(Path(event_path).read_bytes()).get("inputs") or {}
+    if "pppoe_username" in inputs or "pppoe_password" in inputs:
+        return json.dumps({"username": inputs.get("pppoe_username"), "password": inputs.get("pppoe_password")})
+    return None
+
+
+def private_script(request_id, credentials, legacy, from_form=False):
+    if not request_id and not from_form:
         if not legacy or subprocess.run(
             ["/bin/sh", "-n"], input=legacy.encode(), capture_output=True
         ).returncode:
             raise ValueError("Missing or invalid saved PPPoE provisioning script.")
         return legacy.rstrip("\n") + "\n"
 
-    if not re.fullmatch(r"[0-9A-F]{32}", request_id):
+    if not from_form and not re.fullmatch(r"[0-9A-F]{32}", request_id):
         raise ValueError("Invalid build request ID.")
     try:
         fields = json.loads(credentials)
     except ValueError:
-        raise ValueError("Missing or invalid Actions Secret for this request.") from None
+        raise ValueError("Missing or invalid PPPoE credentials for this request.") from None
     if not isinstance(fields, dict) or fields.keys() != {"username", "password"}:
         raise ValueError("The request must contain a PPPoE username and password.")
     for value in fields.values():
@@ -46,11 +56,13 @@ def private_script(request_id, credentials, legacy):
 
 
 if __name__ == "__main__":
-    raw = os.environ.pop("PPPOE_CREDENTIALS", "")
     try:
+        form = form_credentials(os.environ.get("GITHUB_EVENT_PATH"))
+        raw = form if form is not None else os.environ.pop("PPPOE_CREDENTIALS", "")
         script = private_script(os.environ.get("REQUEST_ID", ""),
                                 raw,
-                                os.environ.pop("PPPOE_PROVISIONING_SCRIPT", ""))
+                                os.environ.pop("PPPOE_PROVISIONING_SCRIPT", ""),
+                                from_form=form is not None)
     except (ValueError, UnicodeError) as error:
         # Encoding errors may include fragments of the input.
         sys.exit("Invalid credential encoding." if isinstance(error, UnicodeError) else str(error))

@@ -65,6 +65,11 @@ install -D -m 0644 "$project/files/etc/uci-defaults/zz-terry-network-defaults" f
 sed -i 's|apk_mirror="https://mirrors.vsean.net/openwrt"|apk_mirror="https://downloads.immortalwrt.org"|' \
     package/emortal/default-settings/files/99-default-settings-chinese
 
+# Only the factory password database is edited. Sysupgrade restores the user's saved /etc/shadow.
+factory_shadow=package/base-files/files/etc/shadow
+sed -i 's/^root:[^:]*:/root::/' "$factory_shadow"
+grep -q '^root::' "$factory_shadow"
+
 os_release=package/base-files/files/usr/lib/os-release
 openwrt_release=package/base-files/files/etc/openwrt_release
 sed -i -e 's/^PRETTY_NAME="%D %V"$/PRETTY_NAME="%D %V by Terry"/' "$os_release"

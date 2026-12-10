@@ -1,0 +1,21 @@
+name: 一键更新源码并编译
+
+on:
+  workflow_dispatch:
+    inputs:
+      pppoe_username:
+        description: PPPoE 账号
+        required: true
+        type: string
+      pppoe_password:
+        description: PPPoE 密码
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml

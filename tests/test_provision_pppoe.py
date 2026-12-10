@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import shlex
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -12,6 +13,20 @@ spec.loader.exec_module(provision)
 
 
 class ProvisionTest(unittest.TestCase):
+    def test_web_form_uses_the_exact_event_values(self):
+        submitted = {"pppoe_username": " u' ser ", "pppoe_password": "päss$ 密码"}
+        with tempfile.TemporaryDirectory() as temp:
+            event = Path(temp) / "event.json"
+            event.write_text(json.dumps({"inputs": submitted}), encoding="utf-8")
+            raw = provision.form_credentials(event)
+            script = provision.private_script("", raw, "", from_form=True)
+            assignments = [shlex.split(line)[3] for line in script.splitlines() if line.startswith("uci -q set ")]
+            self.assertEqual(assignments, ["network.wan.username=" + submitted["pppoe_username"],
+                                           "network.wan.password=" + submitted["pppoe_password"]])
+            event.write_text('{"inputs":{"pppoe_username":"somebody"}}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                provision.private_script("", provision.form_credentials(event), "exit 0", from_form=True)
+
     def test_shell_literals_preserve_credentials(self):
         fields = {"username": " 例' \" $(echo fake) ", "password": "p\\$`word#🧪"}
         script = provision.private_script("A" * 32, json.dumps(fields), "")

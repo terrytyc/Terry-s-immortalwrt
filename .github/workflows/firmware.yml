@@ -80,7 +80,7 @@ jobs:
         env:
           REQUEST_ID: ${{ inputs.request_id }}
           PPPOE_CREDENTIALS: ${{ secrets.PPPOE_CREDENTIALS }}
-          PPPOE_EXPECTED_FILE: ${{ inputs.request_id && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
+          PPPOE_EXPECTED_FILE: ${{ (inputs.request_id || github.event.inputs.pppoe_username) && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
           PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
         run: python3 scripts/provision-pppoe.py "$SOURCE_DIR/files/etc/uci-defaults/99-terry-pppoe-local"
 
@@ -101,7 +101,7 @@ jobs:
 
       - name: Validate and collect the firmware
         env:
-          PPPOE_EXPECTED_FILE: ${{ inputs.request_id && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
+          PPPOE_EXPECTED_FILE: ${{ (inputs.request_id || github.event.inputs.pppoe_username) && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
         run: |
           cd "$SOURCE_DIR/bin/targets/x86/64"
           shopt -s nullglob
