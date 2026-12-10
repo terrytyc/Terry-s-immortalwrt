@@ -2,5 +2,6 @@
   "run": 48465938318,
   "commit": "dc6781db8b9258e31ab1e6746cd7c748225a7755",
   "workflow": ".github/workflows/build-router.yml",
-  "artifact": 0
+  "artifact": 16386213408,
+  "sha256": "a6997f0d60544622bcd336ef0a8fc459584e15b28ea0610679039f36182aaa0f"
 }

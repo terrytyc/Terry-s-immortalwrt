@@ -40,7 +40,8 @@ def main():
     require(item["id"] == artifact_id and item["name"] == expected and item["expired"] is False
             and origin["id"] == src and origin["head_sha"] == run["head_sha"]
             and origin["repository_id"] == run["repository"]["id"] and origin["head_repository_id"] == run["repository"]["id"]
-            and re.fullmatch("sha256:[0-9a-f]{64}", item["digest"]), "Unexpected artifact identity or provenance")
+            and re.fullmatch("[0-9a-f]{64}", target["sha256"]) and item["digest"] == "sha256:" + target["sha256"],
+            "Unexpected artifact identity or provenance")
 
     root = Path(os.environ["RUNNER_TEMP"]) / "delivery"
     root.mkdir(mode=0o700)
