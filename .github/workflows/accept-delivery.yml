@@ -1,0 +1,68 @@
+name: Verify the delivered private firmware
+
+on:
+  push:
+    branches: [codex/delivery-accept]
+    paths: [tests/delivery-target.json]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    if: github.event.repository.private && github.repository == 'terrytyc/Terry-s-immortalwrt'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the named final artifact and source run
+        id: delivery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/inspect-delivery.py
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0fb359cc52e37983ef189558d87e62abeed7144b
+          path: baseline-probes
+          persist-credentials: false
+          sparse-checkout: .github/firmware-validation
+      - name: Prepare protected test fixtures and isolated network clients
+        env:
+          PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
+        run: |
+          set +x
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends -y qemu-system-x86 qemu-utils ovmf python3-pexpect e2fsprogs fdisk pppoe ppp udhcpc dnsutils >/dev/null
+          sudo --preserve-env=PPPOE_PROVISIONING_SCRIPT /usr/bin/python3 - <<'PY'
+          import hashlib
+          import runpy
+          from pathlib import Path
+          fields = runpy.run_path("baseline-probes/.github/firmware-validation/chap.py")["fields"]
+          value = (fields["network.wan.username"] + "\0" + fields["network.wan.password"]).encode()
+          Path("/run/terry-fw-validation/expected").write_text(hashlib.sha256(value).hexdigest())
+          PY
+      - name: Check the shipped partitions, filesystem, packages and two fresh UEFI guests
+        env:
+          IMAGE: ${{ steps.delivery.outputs.image }}
+          MANIFEST: ${{ steps.delivery.outputs.manifest }}
+          RELEASE: ${{ steps.delivery.outputs.release }}
+        run: |
+          sudo env PPPOE_EXPECTED_FILE=/run/terry-fw-validation/expected bash scripts/verify-firmware.sh "$IMAGE" "$MANIFEST" "$RELEASE"
+      - name: Run independent LAN clients, isolated PPPoE and a persisted guest reboot
+        env:
+          IMAGE: ${{ steps.delivery.outputs.image }}
+        run: |
+          umask 077
+          set +e
+          gzip -dcq -- "$IMAGE" | dd of="$RUNNER_TEMP/router.img" bs=1M iflag=fullblock conv=sparse status=none
+          result=("${PIPESTATUS[@]}")
+          set -e
+          (( (result[0] == 0 || result[0] == 2) && result[1] == 0 ))
+          chmod 0400 "$RUNNER_TEMP/router.img"
+          sudo /usr/bin/python3 scripts/smoke-clients.py "$RUNNER_TEMP/router.img"
