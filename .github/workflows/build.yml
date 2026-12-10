@@ -50,6 +50,9 @@ jobs:
 
   firmware:
     needs: [toolchain, rust]
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/firmware.yml
     with:
       toolchain-id: ${{ needs.toolchain.outputs.toolchain-id }}

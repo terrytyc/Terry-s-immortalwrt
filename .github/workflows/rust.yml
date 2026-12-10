@@ -43,7 +43,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the runner for checkpoint recovery
+        id: recovery
+        if: inputs.rust-id != '' || inputs.llvm-id != ''
+        env:
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+        run: |
+          [[ "$PRIVATE_REPOSITORY" == true ]]
+          [[ "$GITHUB_WORKSPACE" == "$PWD" && "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && -w "$RUNNER_TEMP" ]]
+          echo "SOURCE_DIR=$GITHUB_WORKSPACE/.build/immortalwrt" >> "$GITHUB_ENV"
+          # The compressed archive, extracted toolchain and repacked archive live on this filesystem.
+          if type -P tar zstd cmp df >/dev/null &&
+             available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -1) &&
+             (( available >= 8 * 1024 * 1024 * 1024 )); then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: ./.github/actions/runner-setup
+        if: steps.recovery.outputs.ready != 'true'
       - name: Download the prior Rust checkpoint
         id: download
         if: inputs.rust-id != ''
@@ -109,6 +125,9 @@ jobs:
           rm -rf -- "$RUNNER_TEMP/prior-llvm"
           rm -f -- "$RUNNER_TEMP/state.tar.zst"
           echo 'LLVM checkpoint unavailable or invalid. Compiling LLVM from source.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare the runner to compile LLVM after a cache miss
+        if: steps.recovery.outputs.ready == 'true' && steps.rebind.outcome != 'success' && steps.rebind-llvm.outcome != 'success'
+        uses: ./.github/actions/runner-setup
       - uses: ./.github/actions/restore-state
         if: steps.rebind.outcome != 'success' && steps.rebind-llvm.outcome != 'success'
         with:

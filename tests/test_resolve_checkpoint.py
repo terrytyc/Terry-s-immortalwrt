@@ -1,5 +1,7 @@
 import importlib.util
 import hashlib
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,6 +36,65 @@ def job(run, stage, steps, attempt=1):
 
 
 class CheckpointTest(unittest.TestCase):
+    def test_packages_require_a_verified_cold_build_in_the_producing_attempt(self):
+        item = artifact(1, "packages", 11, attempt=2)
+        run = {"id": 1, "run_attempt": 2, "event": "workflow_dispatch", "status": "completed",
+               "conclusion": "success", "path": ".github/workflows/build-router.yml", "head_branch": "main",
+               "head_sha": SHA, "repository": {"id": 10, "private": True}, "head_repository": {"id": 10}}
+        producer = job(1, "firmware / firmware", ["Compile the firmware packages from source",
+                       "Save the compiled packages checkpoint", "Validate and collect the firmware"], attempt=2)
+        attempt = "repos/test/repo/actions/runs/1/attempts/2"
+
+        def api(url, collection=None):
+            if collection == "artifacts":
+                return [item]  # A packages checkpoint is usable after the base artifact expires.
+            if collection == "jobs":
+                self.assertEqual(url, attempt + "/jobs?per_page=100")
+                return [producer]
+            self.assertEqual(url, attempt)
+            return run
+
+        with patch.object(resolver, "api", api), patch.object(resolver, "compatible_revision", return_value=True):
+            def pick():
+                return resolver.select_checkpoint("test/repo", "10", "4", SHA, KEY, packages=True)
+            self.assertEqual(pick(), {"run-id": 1, "attempt": 2, "sha": SHA, "packages-id": 11})
+            for record, field, value in [(run, "run_attempt", 3), (run, "conclusion", "failure"),
+                                         (producer, "run_attempt", 1), (producer, "conclusion", "failure"),
+                                         (producer, "name", "firmware / firmware")]:
+                with self.subTest(field=field, value=value), patch.dict(record, {field: value}):
+                    self.assertIsNone(pick())
+            for step in producer["steps"]:
+                with self.subTest(step=step["name"]), patch.dict(step, {"conclusion": "skipped"}):
+                    self.assertIsNone(pick())
+            with patch.dict(run, {"path": ".github/workflows/build.yml"}), \
+                    patch.dict(producer, {"name": "firmware / firmware"}):
+                self.assertEqual(pick()["packages-id"], 11)
+
+    def test_packages_only_accept_their_own_key_without_legacy_migration(self):
+        def groups(item):
+            return resolver.candidate_groups([item], "10", "4", KEY, True, packages=True)
+        self.assertFalse(groups(artifact(1, "toolchain", 5)))
+        self.assertFalse(groups(artifact(1, "packages", 5, key="c" * 64)))
+        self.assertFalse(groups(artifact(4, "packages", 5)))
+        item = artifact(1, "packages", 5)
+        for field, value in [("expired", True), ("digest", "unknown")]:
+            with self.subTest(field=field), patch.dict(item, {field: value}):
+                self.assertFalse(groups(item))
+        item["workflow_run"]["head_sha"] = resolver.LEGACY_BUILD
+        item["name"] = "checkpoint-packages-1-1"
+        self.assertFalse(groups(item))
+
+    def test_packages_metadata_error_produces_a_clean_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = Path(temp) / "output"
+            env = {"CACHE_KEY": KEY, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "test/repo",
+                   "GITHUB_REPOSITORY_ID": "10", "GITHUB_RUN_ID": "4", "GITHUB_SHA": SHA, "GITHUB_OUTPUT": str(result)}
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", "--packages"]), \
+                    patch.object(resolver, "api", side_effect=subprocess.CalledProcessError(1, ["gh"])) as api:
+                resolver.main()
+                api.assert_called_once()
+            self.assertEqual(result.read_text().splitlines(), ["run-id=", "attempt=", "sha=", "packages-id="])
+
     def test_pair_selection_and_partial_fallback(self):
         items = [artifact(1, "toolchain", 11), artifact(1, "rust", 12),
                  artifact(2, "toolchain", 21), artifact(2, "llvm", 22), artifact(3, "toolchain", 31)]

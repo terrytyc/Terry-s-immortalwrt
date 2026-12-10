@@ -12,6 +12,7 @@ for cache in dl/go-mod-cache tmp/go-build dl/cargo dl/rustc; do
         rm -rf -- "$cache"
     fi
 done
+[[ ${2:-} != --prune-only ]] || exit 0
 
 # Keep zero-filled regions sparse until compression. The boot and root copies
 # only write inside their partitions. Padding leaves the existing GPT intact.

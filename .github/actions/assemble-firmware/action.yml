@@ -1,0 +1,79 @@
+name: Assemble and verify a personalized firmware image
+description: Provision and check the delivered image on one, two and four ports
+inputs:
+  request-id:
+    description: Optional private provisioning request
+    required: false
+  pppoe-credentials:
+    description: Credentials for a private provisioning request
+    required: false
+  pppoe-provisioning-script:
+    description: Saved provisioning script for manual dispatch
+    required: false
+outputs:
+  date:
+    description: Beijing packaging date
+    value: ${{ steps.delivery.outputs.date }}
+runs:
+  using: composite
+  steps:
+    - name: Prepare sparse firmware image assembly
+      shell: bash
+      run: |
+        sudo apt-get install -y --no-install-recommends e2fsprogs qemu-system-x86 ovmf python3-pexpect
+        bash scripts/prepare-image-space.sh "$SOURCE_DIR"
+
+    - name: Add the private PPPoE provisioning file
+      env:
+        REQUEST_ID: ${{ inputs.request-id }}
+        PPPOE_CREDENTIALS: ${{ inputs.pppoe-credentials }}
+        PPPOE_EXPECTED_FILE: ${{ (inputs.request-id || github.event.inputs.pppoe_username) && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
+        PPPOE_PROVISIONING_SCRIPT: ${{ inputs.pppoe-provisioning-script }}
+      shell: bash
+      run: python3 scripts/provision-pppoe.py "$SOURCE_DIR/files/etc/uci-defaults/99-terry-pppoe-local"
+
+    - name: Assemble the firmware from the compiled packages
+      shell: bash
+      run: |
+        available=$(df -B1 --output=avail "$SOURCE_DIR" | tail -1)
+        printf 'Image assembly started with %s MiB free.\n\n' \
+          "$((available / 1024 / 1024))" >> "$GITHUB_STEP_SUMMARY"
+        df -h "$SOURCE_DIR"
+        if (( available < 2 * 1024 * 1024 * 1024 )); then
+          echo '::error::Less than 2 GiB remains for package installation and sparse image assembly.'
+          exit 1
+        fi
+        # Build the private image and its manifest. profiles.json is for a firmware selector.
+        for goal in package/install target/install; do
+          make -C "$SOURCE_DIR" -j"$(nproc)" "$goal" V=s
+        done
+
+    - name: Validate and collect the firmware
+      id: delivery
+      env:
+        PPPOE_EXPECTED_FILE: ${{ (inputs.request-id || github.event.inputs.pppoe_username) && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
+      shell: bash
+      run: |
+        cd "$SOURCE_DIR/bin/targets/x86/64"
+        shopt -s nullglob
+        images=(*-ext4-combined-efi.img.gz)
+        manifests=(*.manifest)
+        if (( ${#images[@]} != 1 || ${#manifests[@]} != 1 )); then
+          echo '::error::Expected one compressed ext4 UEFI image and its package manifest.'
+          exit 1
+        fi
+        image=${images[0]}
+        release=$(sed -n 's/^CONFIG_VERSION_NUMBER="\([0-9.]*\)"$/\1/p' "$SOURCE_DIR/.config")
+        bash "$GITHUB_WORKSPACE/scripts/verify-firmware.sh" "$image" "${manifests[0]}" "$release"
+        artifact="$RUNNER_TEMP/firmware-artifact"
+        build_date=$(TZ=Asia/Shanghai date +%F)
+        bash "$GITHUB_WORKSPACE/scripts/collect-firmware.sh" "$image" "${manifests[0]}" \
+          "$SOURCE_DIR/.terry-source-versions" "$artifact" "$build_date"
+        echo "date=$build_date" >> "$GITHUB_OUTPUT"
+        {
+          printf '### Firmware verified\n\n```text\n'
+          cat "$artifact/SHA256SUMS"
+          printf '\nSelected package versions:\n'
+          awk '$1 ~ /^(apk-openssl|dnsmasq-full|adguardhome|luci-app-adguardhome|luci-app-passwall|luci-app-oaf|luci-app-onliner|luci-app-pushbot|sing-box|xray-core)$/ { print }' "${manifests[0]}"
+          printf '```\n'
+        } >> "$GITHUB_STEP_SUMMARY"

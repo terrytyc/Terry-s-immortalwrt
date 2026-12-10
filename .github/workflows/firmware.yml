@@ -19,18 +19,22 @@ on:
         required: false
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
   firmware:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
+    env:
+      GITHUB_REPOSITORY_VISIBILITY: ${{ github.event.repository.private && 'private' || 'public' }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: ./.github/actions/runner-setup
@@ -62,7 +66,90 @@ jobs:
             exit 1
           fi
 
+      - name: Find compatible compiled packages
+        id: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          read -r base_key < "$SOURCE_DIR/.terry-checkpoint-key"
+          [[ $base_key =~ ^[0-9a-f]{64}$ ]]
+          # Source versions, compiler inputs and the runner are covered by the base key.
+          CACHE_KEY=$({
+            printf '%s\n' "$base_key"
+            git ls-tree -r HEAD -- scripts/package-checkpoint.py .github/workflows/firmware.yml
+          } | sha256sum | cut -d ' ' -f 1)
+          echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
+          export CACHE_KEY
+          python3 scripts/resolve-toolchain-checkpoint.py --packages
+
+      - name: Download matching compiled packages
+        id: download
+        if: steps.packages.outputs.packages-id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.packages.outputs.run-id }}
+          artifact-ids: ${{ steps.packages.outputs.packages-id }}
+          path: ${{ runner.temp }}/prior-packages
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Restore the compiled packages
+        id: restore
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
+        env:
+          PRIOR_SHA: ${{ steps.packages.outputs.sha }}
+          PRIOR_RUN_ID: ${{ steps.packages.outputs.run-id }}
+          PRIOR_ATTEMPT: ${{ steps.packages.outputs.attempt }}
+          PACKAGES_KEY: ${{ steps.packages.outputs.key }}
+        run: python3 scripts/package-checkpoint.py restore "$RUNNER_TEMP/prior-packages/state.tar.zst"
+
+      - name: Remove the downloaded packages archive
+        if: steps.packages.outputs.packages-id != ''
+        run: rm -rf -- "$RUNNER_TEMP/prior-packages"
+
+      - name: Assemble and verify with reused packages
+        id: warm
+        if: steps.restore.outcome == 'success'
+        continue-on-error: true
+        uses: ./.github/actions/assemble-firmware
+        with:
+          request-id: ${{ inputs.request_id }}
+          pppoe-credentials: ${{ secrets.PPPOE_CREDENTIALS }}
+          pppoe-provisioning-script: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
+
+      - name: Reset an unusable package build
+        id: reset
+        if: steps.restore.outcome == 'failure' || steps.warm.outcome == 'failure'
+        run: |
+          [[ "$SOURCE_DIR" == "$GITHUB_WORKSPACE/.build/immortalwrt" ]]
+          chmod -R u+w -- "$SOURCE_DIR"
+          rm -rf -- "$SOURCE_DIR" "$RUNNER_TEMP/firmware-artifact"
+          rm -f -- "$RUNNER_TEMP/.terry-pppoe-checksum"
+          echo '软件包检查点未通过恢复或成品验收，使用干净工具链重编。' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: ./.github/actions/restore-state
+        if: steps.reset.outcome == 'success'
+        with:
+          artifact-id: ${{ inputs.toolchain-id }}
+      - uses: ./.github/actions/restore-state
+        if: steps.reset.outcome == 'success'
+        with:
+          artifact-id: ${{ inputs.rust-id }}
+
+      - name: Record the compiler tree before building packages
+        id: baseline
+        if: steps.warm.outcome != 'success'
+        continue-on-error: true
+        env:
+          PACKAGES_KEY: ${{ steps.packages.outputs.key }}
+        run: python3 scripts/package-checkpoint.py baseline
+
       - name: Compile the firmware packages from source
+        if: steps.warm.outcome != 'success'
         run: |
           df -h "$SOURCE_DIR"
           shopt -s nullglob
@@ -71,67 +158,54 @@ jobs:
           # Build world's package prerequisite, including its cleanup and completion stamp.
           make -C "$SOURCE_DIR" -j"$(nproc)" "${target_stamps[0]}/.package_compile" V=s
 
-      - name: Prepare sparse firmware image assembly
-        run: |
-          sudo apt-get install -y --no-install-recommends e2fsprogs qemu-system-x86 ovmf python3-pexpect
-          bash scripts/prepare-image-space.sh "$SOURCE_DIR"
-
-      - name: Add the private PPPoE provisioning file
+      - name: Pack the compiled packages before provisioning
+        id: pack
+        if: steps.baseline.outcome == 'success'
+        continue-on-error: true
         env:
-          REQUEST_ID: ${{ inputs.request_id }}
-          PPPOE_CREDENTIALS: ${{ secrets.PPPOE_CREDENTIALS }}
-          PPPOE_EXPECTED_FILE: ${{ (inputs.request_id || github.event.inputs.pppoe_username) && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
-          PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
-        run: python3 scripts/provision-pppoe.py "$SOURCE_DIR/files/etc/uci-defaults/99-terry-pppoe-local"
-
-      - name: Assemble the firmware from the compiled packages
+          PACKAGES_KEY: ${{ steps.packages.outputs.key }}
         run: |
-          available=$(df -B1 --output=avail "$SOURCE_DIR" | tail -1)
-          printf 'Image assembly started with %s MiB free.\n\n' \
-            "$((available / 1024 / 1024))" >> "$GITHUB_STEP_SUMMARY"
-          df -h "$SOURCE_DIR"
-          if (( available < 2 * 1024 * 1024 * 1024 )); then
-            echo '::error::Less than 2 GiB remains for package installation and sparse image assembly.'
-            exit 1
+          bash scripts/prepare-image-space.sh "$SOURCE_DIR" --prune-only
+          python3 scripts/package-checkpoint.py save "$RUNNER_TEMP/state.tar.zst"
+
+      - name: Save the compiled packages checkpoint
+        id: save
+        if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        uses: ./.github/actions/save-state
+        with:
+          stage: packages
+          cache-key: ${{ steps.packages.outputs.key }}
+
+      - name: Release the local packages archive
+        if: steps.warm.outcome != 'success'
+        env:
+          SAVED: ${{ steps.save.outcome }}
+        run: |
+          rm -f -- "$RUNNER_TEMP/state.tar.zst"
+          if [[ "$SAVED" != success ]]; then
+            echo '::warning::Compiled packages could not be cached for the next build.'
           fi
-          # Build the private image and its manifest. profiles.json is for a firmware selector.
-          for goal in package/install target/install; do
-            make -C "$SOURCE_DIR" -j"$(nproc)" "$goal" V=s
-          done
 
       - name: Validate and collect the firmware
         id: delivery
+        if: steps.warm.outcome != 'success'
+        uses: ./.github/actions/assemble-firmware
+        with:
+          request-id: ${{ inputs.request_id }}
+          pppoe-credentials: ${{ secrets.PPPOE_CREDENTIALS }}
+          pppoe-provisioning-script: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
+
+      - name: Report package reuse
+        if: steps.warm.outcome == 'success'
         env:
-          PPPOE_EXPECTED_FILE: ${{ (inputs.request_id || github.event.inputs.pppoe_username) && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
-        run: |
-          cd "$SOURCE_DIR/bin/targets/x86/64"
-          shopt -s nullglob
-          images=(*-ext4-combined-efi.img.gz)
-          manifests=(*.manifest)
-          if (( ${#images[@]} != 1 || ${#manifests[@]} != 1 )); then
-            echo '::error::Expected one compressed ext4 UEFI image and its package manifest.'
-            exit 1
-          fi
-          image=${images[0]}
-          release=$(sed -n 's/^CONFIG_VERSION_NUMBER="\([0-9.]*\)"$/\1/p' "$SOURCE_DIR/.config")
-          bash "$GITHUB_WORKSPACE/scripts/verify-firmware.sh" "$image" "${manifests[0]}" "$release"
-          artifact="$RUNNER_TEMP/firmware-artifact"
-          build_date=$(TZ=Asia/Shanghai date +%F)
-          bash "$GITHUB_WORKSPACE/scripts/collect-firmware.sh" "$image" "${manifests[0]}" \
-            "$SOURCE_DIR/.terry-source-versions" "$artifact" "$build_date"
-          echo "date=$build_date" >> "$GITHUB_OUTPUT"
-          {
-            printf '### Firmware verified\n\n```text\n'
-            cat "$artifact/SHA256SUMS"
-            printf '\nSelected package versions:\n'
-            awk '$1 ~ /^(apk-openssl|dnsmasq-full|adguardhome|luci-app-adguardhome|luci-app-passwall|luci-app-oaf|luci-app-onliner|luci-app-pushbot|sing-box|xray-core)$/ { print }' "${manifests[0]}"
-            printf '```\n'
-          } >> "$GITHUB_STEP_SUMMARY"
+          SOURCE_RUN: ${{ steps.packages.outputs.run-id }}
+        run: echo "已复用运行 $SOURCE_RUN 的源码软件包，本次拨号配置与镜像已重新验收。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Save the private firmware artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: immortalwrt-x86-64-uefi-${{ steps.delivery.outputs.date }}-${{ github.run_number }}${{ github.run_attempt != 1 && format('-attempt-{0}', github.run_attempt) || '' }}
+          name: immortalwrt-x86-64-uefi-${{ steps.warm.outputs.date || steps.delivery.outputs.date }}-${{ github.run_number }}${{ github.run_attempt != 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/firmware-artifact/
           if-no-files-found: error
           retention-days: 7

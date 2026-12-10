@@ -1,4 +1,5 @@
-"""Select trusted, compatible toolchain artifacts; an unavailable cache is a miss."""
+"""Select compatible build checkpoints from trusted GitHub Actions runs."""
+import argparse
 import hashlib
 import json
 import os
@@ -11,10 +12,13 @@ from pathlib import Path
 
 LEGACY_BUILD = "dc6781db8b9258e31ab1e6746cd7c748225a7755"
 LEGACY_SOURCES = "e3254ded5bc84e27c6023ca7503b0af567213dc6c5de8fbe385ae70bfd52a7ec"
-# This audited reader replaces the archived first-boot network script before use.
-LEGACY_RECIPE = "ec0c264ad1ba09d74a186fa4622a10650b6b07a2da4eacf831b16d7ca32067e3"
+# Both audited readers replace the archived first-boot network script before use.
+LEGACY_RECIPES = {
+    "ec0c264ad1ba09d74a186fa4622a10650b6b07a2da4eacf831b16d7ca32067e3",
+    "69381c1eb84104e6a8f95ebe9bc1ece0cc97c2966d5492e839737ba6d1a2a77b",  # lightweight Rust recovery
+}
 WORKFLOW_PREFIX = {".github/workflows/build.yml": "", ".github/workflows/build-router.yml": "build / "}
-NAME = re.compile(r"checkpoint-(toolchain|llvm|rust)-([1-9]\d*)-([1-9]\d*)(?:-([a-f0-9]{64}))?")
+NAME = re.compile(r"checkpoint-(toolchain|llvm|rust|packages)-([1-9]\d*)-([1-9]\d*)(?:-([a-f0-9]{64}))?")
 
 
 def api(endpoint, collection=None):
@@ -36,7 +40,7 @@ def audited_legacy_recipe(current):
                                        ".github/actions/save-state", ".github/actions/restore-state",
                                        "scripts/checkpoint-key.sh", "scripts/rebind-checkpoint.sh",
                                        "scripts/restore-base-checkpoint.sh"])
-    return hashlib.sha256(entries).hexdigest() == LEGACY_RECIPE
+    return hashlib.sha256(entries).hexdigest() in LEGACY_RECIPES
 
 
 @lru_cache(maxsize=None)
@@ -61,7 +65,7 @@ def legacy_inputs_match(source_dir, image_version):
     return hashlib.sha256(sources).hexdigest() == LEGACY_SOURCES
 
 
-def candidate_groups(artifacts, repo_id, current_run, key, allow_legacy=False):
+def candidate_groups(artifacts, repo_id, current_run, key, allow_legacy=False, *, packages=False):
     groups = {}
     now = datetime.now(timezone.utc)
     for item in artifacts:
@@ -69,6 +73,8 @@ def candidate_groups(artifacts, repo_id, current_run, key, allow_legacy=False):
         if not match:
             continue
         stage, run_id, attempt, artifact_key = match.groups()
+        if (stage == "packages") != packages or (packages and artifact_key is None):
+            continue
         run = item.get("workflow_run") or {}
         sha = run.get("head_sha") or ""
         if (run_id == current_run or str(run.get("id")) != run_id or run.get("head_branch") != "main"
@@ -128,25 +134,37 @@ def producers(jobs, group, prefix):
                 and steps.get("Restore and rebind the prior Rust checkpoint") == "success"
                 and steps.get("Save the reused Rust checkpoint") == "success"):
             stages.add("rust")
+        if (name == prefix + "firmware / firmware"
+                and steps.get("Compile the firmware packages from source") == "success"
+                and steps.get("Validate and collect the firmware") == "success"
+                and steps.get("Save the compiled packages checkpoint") == "success"):
+            stages.add("packages")
     return stages
 
 
-def select_checkpoint(repo, repo_id, current_run, current_sha, key, allow_legacy=False):
+def select_checkpoint(repo, repo_id, current_run, current_sha, key, allow_legacy=False, *, packages=False):
     endpoint = f"repos/{repo}/actions"
     groups = candidate_groups(api(f"{endpoint}/artifacts?per_page=100", "artifacts"), repo_id,
-                              current_run, key, allow_legacy)
+                              current_run, key, allow_legacy, packages=packages)
     best = None
     for group in sorted(groups, reverse=True):
         run_id, attempt, sha, legacy = group
         ids = groups[group]
-        if not ids.get("toolchain") or not compatible_revision(sha, current_sha, legacy):
+        if not ids.get("packages" if packages else "toolchain") or not compatible_revision(sha, current_sha, legacy):
             continue
         url = f"{endpoint}/runs/{run_id}"
-        run = api(url)
+        attempt_url = f"{url}/attempts/{attempt}"
+        run = api(attempt_url if packages else url)
         if not trusted_run(run, run_id, attempt, sha, repo_id):
             continue
-        jobs = api(f"{url}/attempts/{attempt}/jobs?per_page=100", "jobs")
+        if packages and (run.get("run_attempt") != attempt or run.get("conclusion") != "success"):
+            continue
+        jobs = api(f"{attempt_url}/jobs?per_page=100", "jobs")
         stages = producers(jobs, group, WORKFLOW_PREFIX[run["path"]])
+        if packages:
+            if "packages" in stages:
+                return {"run-id": run_id, "attempt": attempt, "sha": sha, "packages-id": ids["packages"]}
+            continue
         if "toolchain" not in stages:
             continue
         selected = {"run-id": run_id, "attempt": attempt, "sha": sha,
@@ -161,23 +179,32 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, key, allow_legacy
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--packages", action="store_true", help="select a previously verified package build")
+    packages = parser.parse_args().packages
     key = os.environ["CACHE_KEY"]
     if not re.fullmatch(r"[0-9a-f]{64}", key):
-        raise SystemExit("Invalid toolchain cache key")
+        raise SystemExit("Invalid checkpoint key")
     selected = None
     if os.environ["GITHUB_REF"] == "refs/heads/main":
         try:
-            allow_legacy = legacy_inputs_match(os.environ["SOURCE_DIR"], os.getenv("ImageVersion"))
+            allow_legacy = not packages and legacy_inputs_match(os.environ["SOURCE_DIR"], os.getenv("ImageVersion"))
             selected = select_checkpoint(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REPOSITORY_ID"],
-                                         os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"], key, allow_legacy)
+                                         os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"], key, allow_legacy,
+                                         packages=packages)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             print("Could not verify checkpoint metadata; continuing with a clean build.")
-    values = selected or {"run-id": "", "attempt": "", "sha": "", "base-id": "", "llvm-id": "",
-                          "rust-id": "", "legacy": "false"}
+    empty = {"run-id": "", "attempt": "", "sha": ""}
+    empty.update({"packages-id": ""} if packages else
+                 {"base-id": "", "llvm-id": "", "rust-id": "", "legacy": "false"})
+    values = selected or empty
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         for field, value in values.items():
             print(f"{field}={value}", file=output)
-    kind = "base + Rust" if values["rust-id"] else "base + LLVM" if values["llvm-id"] else "base only"
+    if packages:
+        kind = "packages"
+    else:
+        kind = "base + Rust" if values["rust-id"] else "base + LLVM" if values["llvm-id"] else "base only"
     print("Checkpoint candidate:", values["run-id"] or "none", kind if selected else "(clean build)")
 
 
