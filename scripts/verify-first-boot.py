@@ -1,5 +1,4 @@
 """Exercise the distributed bytes on fresh UEFI disks. The serial stream stays private."""
-import hmac
 import os
 import re
 import shutil
@@ -60,19 +59,8 @@ def boot(disk, release, ports, temp, expected):
         else:
             raise SystemExit(f"{ports}-port guest did not complete its first-boot checks")
         if vm.match.group(1) != "0":
-            failed = re.findall(r"(?m)^TERRY_FAIL ([a-z0-9-]+)\r?$", vm.before)
+            failed = re.findall(r"(?m)^TERRY_FAIL ([a-z0-9-]+)\r*$", vm.before)
             raise SystemExit(f"{ports}-port guest failed: " + ", ".join(failed))
-        if expected is not None:
-            actual = re.findall(r"(?m)^TERRY_WAN_DIGEST ([0-9a-f]{64})\r?$", vm.before)
-            if len(actual) != 1 or not hmac.compare_digest(actual[0], expected):
-                lines = [line for line in vm.before.splitlines() if "TERRY_WAN_DIGEST" in line]
-                generic = re.findall(r"TERRY_WAN_DIGEST ([0-9a-f]{64})", vm.before)
-                print(f"Digest diagnostics: strict={len(actual)}, matching-lines={len(lines)}, "
-                      f"generic={len(generic)}, generic-matches={expected in generic}", flush=True)
-                for kind in ("SHA_OK", "HASH_SAMPLE_OK", "HASH_SAMPLE_BAD", "SHA_MISSING"):
-                    if kind in vm.before:
-                        print("Guest diagnostic: " + kind, flush=True)
-                raise SystemExit(f"{ports}-port guest PPPoE credentials differ from the request")
         print(f"PASS {ports}-port UEFI first boot and factory settings", flush=True)
     except (pexpect.EOF, pexpect.TIMEOUT):
         # A raw console dump may include private router data.
@@ -95,6 +83,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as name:
         # Sector-aligned text on a separate disk avoids unreliable multiline serial input.
         script = Path(__file__).with_name("check-guest-defaults.sh").read_bytes()
+        if expected is not None:
+            # Compare inside the isolated guest; only named pass/fail checks cross the console.
+            script += b"\n# TERRY_EXPECTED " + expected.encode("ascii") + b"\n"
         (Path(name) / "checks.raw").write_bytes(script + b"\n" * (-len(script) % 512))
         for ports in (2, 4):
             boot(disk, release, ports, Path(name), expected)
