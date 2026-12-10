@@ -137,4 +137,5 @@ check(bool(repos) and all(x.startswith(base) and x.endswith('/packages.adb') for
 check(any('/targets/x86/64/' in x for x in repos) and any('/packages/x86_64/' in x for x in repos), 'target and package feed architecture')
 sys.exit(bool(failures))
 PY
+sudo bash "$project/.github/firmware-validation/verify-apk.sh" "$work/root" || failed=1
 exit "$failed"

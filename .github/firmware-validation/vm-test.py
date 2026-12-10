@@ -72,6 +72,8 @@ class Machine:
                 for label, pattern in [("firmware", b"BdsDxe"), ("grub", b"GRUB"), ("kernel", b"Linux version"), ("init", b"procd:"), ("console", b"activate this console"), ("prompt", b"root@")]:
                     if pattern in buf:
                         self.boot_evidence.add(label)
+                if re.search(rb"(?:terry-network-pending.{0,85}Read-only file system|Read-only file system.{0,85}terry-network-pending)", buf, re.I):
+                    self.boot_evidence.add("marker-readonly")
                 if needle.encode() in buf:
                     return buf
             if self.proc.poll() is not None:
@@ -87,6 +89,8 @@ class Machine:
         token = "TERRY_NET_" + uuid.uuid4().hex
         self.send("printf '\\n%s%s\\n' '" + token[:8] + "' '" + token[8:] + "'")
         self.wait_for(token, 115)
+        if "marker-readonly" in self.boot_evidence:
+            print("OBSERVED early boot could not create the network defaults marker on the read-only root", flush=True)
 
     def probes(self, script, count, scope):
         token = "TERRY_DONE_" + uuid.uuid4().hex
@@ -105,6 +109,8 @@ class Machine:
         # Selected numerical facts, never general-purpose guest text.
         for key, val in re.findall(rb"(?m)^TERRY_NUMBER (tmp_kib|ram_kib|ports_count) ([0-9]+)\r?$", data):
             print(scope + "." + key.decode() + "=" + val.decode(), flush=True)
+        for key, val in re.findall(rb"(?m)^TERRY_SETTING ([A-Za-z0-9_.-]+) ([A-Za-z0-9_., -]{1,95})\r?$", data):
+            print(scope + ".observed." + key.decode() + "=" + val.decode(), flush=True)
         for host, release in sorted(set(re.findall(rb"(?m)^TERRY_FEED ([a-zA-Z0-9.-]+) ([0-9.]+|other)\r?$", data))):
             print(scope + ".apk.feed=" + host.decode() + " release=" + release.decode(), flush=True)
 
@@ -146,6 +152,17 @@ repository_check() {
     [ -n "$urls" ] && ! printf '%s\n' "$urls" | grep -Evq '^https://(downloads|mirror)\.immortalwrt\.org/releases/25\.12\.2/'
 }
 dns_runtime() { pidof dnsmasq >/dev/null && grep -hsE '^cache-size=0$' /var/etc/dnsmasq.conf.* | grep -q .; }
+for key in network.globals.packet_steering dhcp.lan.start dhcp.lan.limit dhcp.lan.leasetime dhcp.lan.ra dhcp.lan.dhcpv6 dhcp.lan.ndp; do
+  val="$(uci -q get "$key" || echo absent)"; printf '\nTERRY_SETTING %s %s\n' "$key" "$val"
+done
+for key in flow_offloading flow_offloading_hw fullcone; do
+  printf '\nTERRY_SETTING fw.%s %s\n' "$key" "$(uci -q get "firewall.@defaults[0].$key" || echo absent)"
+done
+for key in interface localservice cachesize rebind_protection sequential_ip; do
+  printf '\nTERRY_SETTING dns.%s %s\n' "$key" "$(uci -q get "dhcp.@dnsmasq[0].$key" || echo absent)"
+done
+printf '\nTERRY_SETTING bridge %s\n' "$(ls /sys/class/net/br-lan/brif | tr '\n' ' ')"
+if [ -f /etc/uci-defaults/98-terry-network-defaults ]; then echo 'TERRY_SETTING defaults98 present'; else echo 'TERRY_SETTING defaults98 removed'; fi
 check efi test -d /sys/firmware/efi
 check root.ext4 root_ext4
 check os.signature os_signature
@@ -185,6 +202,14 @@ check firewall.software_offload_off eq 'firewall.@defaults[0].flow_offloading' 0
 check firewall.hardware_offload_off eq 'firewall.@defaults[0].flow_offloading_hw' 0
 check firewall.live_no_flowtable no_flowtable
 check web.service pidof uhttpd
+adguard_rpc() {
+  v="$(ubus call luci.adguardhome get_version)" && [ -n "$(echo "$v" | jsonfilter -e '@.version')" ] && [ -n "$(echo "$v" | jsonfilter -e '@.plugin_version')" ]
+}
+oaf_rpc() {
+  reply="$(ubus call fwx common '{"api":"get_init_status","data":{}}')" && [ "$(echo "$reply" | jsonfilter -e '@.code')" = 2000 ] && [ -n "$(echo "$reply" | jsonfilter -e '@.data.init_status')" ]
+}
+check app.adguard_rpc adguard_rpc
+check app.oaf_rpc oaf_rpc
 check app.xray xray version
 check app.sing_box sing-box version
 check app.adguardhome sh -c 'for bin in AdGuardHome adguardhome; do command -v "$bin" >/dev/null && exec "$bin" --version; done; exit 1'

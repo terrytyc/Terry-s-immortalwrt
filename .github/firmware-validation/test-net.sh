@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'printf "FAIL client fixture line %s status %s\n" "$LINENO" "$?" >&2' ERR
 
 # All generated devices are local to this disposable VM test. Neither LAN
 # bridge has a host address, an uplink or a connection to the other bridge.
-state=/run/terry-fw-lan-probe
+state=/var/tmp/terry-fw-lan-probe
 gateway=192.168.1.254
 
 setup() {
@@ -52,11 +53,14 @@ setup() {
 #!/bin/sh
 case "$1" in
   bound|renew)
-    printf '%s\n' "$ip" "$lease" "$subnet" "$router" "$dns" "$domain" > "/run/terry-fw-lan-probe/lease-$interface"
+    printf '%s\n' "$ip" "$lease" "$subnet" "$router" "$dns" "$domain" > "/var/tmp/terry-fw-lan-probe/lease-$interface"
     ;;
 esac
 HOOK
     chmod 700 "$state/lease-hook"
+    if ! "$state/lease-hook" deconfig; then
+        findmnt -n -o TARGET,OPTIONS -T "$state/lease-hook"; return 1
+    fi
     echo 'PASS isolated topology prepared'
 }
 
@@ -71,7 +75,7 @@ cleanup() {
         ip link del "ttybr$i" 2>/dev/null || :
     done
     for tap in ttywan0 ttylan1 ttylan2; do ip tuntap del dev "$tap" mode tap 2>/dev/null || :; done
-    rm -rf -- /run/terry-fw-lan-probe
+    rm -rf -- /var/tmp/terry-fw-lan-probe
 }
 
 passed() { printf 'PASS %s\n' "$*"; }
@@ -83,9 +87,12 @@ check() {
 
 test_clients() {
     local count=$1 failures=0 i ns iface offer expected host ip lease subnet routers servers domain configured
+    local -a actual_ips=()
     local client=(udhcpc)
     if ! command -v udhcpc >/dev/null; then client=(busybox udhcpc); fi
-    test -x "$state/lease-hook"
+    if [[ ! -x "$state/lease-hook" ]]; then
+        echo 'FAIL DHCP client lease callback is missing or inaccessible'; return 1
+    fi
     for ((i=1; i<=count; i++)); do
         ns="ttyns$i"; iface="ttyclient$i"; host="terry-probe$i"; expected="192.168.1.$((99+i))"; offer="$state/lease-$iface"
         rm -f -- "$offer"
@@ -105,14 +112,15 @@ test_clients() {
             failed "$iface did not complete DHCP DORA within 48 seconds"
             configured="192.168.1.$((220+i))"
         fi
+        actual_ips[$i]="$configured"
         ip -n "$ns" addr replace "$configured/24" dev "$iface"
         local answer=''
         for _ in 1 2 3; do
             answer=$(ip netns exec "$ns" dig +time=3 +tries=1 +short "@$gateway" "$host.lan." A 2>/dev/null) || :
-            [[ "$answer" == "$expected" ]] && break
+            [[ "$answer" == "$configured" ]] && break
             sleep 1
         done
-        check "$iface LAN DNS $host.lan" "$answer" "$expected"
+        check "$iface LAN DNS $host.lan" "$answer" "$configured"
     done
     if ((count == 2)); then
         ip -n ttyns1 route replace default via "$gateway" dev ttyclient1
@@ -121,7 +129,7 @@ test_clients() {
         else
             failed 'LAN client did not reach isolated PPPoE gateway'
         fi
-        if ip netns exec ttyns1 ping -c 2 -W 3 -w 9 192.168.1.101 >/dev/null; then
+        if ip netns exec ttyns1 ping -c 2 -W 3 -w 9 "${actual_ips[2]}" >/dev/null; then
             passed 'guest bridged traffic from eth1 client to eth2 client'
         else
             failed 'no client-to-client forwarding across the two guest LAN ports'
