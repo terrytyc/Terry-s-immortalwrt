@@ -144,9 +144,15 @@ _shape_create() {
 			shape_error='入口队列或专用 IFB 已被占用'
 			return 1
 		fi
-		ip link add name ifb-terry-net alias "terry-net-shape:$idx" type ifb || return 1
+		# Linux 6.12 ignores IFLA_IFALIAS when creating a link. Set it afterwards.
+		ip link add name ifb-terry-net type ifb || return 1
 		ifidx=$(_shape_index ifb-terry-net) || return 1
-		ip link set dev ifb-terry-net up || return 1
+		if ! ip link set dev ifb-terry-net alias "terry-net-shape:$idx" up || ! _shape_ifb; then
+			if [ "$ifidx" = "$(_shape_index ifb-terry-net)" ]; then
+				ip link del dev ifb-terry-net type ifb || shape_error='设置 IFB 标记失败，未能清理临时设备'
+			fi
+			return 1
+		fi
 		_shape_root ifb-terry-net 7ea2 "$down" || return 1
 	fi
 	[ "$up" = 0 ] || _shape_root "$dev" 7ea1 "$up" || return 1
