@@ -1,0 +1,54 @@
+name: QA one LuCI source package
+on:
+  push:
+    branches: [codex/verify-package-leaf]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  leaf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      GITHUB_REPOSITORY_VISIBILITY: private
+      SOURCE_RUN: '48572354135'
+      SOURCE_SHA: 20ff5a727b910b0345ae98d931d19e66bd87b100
+      PREVIOUS_PACKAGES_KEY: 0ee3c9fc6c928409e5d3581346d69ff6a4cb500133177ad4d557e4b24eedab3e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/runner-setup
+
+      - name: Download the three accepted disposable QA inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/leaf-qa"
+          cd "$RUNNER_TEMP/leaf-qa"
+          while read -r stage id digest; do
+            endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+            gh api "$endpoint" | jq -e --arg sha "$SOURCE_SHA" --arg run "$SOURCE_RUN" --arg digest "sha256:$digest" \
+              '.expired == false and .workflow_run.head_sha == $sha and (.workflow_run.id | tostring) == $run and .digest == $digest' >/dev/null
+            gh api "$endpoint/zip" > "$stage.zip"
+            printf '%s  %s.zip\n' "$digest" "$stage" | sha256sum --check
+            [[ $(unzip -Z1 "$stage.zip") == state.tar.zst ]]
+            unzip -p "$stage.zip" state.tar.zst > "$stage.tar.zst"
+            rm "$stage.zip"
+          done <<'ARTIFACTS'
+          base 16417174072 f09820d7f0043640fdef6c3934896f0fb9adea0397143f26548c20b1a60d5b51
+          rust 16417428901 962790695fe4d90c8f7c9381b6f3291025bcf55c19de1e9bacdeae2eff00dd8d
+          packages 16427378725 5469339dc8e365db945acc641667ed388a38dec87331000ebc3160ab2a165178
+          ARTIFACTS
+
+      - name: Seal the accepted unpersonalized APKs with the new producer
+        run: |
+          bash .github/qa-leaf.sh seal
+
+      - name: Rebuild the OAF page on a clean compiler tree and verify its APK
+        run: |
+          bash .github/qa-leaf.sh verify
