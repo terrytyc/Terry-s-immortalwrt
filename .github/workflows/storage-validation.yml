@@ -1,0 +1,66 @@
+name: Verify private checkpoint storage
+on:
+  push:
+    branches: [codex/checkpoint-storage-validation]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  store:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      ref: ${{ steps.save.outputs.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Make a synthetic source fixture
+        run: |
+          root="$GITHUB_WORKSPACE/.build/immortalwrt"
+          echo "SOURCE_DIR=$root" >> "$GITHUB_ENV"
+          mkdir -p "$root"
+          git -C "$root" init -q
+          git -C "$root" -c user.email=ci@example.invalid -c user.name=CI commit --allow-empty -qm fixture
+          echo "private-storage-validation-$GITHUB_RUN_ID" > "$root/.config"
+          echo stable > "$root/.terry-source-versions"
+          echo '{}' > "$root/.terry-package-inputs.json"
+          SOURCE_DIR="$root" CACHE_KEY=$(printf 'a%.0s' {1..64}) bash scripts/stage-state.sh pack source
+      - name: Save the fixture via the production action
+        id: save
+        uses: ./.github/actions/save-state
+        with:
+          stage: source
+          cache-key: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  recover:
+    needs: store
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: echo "SOURCE_DIR=$GITHUB_WORKSPACE/.build/immortalwrt" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/restore-state
+        with:
+          stage: source
+          ref: ${{ needs.store.outputs.ref }}
+      - run: grep -Fxq "private-storage-validation-$GITHUB_RUN_ID" "$SOURCE_DIR/.config"
+  cleanup-fixture:
+    if: always()
+    needs: [store,recover]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Remove only this disposable fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="terry-ci-checkpoint-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(printf 'a%.0s' {1..64})"
+          if item=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>/dev/null); then
+            jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" '.tag_name==$tag and .target_commitish==$sha and .author.login=="github-actions[bot]"' <<< "$item" >/dev/null
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          fi

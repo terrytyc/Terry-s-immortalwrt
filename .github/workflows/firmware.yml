@@ -29,7 +29,7 @@ on:
 
 permissions:
   actions: read
-  contents: read
+  contents: write
 
 jobs:
   firmware:
@@ -91,7 +91,7 @@ jobs:
 
       - name: Download matching compiled packages
         id: download
-        if: steps.packages.outputs.packages-id != '' || steps.partial.outputs.packages-id != ''
+        if: (steps.packages.outputs.packages-id && steps.packages.outputs.backend || steps.partial.outputs.packages-id && steps.partial.outputs.backend) == 'artifact'
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -103,9 +103,20 @@ jobs:
           merge-multiple: true
           digest-mismatch: error
 
+      - name: Download compiled packages from the private release
+        id: download-release
+        if: (steps.packages.outputs.packages-id && steps.packages.outputs.backend || steps.partial.outputs.packages-id && steps.partial.outputs.backend) == 'release'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.packages.outputs.packages-id || steps.partial.outputs.packages-id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/prior-packages"
+          python3 scripts/release-payload.py download "$RELEASE_ID" "$RUNNER_TEMP/prior-packages/state.tar.zst"
+
       - name: Restore the compiled packages
         id: restore
-        if: steps.download.outcome == 'success'
+        if: steps.download.outcome == 'success' || steps.download-release.outcome == 'success'
         continue-on-error: true
         env:
           PRIOR_SHA: ${{ steps.packages.outputs.sha || steps.partial.outputs.sha }}
@@ -200,11 +211,41 @@ jobs:
           REUSE: ${{ steps.packages.outputs.packages-id && '整套软件包已复用' || '已复用经校验的软件包，并从源码重编发生变更的 LuCI 包' }}
         run: echo "$REUSE。来源运行 $SOURCE_RUN，本次镜像已通过单口、双口和四口验收。" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Name the verified firmware bundle
+        env:
+          BUILD_DATE: ${{ steps.warm.outputs.date || steps.delivery.outputs.date }}
+        run: |
+          [[ "$BUILD_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          name="immortalwrt-x86-64-uefi-$BUILD_DATE-$GITHUB_RUN_NUMBER"
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then name="$name-attempt-$GITHUB_RUN_ATTEMPT"; fi
+          echo "FIRMWARE_NAME=$name" >> "$GITHUB_ENV"
+
       - name: Save the private firmware artifact
+        id: artifact
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: immortalwrt-x86-64-uefi-${{ steps.warm.outputs.date || steps.delivery.outputs.date }}-${{ github.run_number }}${{ github.run_attempt != 1 && format('-attempt-{0}', github.run_attempt) || '' }}
+          name: ${{ env.FIRMWARE_NAME }}
           path: ${{ runner.temp }}/firmware-artifact/
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+
+      - name: Save a private firmware release when artifact storage is unavailable
+        id: release
+        if: steps.artifact.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          zipfile="$RUNNER_TEMP/$FIRMWARE_NAME.zip"
+          (cd "$RUNNER_TEMP/firmware-artifact" && zip -q -0 "$zipfile" ./*)
+          python3 scripts/release-payload.py upload "$tag" "$zipfile" --filename "$FIRMWARE_NAME.zip"
+
+      - name: Link the private firmware bundle
+        env:
+          DOWNLOAD_URL: ${{ steps.artifact.outcome == 'success' && steps.artifact.outputs.artifact-url || steps.release.outputs.release-url }}
+        run: |
+          [[ "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts/"* ||
+             "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
+          printf '[下载已验收的私有固件 %s](%s)（保留 7 天）。\n' "$FIRMWARE_NAME" "$DOWNLOAD_URL" >> "$GITHUB_STEP_SUMMARY"

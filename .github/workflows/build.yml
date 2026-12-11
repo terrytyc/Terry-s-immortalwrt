@@ -30,14 +30,14 @@ jobs:
     needs: check-request
     permissions:
       actions: read
-      contents: read
+      contents: write
     uses: ./.github/workflows/toolchain.yml
 
   rust:
     needs: toolchain
     permissions:
       actions: read
-      contents: read
+      contents: write
     uses: ./.github/workflows/rust.yml
     with:
       source-ref: ${{ needs.toolchain.outputs.source-ref }}
@@ -51,7 +51,7 @@ jobs:
     needs: [toolchain, rust]
     permissions:
       actions: read
-      contents: read
+      contents: write
     uses: ./.github/workflows/firmware.yml
     with:
       source-ref: ${{ needs.toolchain.outputs.source-ref }}

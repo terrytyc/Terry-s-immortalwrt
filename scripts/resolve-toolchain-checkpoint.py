@@ -4,10 +4,10 @@ import json
 import os
 import re
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 
 WORKFLOW_PREFIX = {".github/workflows/build.yml": "", ".github/workflows/build-router.yml": "build / "}
@@ -15,6 +15,10 @@ KEY = r"[0-9a-f]{64}"
 NAME = re.compile(rf"checkpoint-(toolchain|llvm|rust|packages)-([1-9][0-9]*)-([1-9][0-9]*)-({KEY})(?:-({KEY}))?")
 COMPILERS = ("toolchain", "rust", "llvm")
 PARTIAL_CANDIDATE_LIMIT = 3
+RELEASE_LIFETIME = timedelta(days=30)
+BOT = "github-actions[bot]"
+CHUNK_SIZE = 1024 ** 3
+API_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
 
 
 class Origin(NamedTuple):
@@ -26,6 +30,8 @@ class Origin(NamedTuple):
 class Artifact(NamedTuple):
     id: int
     key: str
+    backend: str
+    published: Optional[datetime]
 
 
 def api(endpoint, collection=None):
@@ -33,6 +39,8 @@ def api(endpoint, collection=None):
     if collection:
         args += ["--paginate", "--slurp"]
     result = json.loads(subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=60))
+    if collection == "releases":  # This endpoint returns an array per page.
+        return [item for page in result for item in page]
     return [item for page in result for item in page[collection]] if collection else result
 
 
@@ -47,33 +55,120 @@ def compatible_revision(prior, current):
             and git_ok("cat-file", "-e", f"{prior}:scripts/checkpoint-inputs.py"))
 
 
-def candidate_groups(artifacts, repo_id, current_run, keys, mode):
+def timestamp(raw):
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else None
+    except (ValueError, AttributeError):
+        return None
+
+
+def positive(value):
+    return type(value) is int and value > 0
+
+
+def digest(value):
+    return isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value)
+
+
+def is_bot(user):
+    return isinstance(user, dict) and user.get("login") == BOT
+
+
+def artifact_sha(item, run_id, repo_id, now):
+    run = item.get("workflow_run")
+    expires = timestamp(item.get("expires_at"))
+    if (isinstance(run, dict) and str(run.get("id")) == run_id and run.get("head_branch") == "main"
+            and str(run.get("repository_id")) == repo_id and str(run.get("head_repository_id")) == repo_id
+            and item.get("expired") is False and positive(item.get("size_in_bytes"))
+            and digest(item.get("digest")) and expires and expires > now):
+        return run.get("head_sha")
+
+
+def sealed_assets(assets):
+    if not isinstance(assets, list):
+        return False
+    sizes = {}
+    ids = set()
+    for asset in assets:
+        if not isinstance(asset, dict):
+            return False
+        name, asset_id = asset.get("name"), asset.get("id")
+        if (not isinstance(name, str) or name in sizes or not positive(asset_id) or asset_id in ids
+                or asset.get("state") != "uploaded" or not positive(asset.get("size"))
+                or not digest(asset.get("digest")) or not is_bot(asset.get("uploader"))):
+            return False
+        sizes[name] = asset["size"]
+        ids.add(asset_id)
+    if "manifest.json" not in sizes:
+        return False
+    del sizes["manifest.json"]
+    if set(sizes) == {"state.tar.zst"}:
+        return sizes["state.tar.zst"] <= CHUNK_SIZE
+    # Reject gaps and unfinished parts in the listing. The downloader verifies the manifest and the complete payload.
+    if not 2 <= len(sizes) <= 999:
+        return False
+    names = [f"state.tar.zst.part{number:04d}" for number in range(1, len(sizes) + 1)]
+    return (set(sizes) == set(names) and all(sizes[name] == CHUNK_SIZE for name in names[:-1])
+            and sizes[names[-1]] <= CHUNK_SIZE)
+
+
+def release_sha(item, tag, repo, run_id, attempt, published, now):
+    sha = item.get("target_commitish")
+    if (item.get("name") == tag and is_bot(item.get("author"))
+            and item.get("draft") is False and item.get("prerelease") is True
+            and published and now - RELEASE_LIFETIME < published <= now
+            and item.get("body") == f"terry-ci-private-payload-v1 repo={repo} run={run_id} attempt={attempt} sha={sha} tag={tag}"
+            and sealed_assets(item.get("assets"))):
+        return sha
+
+
+def candidate_groups(items, repo, repo_id, current_run, keys, mode, backend):
     groups = {}
     now = datetime.now(timezone.utc)
-    for item in artifacts:
-        match = NAME.fullmatch(item.get("name", ""))
+    for item in items:
+        if not isinstance(item, dict) or not positive(item.get("id")):
+            continue
+        if backend == "release":
+            tag = item.get("tag_name")
+            name = tag[len("terry-ci-"):] if isinstance(tag, str) and tag.startswith("terry-ci-") else ""
+        else:
+            name = item.get("name")
+        match = NAME.fullmatch(name) if isinstance(name, str) else None
         if not match:
             continue
         stage, run_id, attempt, full_key, domain = match.groups()
-        if stage not in keys or (stage == "packages") != (domain is not None):
+        if stage not in keys or run_id == current_run or (stage == "packages") != (domain is not None):
             continue
         if (domain if mode == "partial" else full_key) != keys[stage]:
             continue
-        run = item.get("workflow_run") or {}
-        sha = run.get("head_sha") or ""
-        if (run_id == current_run or str(run.get("id")) != run_id or run.get("head_branch") != "main"
-                or str(run.get("repository_id")) != repo_id or str(run.get("head_repository_id")) != repo_id
-                or not re.fullmatch(r"[0-9a-f]{40}", sha) or not re.fullmatch(r"[1-9][0-9]*", str(item.get("id")))
-                or item.get("expired") is not False or item.get("size_in_bytes", 0) <= 0
-                or not re.fullmatch(r"sha256:[a-f0-9]{64}", item.get("digest") or "")):
-            continue
-        expires = datetime.fromisoformat(item["expires_at"].replace("Z", "+00:00"))
-        if expires <= now:
+        published = timestamp(item.get("published_at")) if backend == "release" else None
+        sha = (release_sha(item, tag, repo, run_id, attempt, published, now) if backend == "release"
+               else artifact_sha(item, run_id, repo_id, now))
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
             continue
         stages = groups.setdefault(Origin(int(run_id), int(attempt), sha), {})
-        # A producing attempt must identify exactly one immutable artifact for this stage.
-        stages[stage] = None if stage in stages else Artifact(int(item["id"]), full_key)
+        # A producing attempt must identify exactly one object for this stage on each backend.
+        stages[stage] = None if stage in stages else Artifact(item["id"], full_key, backend, published)
     return groups
+
+
+def catalog(repo, repo_id, current_run, keys, mode, backend):
+    endpoint = f"repos/{repo}"
+    try:
+        if backend == "release":
+            repository = api(endpoint)
+            if (not isinstance(repository, dict) or str(repository.get("id")) != repo_id
+                    or repository.get("private") is not True or not isinstance(repository.get("full_name"), str)
+                    or repository["full_name"].casefold() != repo.casefold()):
+                return {}
+            items = api(f"{endpoint}/releases?per_page=100", "releases")
+        else:
+            items = api(f"{endpoint}/actions/artifacts?per_page=100", "artifacts")
+        return candidate_groups(items, repo, repo_id, current_run, keys, mode, backend)
+    except API_ERRORS:
+        print(f"Could not verify the {backend} checkpoint catalog.")
+        return {}
 
 
 def trusted_run(run, origin, repo_id):
@@ -97,7 +192,7 @@ PRODUCERS = {
 
 
 def producers(jobs, origin, prefix):
-    stages = set()
+    stages = {}
     for job in jobs:
         if (job.get("run_id") != origin.run or job.get("run_attempt") != origin.attempt
                 or job.get("head_sha") != origin.sha or job.get("head_branch") != "main"
@@ -107,10 +202,21 @@ def producers(jobs, origin, prefix):
         if not name.startswith(prefix) or name[len(prefix):] not in PRODUCERS:
             continue
         stage, required = PRODUCERS[name[len(prefix):]]
-        completed = {step["name"] for step in job.get("steps", []) if step.get("conclusion") == "success"}
+        completed = {step["name"]: step for step in job.get("steps", []) if step.get("conclusion") == "success"}
         if all(step in completed for step in required):
-            stages.add(stage)
+            # Every producer names its save step second, between compilation and any later verification.
+            stages.setdefault(stage, []).append(completed[required[1]])
     return stages
+
+
+def published_during_save(obj, saves):
+    if obj.backend == "artifact":
+        return True  # Actions binds native artifacts to a run in its API.
+    for step in saves:
+        start, end = timestamp(step.get("started_at")), timestamp(step.get("completed_at"))
+        if start and end and start <= obj.published <= end:
+            return True
+    return False
 
 
 def priority(entry):
@@ -121,10 +227,15 @@ def priority(entry):
 
 def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode):
     endpoint = f"repos/{repo}/actions"
-    artifacts = api(f"{endpoint}/artifacts?per_page=100", "artifacts")
-    groups = candidate_groups(artifacts, repo_id, current_run, keys, mode)
-    candidates = [(origin, {s: artifact for s, artifact in members.items() if artifact})
-                  for origin, members in groups.items()]
+    groups = {}
+    for backend in ("release", "artifact"):
+        for origin, stages in catalog(repo, repo_id, current_run, keys, mode, backend).items():
+            # Prefer the sealed release when both catalogs offer a valid copy.
+            members = groups.setdefault(origin, {})
+            for stage, obj in stages.items():
+                if obj:
+                    members.setdefault(stage, []).append(obj)
+    candidates = [(origin, stages) for origin, stages in groups.items() if stages]
     candidates.sort(key=priority, reverse=True)
     if mode == "partial":
         # Only inspect recent candidates; the caller downloads at most one for offline dependency checks.
@@ -135,16 +246,24 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode):
         if not members or not compatible_revision(origin.sha, current_sha):
             continue
         attempt_url = f"{endpoint}/runs/{origin.run}/attempts/{origin.attempt}"
-        run = api(attempt_url)
-        if not trusted_run(run, origin, repo_id) or (mode != "compilers" and run.get("conclusion") != "success"):
+        try:
+            run = api(attempt_url)
+            if not trusted_run(run, origin, repo_id) or (mode != "compilers" and run.get("conclusion") != "success"):
+                continue
+            jobs = api(f"{attempt_url}/jobs?per_page=100", "jobs")
+            stages = producers(jobs, origin, WORKFLOW_PREFIX[run["path"]])
+        except API_ERRORS:
             continue
-        jobs = api(f"{attempt_url}/jobs?per_page=100", "jobs")
-        stages = producers(jobs, origin, WORKFLOW_PREFIX[run["path"]])
-        matched = {stage: obj for stage, obj in members.items() if stage in stages}
+        matched = {}
+        for stage, copies in members.items():
+            for obj in copies:
+                if stage in stages and published_during_save(obj, stages[stage]):
+                    matched[stage] = obj
+                    break
         if mode != "compilers" and "packages" in matched:
             artifact = matched["packages"]
             return {"run-id": origin.run, "attempt": origin.attempt, "sha": origin.sha,
-                    "packages-id": artifact.id, "candidate-key": artifact.key}
+                    "packages-id": artifact.id, "candidate-key": artifact.key, "backend": artifact.backend}
         if matched:
             verified.append((origin, matched))
             found.update(matched)
@@ -161,7 +280,7 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode):
             selected.update({field: artifact.id, prefix + "run-id": origin.run, prefix + "attempt": origin.attempt,
                              prefix + "sha": origin.sha})
             ref = {"id": str(artifact.id), "run": str(origin.run), "sha": origin.sha,
-                   "attempt": str(origin.attempt), "key": artifact.key, "stage": stage}
+                   "attempt": str(origin.attempt), "key": artifact.key, "stage": stage, "backend": artifact.backend}
             selected[field.removesuffix("-id") + "-ref"] = json.dumps(ref, separators=(",", ":"))
     return selected
 
@@ -180,13 +299,13 @@ def main():
                   "llvm-id": "", "llvm-run-id": "", "llvm-attempt": "", "llvm-sha": "", "llvm-ref": ""}
     else:
         keys = {"packages": os.getenv("CACHE_KEY", "")}
-        values = {"run-id": "", "attempt": "", "sha": "", "packages-id": "", "candidate-key": ""}
+        values = {"run-id": "", "attempt": "", "sha": "", "packages-id": "", "candidate-key": "", "backend": ""}
     keys = {stage: key for stage, key in keys.items() if re.fullmatch(KEY, key)}
     if keys and os.environ["GITHUB_REF"] == "refs/heads/main":
         try:
             values.update(select_checkpoint(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REPOSITORY_ID"],
                                             os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"], keys, mode))
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        except API_ERRORS:
             print("Could not verify checkpoint metadata; continuing with a clean build.")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         for field, value in values.items():
