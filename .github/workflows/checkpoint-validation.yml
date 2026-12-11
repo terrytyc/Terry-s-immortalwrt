@@ -25,6 +25,31 @@ jobs:
           print("Eligible independent LuCI source directories:", sorted(data["leaves"]))
           assert data["leaves"], "Expected at least one independently rebuildable selected LuCI app"
           PY
+      - name: Check isolation with changes to real package and compiler inputs
+        run: |
+          python3 - <<'PY'
+          import importlib.util, json, os
+          from pathlib import Path
+          project=Path.cwd()
+          root=Path(os.environ["SOURCE_DIR"])
+          spec=importlib.util.spec_from_file_location("keys",project/"scripts/checkpoint-inputs.py")
+          mod=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          first=mod.fingerprint(root)
+          selected=json.loads((root/".terry-package-inputs.json").read_text())["leaves"]
+          leaf=next((name for name in sorted(selected) if name.startswith('package/terry/')), min(selected))
+          probe=root/leaf/"htdocs"/"terry-checkpoint-probe.js"
+          probe.parent.mkdir(exist_ok=True)
+          probe.write_text("// acceptance fixture\n")
+          changed=mod.fingerprint(root)
+          assert {k for k in first if first[k]!=changed[k]}=={"packages-key"}, (leaf,first,changed)
+          probe.unlink()
+          logic=project/"scripts/compile-rust-stage.sh"
+          with logic.open("a") as f: f.write("\n# command fingerprint probe\n")
+          changed=mod.fingerprint(root)
+          assert {k for k in first if first[k]!=changed[k]}=={"rust-key","packages-key","partial-key"}
+          print("Verified a real LuCI asset change and a Rust-only command change.")
+          PY
       - name: Exercise archive handoff and offline rejection paths
         run: |
           python3 -m unittest discover -s tests -p 'test_*.py'

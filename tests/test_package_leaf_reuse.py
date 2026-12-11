@@ -1,0 +1,153 @@
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import unittest
+from unittest.mock import patch
+
+import test_package_checkpoint as fixtures
+
+
+checkpoint = fixtures.checkpoint
+
+
+@unittest.skipUnless(shutil.which("openssl") and shutil.which("zstd"), "openssl and zstd are required")
+class LeafReuseTest(unittest.TestCase):
+    target = "package/terry/luci-app-demo"
+    names = ["luci-app-demo", "luci-i18n-demo-zh-cn"]
+
+    def setUp(self):
+        self.f = fixtures.PackageCheckpointTest()
+        self.f.setUp()
+        self.addCleanup(self.f.doCleanups)
+        self.root = self.f.root
+        self.pkginfo = self.root / self.f.target / "pkginfo"
+        self.apks = self.root / "bin/targets/x86/64/packages"
+        self.receipt = {"schema": 1, "partial_key": "a" * 64,
+                        "leaves": {self.target: {"assets": "b" * 64, "packages": self.names}}}
+        (self.root / self.target).mkdir(parents=True)
+        with (self.root / ".config").open("a") as f:
+            for name in self.names:
+                print("CONFIG_PACKAGE_" + name + "=y", file=f)
+        self.write_receipt()
+        self.f.run_step("baseline")
+        self.f.compile()
+        self.write_apks("original")
+        self.apks.joinpath("root-retained-2.0-r5.apk").write_bytes(b"non-leaf")
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+                        "-out", self.root / "private-key.pem"], check=True)
+        subprocess.run(["openssl", "pkey", "-in", self.root / "private-key.pem", "-pubout",
+                        "-out", self.root / "public-key.pem"], check=True)
+        self.inputs = patch.dict(os.environ, self.f.env)
+        self.inputs.start()
+        self.addCleanup(self.inputs.stop)
+        self.tree = checkpoint.Tree()
+        # Use the real inventory, archive, signature and digest code; supply the
+        # ADB metadata that the buildroot's Linux apk binary prints for these fixtures.
+        self.real_output = subprocess.check_output
+        self.real_run = subprocess.run
+        self.make_calls = []
+        self.damage_other_package = False
+        adbdump = patch.object(subprocess, "check_output", side_effect=self.adbdump)
+        adbdump.start()
+        self.addCleanup(adbdump.stop)
+        checkpoint.save(self.tree, self.f.archive, self.f.temp / ".terry-package-baseline.json")
+        self.old_inventory = checkpoint.apk_inventory(self.tree)
+        os.environ.update(PRIOR_PACKAGES_KEY=os.environ["PACKAGES_KEY"], PACKAGES_KEY="c" * 64)
+        self.receipt["leaves"][self.target]["assets"] = "d" * 64
+        self.write_receipt()
+        (self.root / ".terry-source-versions").write_text("new asset commit")
+
+    def write_receipt(self):
+        (self.root / ".terry-package-inputs.json").write_text(json.dumps(self.receipt))
+
+    def write_apks(self, value):
+        for n in self.names:
+            self.apks.joinpath(n + "-1.0-r1.apk").write_text(value + " " + n)
+            self.pkginfo.joinpath(n + ".provides").write_bytes(b"")
+        self.pkginfo.joinpath("luci-app-demo.default.install").write_text("\n".join(self.names) + "\n")
+
+    def adbdump(self, args, **kwargs):
+        if "adbdump" not in args:
+            return self.real_output(args, **kwargs)
+        filename = Path(args[-1]).stem
+        names = self.names + ["base-files", "libc", "kernel", "kmod-oaf", "root-retained"]
+        name = next(p for p in names if filename.startswith(p + "-"))
+        return json.dumps({"info": {"name": name, "version": filename[len(name) + 1:],
+                                    "arch": "noarch" if name in self.names else "x86_64",
+                                    "origin": "feeds/base/terry/luci-app-demo" if name in self.names
+                                    else "feeds/base/" + name}}).encode()
+
+    def make(self, args, **kwargs):
+        if args[0] != "make":
+            return self.real_run(args, **kwargs)
+        self.assertIn("NO_DEPS=1", args)
+        self.assertEqual(kwargs["cwd"], self.root)
+        self.make_calls.append(args[-2])
+        self.assertTrue(all(not self.apks.joinpath(n + "-1.0-r1.apk").exists() for n in self.names))
+        if args[-2].endswith("/compile"):
+            self.write_apks("new")
+            if self.damage_other_package:
+                self.apks.joinpath("root-retained-2.0-r5.apk").write_text("changed")
+
+    def test_exact_compatibility_and_targeted_rebuild(self):
+        with self.assertRaisesRegex(ValueError, "key"):
+            checkpoint.restore(self.tree, self.f.archive)
+        with patch.object(subprocess, "run", side_effect=self.make):
+            checkpoint.restore(self.tree, self.f.archive, partial=True)
+        self.assertEqual(self.make_calls, [self.target + "/clean", self.target + "/compile"])
+        current = checkpoint.apk_inventory(self.tree)
+        for p, old in self.old_inventory.items():
+            self.assertEqual(old == current[p], old["name"] not in self.names)
+
+    def test_incompatible_inputs_kernel_and_unexpected_rebuild(self):
+        original = self.receipt["partial_key"]
+        self.receipt["partial_key"] = "f" * 64
+        self.write_receipt()
+        with self.assertRaisesRegex(ValueError, "Incompatible package inputs"):
+            checkpoint.restore(self.tree, self.f.archive, partial=True)
+        self.receipt["partial_key"] = original
+        self.write_receipt()
+        abi = self.root / self.f.kernel / ".vermagic"
+        abi.write_text("new ABI")
+        with self.assertRaisesRegex(ValueError, "kernel ABI"):
+            checkpoint.restore(self.tree, self.f.archive, partial=True)
+        abi.write_text(".vermagic")
+        self.damage_other_package = True
+        with patch.object(subprocess, "run", side_effect=self.make), self.assertRaisesRegex(ValueError, "outside"):
+            checkpoint.restore(self.tree, self.f.archive, partial=True)
+
+    def test_invalid_signature_or_apk_fails_before_merge(self):
+        raw = self.real_output(["zstd", "-dc", self.f.archive])
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+            header = json.load(tar.extractfile(checkpoint.HEADER))
+            apk = tar.getmember("bin/targets/x86/64/packages/root-retained-2.0-r5.apk")
+        sig = header["signature"].encode()
+        changes = [raw.replace(sig, (b"1" if sig[:1] == b"0" else b"0") + sig[1:], 1),
+                   raw[:apk.offset_data] + bytes([raw[apk.offset_data] ^ 1]) + raw[apk.offset_data + 1:]]
+        marker = self.apks / "root-retained-2.0-r5.apk"
+        marker.write_bytes(b"fresh")
+        for i, damaged in enumerate(changes):
+            corrupt = self.f.temp / ("corrupt-" + str(i))
+            corrupt.write_bytes(self.real_output(["zstd", "-qc"], input=damaged))
+            with self.assertRaises((subprocess.CalledProcessError, ValueError)):
+                checkpoint.restore(self.tree, corrupt, partial=True)
+            self.assertEqual(marker.read_bytes(), b"fresh")
+
+    def test_exact_checkpoint_survives_unavailable_apk_metadata(self):
+        # Keep the exact identity; make ADB decoding unavailable only while producing.
+        os.environ["PACKAGES_KEY"] = os.environ["PRIOR_PACKAGES_KEY"]
+        self.f.run_step("baseline")
+        with patch.object(checkpoint, "apk_inventory", side_effect=ValueError("unsupported APK")):
+            checkpoint.save(self.tree, self.f.archive, self.f.temp / ".terry-package-baseline.json")
+        checkpoint.restore(self.tree, self.f.archive)
+        os.environ["PACKAGES_KEY"] = "c" * 64
+        with self.assertRaisesRegex(ValueError, "APK inventory"):
+            checkpoint.restore(self.tree, self.f.archive, partial=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

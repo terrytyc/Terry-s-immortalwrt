@@ -21,11 +21,17 @@ case "$action" in
             source)
                 # Use stable mtimes so a checkout on a later day cannot invalidate compatible make stamps.
                 epoch=$(git log -1 --format=%ct HEAD)
+                # OpenWrt hashes recipe mtimes into some prepare stamp names. The producer and
+                # downstream checkouts must see the same times before either starts make.
+                find . \( -name .git -o -path ./build_dir -o -path ./staging_dir -o -path ./dl \
+                    -o -path ./bin -o -path ./logs \) -prune -o -exec touch -h -d "@$epoch" -- {} +
                 tar --format=posix --mtime="@$epoch" --exclude=./build_dir --exclude=./staging_dir \
                     --exclude=./bin --exclude=./dl --exclude=./logs -cf - .
                 ;;
             toolchain)
-                outputs=(build_dir staging_dir)
+                # make prepare fetches just the sources needed by this stage. Kernel
+                # prepare depends on its downloaded tarball even with AUTOREMOVE.
+                outputs=(build_dir staging_dir dl)
                 if [[ -d bin ]]; then outputs+=(bin); fi
                 tar --format=posix --sparse -cf - -- "$marker" "${outputs[@]}"
                 ;;
@@ -58,6 +64,13 @@ case "$action" in
                 kernels=(build_dir/target-*/linux-x86_64/linux-[0-9]*/.vermagic)
                 (( ${#compilers[@]} == 1 && ${#kernels[@]} == 1 ))
                 "${compilers[0]}" --version >/dev/null
+                kernel_dir=${kernels[0]%/.vermagic}
+                for abi in .vermagic .config Module.symvers; do test -s "$kernel_dir/$abi"; done
+                linux_tar=(dl/"${kernel_dir##*/}".tar.*)
+                (( ${#linux_tar[@]} == 1 ))
+                test -s "${linux_tar[0]}"
+                prepared=("${kernel_dir%/*}"/.prepared*)
+                if (( ${#prepared[@]} == 1 )); then [[ ! ${linux_tar[0]} -nt ${prepared[0]} ]]; fi
                 ;;
             llvm)
                 paths=(build_dir/target-*/host/rustc-*-src/build/x86_64-unknown-linux-gnu/llvm)

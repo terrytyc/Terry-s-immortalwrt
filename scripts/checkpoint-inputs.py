@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -60,7 +61,7 @@ def inventory(repo, roots):
     for line in git("ls-files", "-sz"):
         info, path = line.split(b"\t", 1)
         mode, sha, stage = info.decode().split()
-        check(stage == "0" and mode != "160000", "Unmerged source or unsupported gitlink in " + str(repo))
+        check(stage == "0", "Unmerged source in " + str(repo))
         entries[os.fsdecode(path)] = mode + ":" + sha
     for name in set(git("ls-files", "-oz", "--exclude-standard") + git("diff-files", "--name-only", "-z")):
         key = os.fsdecode(name)
@@ -89,10 +90,38 @@ def source_files(root):
 
 
 def runner():
-    names = ("RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion", "CC", "CXX", "CFLAGS",
+    names = ("RUNNER_OS", "RUNNER_ARCH", "ImageOS", "CC", "CXX", "CFLAGS",
              "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "RUSTFLAGS", "SOURCE_DATE_EPOCH")
-    installed = run(["dpkg-query", "-W", "-f=${binary:Package}=${Version}\n"], PROJECT) if shutil.which("dpkg-query") else b""
-    return [os.environ.get(n, "") for n in names] + [hashlib.sha256(installed).hexdigest()]
+    identity = {n: os.environ.get(n, "") for n in names}
+    if shutil.which("dpkg-query"):
+        fields = "${db:Status-Abbrev}\t${binary:Package}\t${Version}\t${Depends}\t${Pre-Depends}\t${Provides}\n"
+        packages, providers = {}, {}
+        for row in run(["dpkg-query", "-W", "-f=" + fields], PROJECT).decode().splitlines():
+            status, name, version, deps, pre, provided = row.split("\t")
+            if not status.startswith("ii"):
+                continue
+            packages[name] = (version, deps + "," + pre)
+            for alias in [name.split(":")[0]] + re.findall(r"(?:^|,)\s*([\w.+-]+)", provided):
+                providers.setdefault(alias, set()).add(name)
+        # Include the runner's requested compiler tools and their installed runtime/development
+        # dependencies. An unrelated .NET, browser or runner-image update need not invalidate them.
+        setup = (PROJECT / ".github/actions/runner-setup/action.yml").read_text().replace("\\\n", " ")
+        installs = re.findall(r"^\s*(?:sudo +)?apt-get +install\s+(.+)$", setup, re.M)
+        pending = ["libc6", "coreutils", "tar", "gzip", "git", "perl", "binutils", "make"]
+        for line in installs:
+            pending += [a for a in shlex.split(line) if not a.startswith("-")]
+        visited = {}
+        while pending:
+            requested = pending.pop()
+            for name in providers.get(requested.split(":")[0], ()):
+                if name not in visited:
+                    version, deps = packages[name]
+                    visited[name] = version
+                    pending.extend(re.findall(r"(?:^|[,|])\s*([\w.+-]+)", deps))
+        identity["host-packages"] = visited
+        identity["host-tools"] = {n: os.path.realpath(path) for n in ("cc", "c++", "gcc", "g++", "ld", "as", "make", "python3")
+                                  if (path := shutil.which(n))}
+    return identity
 
 
 def metadata(root):
@@ -143,7 +172,8 @@ def graph(root, sources):
         return {owner(item) for item in seen}, seen
 
     rust, _ = closure([RUST])
-    selected, nodes = closure(roots)
+    # package/Makefile adds the APK host executable outside the generated package graph.
+    selected, nodes = closure([*roots, "package/system/apk/host"])
     incoming = {owner(d) for n in nodes for d in deps.get(n, ()) if owner(n) != owner(d)}
     return rust, selected, incoming | set(types)
 
@@ -166,25 +196,26 @@ def filter_base_config(root, files, config):
     # consulted directly by the toolchain, host tools or target/kernel recipes.
     used = set()
     for name in files:
-        if not name.startswith(("tools/", "toolchain/", "target/linux/x86/", "target/linux/generic/", "include/kernel")):
-            continue
         if not (name.endswith((".mk", ".sh")) or PurePosixPath(name).name == "Makefile"):
             continue
         data = (root / name).read_bytes()
         if re.search(rb"CONFIG_PACKAGE_\$", data):
-            return config
+            return config.splitlines()
         used.update(re.findall(rb"CONFIG_PACKAGE_[\w+.-]+", data))
-    return [line for line in config.splitlines() if not re.match(r"^(?:# )?CONFIG_PACKAGE_", line)
-            or line.removeprefix("# ").split("=", 1)[0].split(" ", 1)[0].encode() in used
-            or line.startswith("CONFIG_PACKAGE_kmod-")]
+    return sorted(line for line in config.splitlines() if
+                  line.startswith("# CONFIG_KERNEL_") or (line.startswith("CONFIG_") and
+                  (not line.startswith("CONFIG_PACKAGE_") or line.split("=", 1)[0].encode() in used
+                   or line.startswith("CONFIG_PACKAGE_kmod-"))))
 
 
 def owners(root, files, sources):
     physical = {}
+    prefixes = {}
     for name in sources:
         path = (root / name).resolve(strict=True).relative_to(root).as_posix()
         check(path not in physical, "Multiple source names resolve to " + path)
         physical[path] = name
+        prefixes[name] = path
     buckets = {s: {} for s in sources}
     shared = {}
     dir_cache = {}
@@ -197,7 +228,7 @@ def owners(root, files, sources):
             dir_cache[directory] = physical.get(p)
         source = dir_cache[directory]
         if source:
-            rel = name[len((root / source).resolve().relative_to(root).as_posix()) + 1:]
+            rel = name[len(prefixes[source]) + 1:]
             buckets[source][rel] = value
         if not source or name.endswith((".mk", ".inc")):
             shared[name] = value
@@ -231,8 +262,69 @@ def leaf_asset(path, identity):
              or path.startswith("htdocs/") and path.endswith((".js", ".css", ".png", ".gif", ".svg", ".jpg", ".webp"))))
 
 
+def git_sensitive(root, directory, files):
+    # Package-local epoch exported by package-pack.mk normally timestamps the APK.
+    # Preserve actual Git identity when a recipe/script uses it to produce version or content.
+    query = re.compile(rb"(?:\bgit\s+(?:(?:-\S+)\s+)*(?:log|describe|rev-parse|show|branch|tag|status|diff|ls-files|rev-list)\b"
+                       rb"|\$[({]GIT[})]|\b(?:PKG_SOURCE_DATE_EPOCH|SOURCE_DATE_EPOCH|AUTORELEASE|PKG_GITBRANCH)\b)")
+    for filename in files:
+        p = PurePosixPath(filename)
+        if p.name != "Makefile" and p.suffix not in (".mk", ".sh", ".pl", ".py", ".cmake"):
+            continue
+        if query.search((root / directory / filename).read_bytes()):
+            return True
+    return False
+
+
+def git_context(root, groups, buckets, shared):
+    by_feed = {}
+    for s in groups:
+        if s.startswith("package/feeds/"):
+            by_feed.setdefault(s.split("/")[2], []).append(s)
+    result = {}
+    for feed, srcs in sorted(by_feed.items()):
+        prefix = f"feeds/{feed}/"
+        common = [p[len(prefix):] for p in shared if p.startswith(prefix)]
+        # The LuCI version/translation machinery explicitly consults the feed's
+        # Git history; detached shallow clones make even an unrelated commit visible.
+        if (feed == "luci" or git_sensitive(root, prefix, common)
+                or any(git_sensitive(root, s, buckets[s]) for s in srcs)):
+            repo = root / prefix
+            result[feed] = [run(["git", "rev-parse", "HEAD"], repo).decode().strip(),
+                            run(["git", "for-each-ref", "--contains=HEAD", "--format=%(refname)"], repo).decode().splitlines()]
+    return result
+
+
+def actual_includes(root, sources, shared):
+    """Resolve literal package Make includes using make -C's working directory."""
+    chosen = {}
+    for source in sources:
+        directory = (root / source).resolve()
+        pending, seen = [directory / "Makefile"], set()
+        while pending:
+            path = pending.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            for token in re.findall(r"^\s*-?include\s+([^#\n]+)", path.read_text(errors="replace"), re.M):
+                for token in token.split():
+                    if token.startswith(("$(INCLUDE_DIR)/", "$(TOPDIR)/include/")) or token == "$(TOPDIR)/rules.mk":
+                        continue
+                    token = token.replace("$(TOPDIR)", str(root)).replace("$(CURDIR)", str(directory))
+                    if "$" in token or "*" in token or "\\" in token:
+                        return shared  # computed include name, retain all possible shared input
+                    candidate = (directory / token).resolve()
+                    if not candidate.is_relative_to(root) or not candidate.is_file():
+                        return shared
+                    name = candidate.relative_to(root).as_posix()
+                    if name in shared:
+                        chosen[name] = shared[name]
+                    pending.append(candidate)
+    return chosen
+
+
 def stage_commands():
-    paths = ["build-base-stage.sh", "build-rust-stage.sh", "compile-firmware-packages.sh", "package-checkpoint.py"]
+    paths = ["build-base-stage.sh", "compile-llvm-stage.sh", "compile-rust-stage.sh", "compile-firmware-packages.sh"]
     return [hashlib.sha256((PROJECT / "scripts" / n).read_bytes()).hexdigest() for n in paths]
 
 
@@ -243,7 +335,8 @@ def fingerprint(root):
     check(re.fullmatch(r"ImmortalWrt v[0-9.]+ https://github.com/immortalwrt/immortalwrt.git [0-9a-f]{40}", release),
           "Missing stable core provenance.")
     files = source_files(root)
-    base_cmd, rust_cmd, pkgs_cmd, pack_format = stage_commands()
+    base_cmd, llvm_cmd, rust_cmd, pkgs_cmd = stage_commands()
+    pack_format = "private-packages-v3:receipt-1"
     machine = runner()
     fallback = digest(SCHEMA, release, machine, config, versions, files)
     try:
@@ -253,11 +346,17 @@ def fingerprint(root):
         override = kernel_override(root, config)
         base_inputs = {p: h for p, h in files.items() if p.startswith(("tools/", "toolchain/", "target/", "include/", "scripts/", "config/"))
                        or "/" not in p}
-        base = digest(SCHEMA, release, machine, base_cmd, base_inputs, filter_base_config(root, files, config), override)
+        base_recipe = {p for p in base_inputs if p.startswith(("tools/", "toolchain/", "target/linux/x86/",
+                       "target/linux/generic/", "include/kernel", "include/toolchain")) or p == "rules.mk"}
+        base = digest(SCHEMA, release, machine, base_cmd, base_inputs, filter_base_config(root, base_recipe, config), override)
         # Include the common recipes of any contributing Rust host-dependency feed.
         rust_feeds = {s.split("/")[2] for s in rust if s.startswith("package/feeds/")}
-        rust_common = {p: h for p, h in shared.items() if p.startswith(tuple(f"feeds/{f}/" for f in rust_feeds))}
-        rust_key = digest(base, rust_cmd, rust_common, {s: buckets[s] for s in sorted(rust)})
+        rust_common = actual_includes(root, rust, {p: h for p, h in shared.items()
+                                      if p.startswith(tuple(f"feeds/{f}/" for f in rust_feeds))})
+        host_recipe = {s + "/" + p for s in rust for p in buckets[s]}
+        llvm_key = digest(base, llvm_cmd, rust_common, {s: buckets[s] for s in sorted(rust)},
+                          filter_base_config(root, host_recipe, config), git_context(root, rust, buckets, rust_common))
+        rust_key = digest(llvm_key, rust_cmd)
         selected |= rust
         options = selected_options(config)
         leaves, fixed = {}, {}
@@ -274,16 +373,15 @@ def fingerprint(root):
         contributing = {s.split("/")[2] for s in selected if s.startswith("package/feeds/")}
         common = {p: h for p, h in shared.items()
                   if not p.startswith("feeds/") or p.split("/")[1] in contributing}
-        # Shallow feed history can change LuCI findrev/other Git-derived package
-        # versions even when file contents match. Imported third-party recipes have no .git.
-        feed_history = [l for l in versions.splitlines() if l.split()[:1] in (["src-git"], ["src-git-full"])
-                        and l.split()[1] in contributing]
-        partial = digest(rust_key, pkgs_cmd, pack_format, config, common, fixed, feed_history,
+        history = git_context(root, selected, buckets, actual_includes(root, selected, common))
+        effective = sorted(l for l in config.splitlines() if l.startswith(("CONFIG_", "# CONFIG_KERNEL_")))
+        partial = digest(rust_key, pkgs_cmd, pack_format, effective, common, fixed, history,
                          {s: v["packages"] for s, v in leaves.items()})
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print("Using full-source checkpoint fingerprints:", exc, file=sys.stderr)
         base = digest(fallback, base_cmd)
-        rust_key = digest(base, rust_cmd)
+        llvm_key = digest(base, llvm_cmd)
+        rust_key = digest(llvm_key, rust_cmd)
         partial = digest(rust_key, pkgs_cmd, pack_format, "full-source")
         leaves = {}
     packages = digest(partial, leaves)
@@ -292,7 +390,7 @@ def fingerprint(root):
     tmp = dest.with_suffix(".tmp")
     tmp.write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n")
     tmp.replace(dest)
-    return {"base-key": base, "rust-key": rust_key, "llvm-key": rust_key, "packages-key": packages, "partial-key": partial}
+    return {"base-key": base, "rust-key": rust_key, "llvm-key": llvm_key, "packages-key": packages, "partial-key": partial}
 
 
 if __name__ == "__main__":
