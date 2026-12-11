@@ -77,6 +77,42 @@ wireguard_idle() {
     rules=$(nft list table inet fw4) || return 1
     ! printf '%s\n' "$rules" | grep -Eq 'udp dport 51820 .*accept'
 }
+performance_defaults() {
+    local status
+    /etc/init.d/terry_performance enabled &&
+        test -s /usr/share/luci/menu.d/luci-app-terry-performance.json &&
+        test -s /usr/share/rpcd/acl.d/luci-app-terry-performance.json &&
+        test -s /www/luci-static/resources/view/network/terry-performance.js &&
+        eq terry_performance.main.congestion cubic && eq terry_performance.main.qdisc fq_codel &&
+        eq terry_performance.main.shaper off && eq terry_performance.main.upload 110 &&
+        eq terry_performance.main.download 0 || return 1
+    status=$(ubus call luci.terry_performance status '{}') || return 1
+    [ "$(jsonfilter -s "$status" -e '@.state')" = off ] &&
+        [ "$(jsonfilter -s "$status" -e '@.congestion')" = cubic ] &&
+        [ "$(jsonfilter -s "$status" -e '@.qdisc')" = fq_codel ] &&
+        [ ! -e /sys/class/net/ifb-terry-net ] && [ ! -e /var/run/terry-net-shape.state ]
+}
+# Exercise tc on a disposable device in the isolated guest, never on its WAN or LAN.
+performance_queues() (
+    . /usr/libexec/terry-net-shape
+    _shape_state=/tmp/terry-test-shape.state
+    ip link add dev tperf-test type ifb || exit 1
+    trap 'shape_clear; ip link del dev tperf-test' EXIT
+    ip link set dev tperf-test up || exit 1
+    for q in pfifo_fast fq codel sfq; do
+        tc qdisc add dev tperf-test root handle 701: "$q" || exit 1
+        tc qdisc del dev tperf-test root || exit 1
+    done
+    tc qdisc add dev tperf-test root handle 701: fq_codel || exit 1
+    if shape_apply tperf-test cake 110 0; then exit 1; fi
+    tc qdisc show dev tperf-test | grep -q 'fq_codel 701: root' || exit 1
+    tc qdisc del dev tperf-test root || exit 1
+    for mode in cake htb tbf; do
+        shape_apply tperf-test "$mode" 110 250 || exit 1
+        [ "$(shape_status)" = "tperf-test $mode 110 250" ] || exit 1
+    done
+    shape_clear && [ ! -e /sys/class/net/ifb-terry-net ] && [ ! -e "$_shape_state" ]
+)
 luci_request() {
     curl --noproxy '*' --silent --show-error --insecure --connect-timeout 3 --max-time 15 "$@"
 }
@@ -87,6 +123,9 @@ luci_empty_login() {
     code=$(luci_request -c "$jar" -o /dev/null -w '%{http_code}' --data 'luci_username=root&luci_password=' "$url") || return 1
     [ "$code" = 302 ] && grep -Eq '[[:space:]]sysauth[^[:space:]]*[[:space:]]' "$jar" || return 1
     code=$(luci_request -b "$jar" -o /dev/null -w '%{http_code}' "$url") || return 1
+    [ "$code" = 200 ] || return 1
+    code=$(luci_request -b "$jar" -o /dev/null -w '%{http_code}' \
+        "${url%/admin/status/overview}/admin/network/terry-performance") || return 1
     [ "$code" = 200 ]
 }
 # netifd, the firewall and dnsmasq start asynchronously after UCI defaults have run.
@@ -107,6 +146,11 @@ check itco-early-load grep -qx iTCO_wdt /etc/modules-boot.d/50-itco-wdt
 check bbr-available grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control
 check tcp-default-cubic grep -qx cubic /proc/sys/net/ipv4/tcp_congestion_control
 check default-qdisc grep -qx fq_codel /proc/sys/net/core/default_qdisc
+check performance-defaults performance_defaults
+if [ "$ports" = 2 ]; then
+    check performance-queues performance_queues
+    check performance-cleanup performance_defaults
+fi
 check initial-network-applied test ! -e /etc/.terry-network-pending
 lan_bridge=$(lan_bridge_section)
 check lan-bridge test -n "$lan_bridge"

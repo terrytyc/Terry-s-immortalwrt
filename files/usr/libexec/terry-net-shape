@@ -1,0 +1,195 @@
+#!/bin/sh
+# Sourced by the serialized init script. Only the two handles below belong to us.
+
+_shape_index() {
+	cat "/sys/class/net/$1/ifindex" 2>/dev/null
+}
+
+_shape_ifb() {
+	[ "$ifidx" = "$(_shape_index ifb-terry-net)" ] &&
+		[ "$(cat /sys/class/net/ifb-terry-net/ifalias 2>/dev/null)" = "terry-net-shape:$idx" ]
+}
+
+_shape_read() {
+	IFS=' ' read -r dev mode up down idx ifidx stamp < "${_shape_state:-/var/run/terry-net-shape.state}" || return 1
+	case "$dev" in ''|.*|-*|*[!a-zA-Z0-9_.+-]*) return 1 ;; esac
+	case "$mode" in cake|htb|tbf) ;; *) return 1 ;; esac
+	case "$up$down$idx$ifidx" in *[!0-9]*) return 1 ;; esac
+	[ -n "$idx" ] && [ -n "$ifidx" ] && [ -n "$stamp" ]
+}
+
+_shape_redirect() {
+	printf '%s\n' "$1" | grep -Eq '^filter .*pref 32736 matchall (chain 0 )?handle 0x7ea2([[:space:]]|$)'
+}
+
+# Compare only configured rates, not counters or qdisc reference counts.
+_shape_rate() {
+	local line
+	line=$(tc qdisc show dev "$1") || return 1
+	case "$line" in *"qdisc $mode $2: root "*) ;; *) return 1 ;; esac
+	if [ "$mode" = htb ]; then
+		line=$(tc class show dev "$1" classid "$2:1") || return 1
+		case "$line" in *"class htb $2:1 "*) ;; *) return 1 ;; esac
+	fi
+	printf '%s\n' "$line" | awk -v id="$2:" '
+		$3 == id || $3 == id "1" {
+			for (i=4; i<NF; i++) if ($i == "rate" || $i == "bandwidth") { print $(i+1); found=1; exit }
+		}
+		END { if (!found) exit 1 }'
+}
+
+_shape_stamp() {
+	local ul=- dl=- filters flags
+	[ "$idx" = "$(_shape_index "$dev")" ] || return 1
+	[ "$up" = 0 ] || ul=$(_shape_rate "$dev" 7ea1) || return 1
+	if [ "$down" != 0 ]; then
+		_shape_ifb || return 1
+		read -r flags < /sys/class/net/ifb-terry-net/flags && [ $((flags & 1)) = 1 ] || return 1
+		dl=$(_shape_rate ifb-terry-net 7ea2) || return 1
+		filters=$(tc filter show dev "$dev" parent ffff:) || return 1
+		_shape_redirect "$filters" || return 1
+		case "$filters" in *"to device ifb-terry-net)"*) ;; *) return 1 ;; esac
+	fi
+	printf '%s/%s\n' "$ul" "$dl"
+}
+
+shape_status() {
+	local dev mode up down idx ifidx stamp actual
+	[ -f "${_shape_state:-/var/run/terry-net-shape.state}" ] && _shape_read || return 1
+	actual=$(_shape_stamp) && [ "$stamp" = "$actual" ] || return 1
+	printf '%s %s %s %s\n' "$dev" "$mode" "$up" "$down"
+}
+
+# Detach the redirect before removing its target. A reconnected PPP session can
+# have the same name and a different ifindex, so never clean it by name alone.
+_shape_remove() {
+	local q filters
+	if [ "$idx" = "$(_shape_index "$dev")" ]; then
+		q=$(tc qdisc show dev "$dev") || return 1
+		if [ "$ingress" = 1 ] && printf '%s\n' "$q" | grep -q '^qdisc ingress ffff:'; then
+			filters=$(tc filter show dev "$dev" parent ffff:) || return 1
+			if [ "$redirect" = 1 ] && _shape_redirect "$filters"; then
+				tc filter del dev "$dev" parent ffff: protocol all pref 32736 handle 0x7ea2 matchall || return 1
+				filters=$(tc filter show dev "$dev" parent ffff:) || return 1
+			elif [ "$redirect" = 1 ]; then
+				# The marker disappeared. Do not remove a replacement ingress.
+				ingress=0
+			fi
+			if [ "$ingress" = 1 ] && [ -z "$filters" ]; then
+				tc qdisc del dev "$dev" ingress || return 1
+			fi
+		fi
+		if [ "$root" = 1 ] && printf '%s\n' "$q" | grep -q "^qdisc $mode 7ea1: root "; then
+			# Deleting the root would also remove any manually added child qdisc.
+			if printf '%s\n' "$q" | grep -Eq '^qdisc [^ ]+ [1-9a-f][0-9a-f]*: parent 7ea1:'; then
+				return 1
+			fi
+			tc qdisc del dev "$dev" root handle 7ea1: || return 1
+		fi
+	fi
+	if [ "$ifidx" != 0 ] && _shape_ifb; then
+		q=$(tc qdisc show dev ifb-terry-net) || return 1
+		if printf '%s\n' "$q" | grep -Evq "^qdisc ($mode 7ea2: root |[^ ]+ 0: )"; then
+			return 1
+		fi
+		ip link del dev ifb-terry-net type ifb || return 1
+	fi
+	return 0
+}
+
+shape_clear() {
+	local dev mode up down idx ifidx stamp root=0 ingress=0 redirect=0 file="${_shape_state:-/var/run/terry-net-shape.state}"
+	shape_error=''
+	[ -f "$file" ] || return 0
+	_shape_read || { shape_error='整形状态文件无效'; return 1; }
+	[ "$up" = 0 ] || root=1
+	[ "$down" = 0 ] || { ingress=1; redirect=1; }
+	_shape_remove && rm -f "$file" && return 0
+	shape_error='清理原有限速规则失败'
+	return 1
+}
+
+_shape_root() {
+	local link="$1" id="$2" rate="$3" burst
+	case "$mode" in
+		cake)
+			set -- cake bandwidth "${rate}mbit" nat
+			if [ "$id" = 7ea1 ]; then
+				set -- "$@" dual-srchost
+			else
+				set -- "$@" dual-dsthost ingress
+			fi ;;
+		htb) set -- htb default 1 ;;
+		tbf)
+			# Ten milliseconds at the requested rate, with room for a GSO packet.
+			burst=$((rate * 1250))
+			[ "$burst" -ge 65536 ] || burst=65536
+			set -- tbf rate "${rate}mbit" burst "$burst" latency 25ms ;;
+	esac
+	tc qdisc add dev "$link" root handle "$id:" "$@" || return 1
+	[ "$id" != 7ea1 ] || root=1
+	[ "$mode" != htb ] || tc class add dev "$link" parent "$id:" classid "$id:1" \
+		htb rate "${rate}mbit" ceil "${rate}mbit" quantum 1514
+}
+
+_shape_create() {
+	local q tmp file="${_shape_state:-/var/run/terry-net-shape.state}"
+	q=$(tc qdisc show dev "$dev") || return 1
+	if [ "$up" != 0 ] && ! printf '%s\n' "$q" | grep -Eq '^qdisc (noqueue|fq_codel|pfifo_fast|fq|codel|sfq) 0: root([[:space:]]|$)'; then
+		shape_error='出口已有自定义或多队列根队列，无法接管'
+		return 1
+	fi
+	if [ "$down" != 0 ]; then
+		if [ -e /sys/class/net/ifb-terry-net ] || printf '%s\n' "$q" | grep -Eq '^qdisc (ingress|clsact) '; then
+			shape_error='入口队列或专用 IFB 已被占用'
+			return 1
+		fi
+		ip link add name ifb-terry-net alias "terry-net-shape:$idx" type ifb || return 1
+		ifidx=$(_shape_index ifb-terry-net) || return 1
+		ip link set dev ifb-terry-net up || return 1
+		_shape_root ifb-terry-net 7ea2 "$down" || return 1
+	fi
+	[ "$up" = 0 ] || _shape_root "$dev" 7ea1 "$up" || return 1
+	if [ "$down" != 0 ]; then
+		tc qdisc add dev "$dev" ingress || return 1
+		ingress=1
+		tc filter add dev "$dev" parent ffff: protocol all pref 32736 handle 0x7ea2 \
+			matchall skip_hw action mirred egress redirect dev ifb-terry-net || return 1
+		redirect=1
+	fi
+	stamp=$(_shape_stamp) || return 1
+	tmp=$(mktemp "$file.XXXXXX") || return 1
+	if ! printf '%s\n' "$dev $mode $up $down $idx $ifidx $stamp" > "$tmp" ||
+	   ! mv -f "$tmp" "$file"; then
+		rm -f "$tmp"
+		return 1
+	fi
+}
+
+shape_apply() {
+	local dev="$1" mode="$2" up="$3" down="$4" idx ifidx=0 stamp root=0 ingress=0 redirect=0 mod mods
+	shape_error=''
+	case "$mode" in off) shape_clear; return ;; cake|htb|tbf) ;; *) shape_error='未知限速模式'; return 1 ;; esac
+	case "$dev" in ''|.*|-*|ifb-terry-net|*[!a-zA-Z0-9_.+-]*) shape_error='无效的网络设备'; return 1 ;; esac
+	for mod in "$up" "$down"; do
+		case "$mod" in ''|0?*|*[!0-9]*|???????*) shape_error='无效的限速值'; return 1 ;; esac
+		[ "$mod" -le 100000 ] || { shape_error='限速值超出范围'; return 1; }
+	done
+	if [ "$up" = 0 ] && [ "$down" = 0 ]; then shape_clear; return; fi
+	idx=$(_shape_index "$dev") || { shape_error='等待网络设备上线'; return 1; }
+	[ "$(shape_status)" != "$dev $mode $up $down" ] || return 0
+	tc -V >/dev/null && ip -V >/dev/null || { shape_error='需要 tc-full 和 ip-full'; return 1; }
+	mods="sch_$mode"
+	[ "$down" = 0 ] || mods="$mods ifb sch_ingress cls_matchall act_mirred"
+	for mod in $mods; do
+		[ -d "/sys/module/$mod" ] && continue
+		set -- "$mod"
+		[ "$mod" != ifb ] || set -- ifb numifbs=0
+		modprobe "$@" >/dev/null || { shape_error="无法加载模块 $mod"; return 1; }
+	done
+	shape_clear || return 1
+	_shape_create && return 0
+	[ -n "$shape_error" ] || shape_error='创建或校验限速规则失败'
+	_shape_remove || shape_error='创建失败，部分限速规则未能清理'
+	return 1
+}

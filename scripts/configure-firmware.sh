@@ -57,6 +57,18 @@ install -D -m 0644 "$project/files/etc/board.d/98-terry-network" files/etc/board
 install -D -m 0644 "$project/files/lib/preinit/81-terry-network" files/lib/preinit/81-terry-network
 install -D -m 0644 "$project/files/etc/uci-defaults/zz-terry-network-defaults" files/etc/uci-defaults/zz-terry-network-defaults
 
+# Copy only the public performance controls, never the local PPPoE provisioning file.
+for path in etc/config/terry_performance usr/libexec/terry-net-shape \
+    usr/share/luci/menu.d/luci-app-terry-performance.json \
+    usr/share/rpcd/acl.d/luci-app-terry-performance.json \
+    www/luci-static/resources/view/network/terry-performance.js; do
+    install -D -m 0644 "$project/files/$path" "files/$path"
+done
+for path in etc/init.d/terry_performance usr/libexec/terry-net-performance \
+    usr/libexec/rpcd/luci.terry_performance; do
+    install -D -m 0755 "$project/files/$path" "files/$path"
+done
+
 # Load the BBR module without overriding the kernel's default congestion control.
 bbr_sysctl=package/kernel/linux/files/sysctl-tcp-bbr.conf
 if [[ -f $bbr_sysctl ]]; then

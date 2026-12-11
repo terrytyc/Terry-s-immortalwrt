@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+
+USE_PROCD=1
+START=19
+STOP=15
+
+service_triggers() {
+	procd_add_reload_trigger terry_performance
+	procd_add_reload_interface_trigger wan
+}
+
+start_service() {
+	/usr/libexec/terry-net-performance apply
+}
+
+reload_service() {
+	start_service
+}
+
+stop_service() {
+	/usr/libexec/terry-net-performance stop
+}

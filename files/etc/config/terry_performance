@@ -1,0 +1,6 @@
+config settings 'main'
+	option congestion 'cubic'
+	option qdisc 'fq_codel'
+	option shaper 'off'
+	option upload '110'
+	option download '0'

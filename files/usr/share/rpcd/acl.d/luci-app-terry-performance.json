@@ -1,0 +1,12 @@
+{
+	"luci-app-terry-performance": {
+		"description": "Manage TCP defaults and WAN traffic shaping",
+		"read": {
+			"ubus": { "luci.terry_performance": [ "status" ] },
+			"uci": [ "terry_performance" ]
+		},
+		"write": {
+			"uci": [ "terry_performance" ]
+		}
+	}
+}

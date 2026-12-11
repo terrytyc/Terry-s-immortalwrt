@@ -32,13 +32,30 @@ IPv4 启用 Full Cone NAT，`packet_steering` 为 `2`，软件和硬件流量卸
 
 固件预装 WireGuard 内核模块、`wg` 命令和 LuCI 协议支持。全新安装时不创建隧道、不生成密钥，也不开放入站端口。需要时可在 LuCI 的「网络 → 接口 → 添加新接口」中选择 WireGuard VPN。
 
-固件预装 `kmod-tcp-bbr`、`kmod-sched-cake` 和 `kmod-ifb`。全新安装时，路由器自身发起的 TCP 连接默认使用 CUBIC，默认队列为 `fq_codel`。BBR 可按需切换，CAKE 不自动启用限速。
+固件预装 `kmod-tcp-bbr`、`kmod-sched`、`kmod-sched-cake` 和 `kmod-ifb`。首次启动使用 CUBIC 和 FQ-CoDel，WAN 整形关闭。
 
 针对 Intel N305，固件补齐 `i915-firmware-guc` 和 `i915-firmware-huc`，并在启动时依次加载 `kmod-i2c-i801` 和 `kmod-itco-wdt` 的驱动。硬件看门狗能否启用取决于主板和 BIOS，可在实机执行 `ubus call system watchdog` 查看状态。
 
 首次启动时，拨号配置会将该次构建的凭据写入 `/etc/config/network`。保留现有网络配置的升级会沿用原有设置。
 
 全新安装后，在 LAN 打开 `http://192.168.1.254`，使用 `root` 登录 LuCI，密码栏留空。保留配置升级会沿用已有管理密码。
+
+## 网络性能优化
+
+进入 LuCI 的「网络 → 网络性能优化」。先选择推荐搭配，再按需调整参数，点击「保存并应用」。选择「日常均衡」可恢复出厂参数。页面顶部每 5 秒刷新运行状态，修改中的表单会保留。
+
+| 推荐搭配 | TCP 拥塞控制 | 默认队列 | WAN 整形 |
+| --- | --- | --- | --- |
+| 日常均衡 | CUBIC | FQ-CoDel | 关闭 |
+| 代理优先 | BBR | FQ | 关闭 |
+| 多人低延迟 | CUBIC | FQ-CoDel | CAKE，上传 110 Mbps，下载不限 |
+| 代理与多人 | BBR | FQ | CAKE，上传 110 Mbps，下载不限 |
+
+110 Mbps 是本线路的参考值。其他宽带可从实测稳定上行的 90% 左右开始调试。上传、下载分别填写整数 Mbps，填 0 表示该方向不限速。启用 CAKE、HTB 或 TBF 时，至少给一个方向设置正数。CAKE 在上传方向按内网源主机、下载方向按内网目标主机分配带宽。
+
+TCP 设置影响路由器本机新建的连接，包括代理发起的连接。全局默认队列用于新建队列，保留已有物理网卡的 `mq` 根队列。WAN 整形跟随逻辑接口 `wan` 的实际拨号设备，掉线后等待重连。请避免与 SQM 等服务同时管理同一接口。
+
+配置保存在 `/etc/config/terry_performance`。应用失败时，页面显示错误和当前运行参数，服务尝试恢复先前的运行设置。请排除冲突后重新应用，或选择「日常均衡」保存。
 
 ## Intel CPU 微码
 

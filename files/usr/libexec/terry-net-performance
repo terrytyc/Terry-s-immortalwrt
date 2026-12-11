@@ -1,0 +1,134 @@
+#!/bin/sh
+# All writes come through the procd-locked init script. The rpcd method is read-only.
+. /lib/functions.sh
+. /lib/functions/network.sh
+. /usr/libexec/terry-net-shape
+
+error_file=/var/run/terry-performance.error
+cc_key=net.ipv4.tcp_congestion_control
+queue_key=net.core.default_qdisc
+
+wan_device() {
+	local ifname
+	network_is_up wan && network_get_device ifname wan || return 0
+	case "$ifname" in ''|lo|br-lan|ifb-terry-net|-*|*[!a-zA-Z0-9_.-]*) return 0 ;; esac
+	[ -d "/sys/class/net/$ifname" ] && printf '%s\n' "$ifname"
+}
+
+valid_rate() {
+	case "$1" in 0) return 0 ;; ''|0*|*[!0-9]*|???????*) return 1 ;; esac
+	[ "$1" -le 100000 ]
+}
+
+load_settings() {
+	local kind
+	config_load terry_performance || return 1
+	config_get kind main TYPE
+	[ "$kind" = settings ] || return 1
+	config_get cc main congestion
+	config_get queue main qdisc
+	config_get mode main shaper
+	config_get up main upload 110
+	config_get down main download 0
+	case "$cc" in cubic|reno|bbr) ;; *) return 1 ;; esac
+	case "$queue" in fq_codel|fq|codel|sfq|pfifo_fast) ;; *) return 1 ;; esac
+	case "$mode" in off|cake|htb|tbf) ;; *) return 1 ;; esac
+	valid_rate "$up" && valid_rate "$down" || return 1
+	[ "$mode" = off ] || [ "$up" != 0 ] || [ "$down" != 0 ]
+}
+
+failed() {
+	logger -t terry-performance "$1"
+	printf '%s\n' "$1" > "$error_file.tmp" && mv -f "$error_file.tmp" "$error_file"
+	return 1
+}
+
+set_default() {
+	[ "$(sysctl -n "$1")" = "$2" ] && return 0
+	sysctl -qw "$1=$2" && [ "$(sysctl -n "$1")" = "$2" ]
+}
+
+apply_settings() {
+	local dev old_cc old_queue old_shape old_dev old_mode old_up old_down message
+	load_settings || { failed '配置无效，请检查算法和带宽。'; return 1; }
+	case " $(sysctl -n net.ipv4.tcp_available_congestion_control) " in
+		*" $cc "*) ;;
+		*) failed '内核不支持所选 TCP 拥塞算法。'; return 1 ;;
+	esac
+	dev=$(wan_device)
+	old_cc=$(sysctl -n "$cc_key") && old_queue=$(sysctl -n "$queue_key") || {
+		failed '无法读取当前内核参数。'; return 1
+	}
+	old_shape=$(shape_status) || old_shape=
+	if ! set_default "$cc_key" "$cc" || ! set_default "$queue_key" "$queue"; then
+		message='内核拒绝所选算法，请检查内核模块。'
+	elif [ "$mode" = off ] || [ -z "$dev" ]; then
+		shape_clear || message='未能安全移除原有整形规则，请检查 WAN 队列。'
+	elif ! shape_apply "$dev" "$mode" "$up" "$down"; then
+		message=${shape_error:-'WAN 整形未生效，请检查队列冲突和所需模块。'}
+	fi
+	if [ -z "$message" ]; then
+		rm -f "$error_file"
+		return 0
+	fi
+
+	# Keep the requested UCI values visible, but roll back the live settings on failure.
+	set_default "$cc_key" "$old_cc" || message="$message TCP 参数回退失败。"
+	set_default "$queue_key" "$old_queue" || message="$message 默认队列回退失败。"
+	if [ -n "$old_shape" ] && [ "$(shape_status)" != "$old_shape" ]; then
+		read -r old_dev old_mode old_up old_down <<EOF
+$old_shape
+EOF
+		if [ "$old_dev" = "$dev" ]; then
+			shape_apply "$old_dev" "$old_mode" "$old_up" "$old_down" || message="$message 原整形规则未能恢复。"
+		fi
+	fi
+	failed "$message"
+}
+
+report_status() {
+	local dev root current applied_dev applied_mode applied_up applied_down state error
+	. /usr/share/libubox/jshn.sh
+	dev=$(wan_device)
+	if [ -n "$dev" ]; then
+		root=$(tc qdisc show dev "$dev" 2>/dev/null | awk '$1=="qdisc" && $4=="root" { print $2; exit }')
+	fi
+	state=off
+	if current=$(shape_status) && [ -n "$current" ]; then
+		read -r applied_dev applied_mode applied_up applied_down <<EOF
+$current
+EOF
+		[ "$applied_dev" = "$dev" ] && state=active
+	fi
+	if [ -s "$error_file" ]; then
+		read -r error < "$error_file"
+	elif ! load_settings; then
+		error='无法读取有效的性能配置。'
+	elif [ "$mode" != off ]; then
+		if [ -z "$dev" ]; then
+			state=pending
+		elif [ "$current" != "$dev $mode $up $down" ]; then
+			error='WAN 实际队列与配置不一致，请检查其他整形服务或重新应用。'
+		fi
+	fi
+	[ -z "$error" ] || state=error
+	json_init
+	json_add_string available "$(sysctl -n net.ipv4.tcp_available_congestion_control)"
+	json_add_string congestion "$(sysctl -n "$cc_key")"
+	json_add_string qdisc "$(sysctl -n "$queue_key")"
+	json_add_string device "$dev"
+	json_add_string root "$root"
+	json_add_string state "$state"
+	json_add_string shaper "${applied_mode:-off}"
+	json_add_int upload "${applied_up:-0}"
+	json_add_int download "${applied_down:-0}"
+	json_add_string error "$error"
+	json_dump
+}
+
+case "$1" in
+	apply) apply_settings ;;
+	status) report_status ;;
+	stop) shape_clear && rm -f "$error_file" ;;
+	*) exit 1 ;;
+esac
