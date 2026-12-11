@@ -8,9 +8,9 @@
 
 ## 一键更新源码并编译
 
-有仓库写入权限的用户可打开 [GitHub 一键编译](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build-router.yml)，选择 **Run workflow**，在 `main` 下填写 **PPPoE 账号** 和 **PPPoE 密码**，点击运行。成功后在运行摘要下载固件，有效期 7 天。通常可在 **Artifacts** 下载。若 Actions 产物上传失败，摘要会提供本仓库 Release 的下载链接。
+有仓库写入权限的用户可打开 [GitHub 一键编译](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build-router.yml)，选择 **Run workflow**，在 `main` 下填写 **PPPoE 账号** 和 **PPPoE 密码**，点击运行。验收成功后从运行摘要下载固件。默认提供 Actions 产物和 GitHub Release 恢复副本，任一渠道上传成功即可交付。
 
-**固件公开下载，镜像内含本次填写的 PPPoE 账号和密码。** 两项均为普通工作流输入，随运行记录保存。每次编译独立使用当次输入。
+**固件和恢复副本公开下载，镜像内含本次填写的 PPPoE 账号和密码。** 两项均为普通工作流输入，随运行记录保存。每次编译独立使用当次输入。
 
 在本机也可以双击 [Start-Build.cmd](Start-Build.cmd)。窗口调用同一个工作流，提交后可打开本次运行链接。Windows 入口可复用已登录的 GitHub CLI 或 Git 凭据管理器。在新电脑上使用此窗口，需先安装 GitHub CLI 并登录有权运行该工作流的账户。
 
@@ -94,6 +94,12 @@ cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 
 软件包检查点在写入本次拨号凭据之前保存，只有对应固件通过验收后才会供后续运行选用。因其中包含本地 APK 签名私钥，工作流使用仓库 Actions Secret `PACKAGE_CHECKPOINT_KEY`（32 个随机字节的十六进制表示）对该检查点做 AES-256-GCM 认证加密。恢复、局部重编或镜像验收失败时，会从本次源码和干净的编译器产物重新编译软件包。
 
-最终产物 `immortalwrt-x86-64-uefi-<YYYY-MM-DD>-<运行编号>` 保留 7 天。镜像文件名包含打包时的北京时间日期，包内 `SHA256SUMS` 可用于校验。重跑生成的产物名会追加 `-attempt-<尝试编号>`。
+## 存储与恢复
+
+固件名为 `immortalwrt-x86-64-uefi-<YYYY-MM-DD>-<运行编号>`，日期按北京时间计算。包内 `SHA256SUMS` 可用于校验。重跑生成的产物名会追加 `-attempt-<尝试编号>`。
+
+Actions 产物最多保留 7 天。编译成功后和每日定时清理时，按构建和尝试编号合并两个下载渠道，保留当前固件和上一版成功固件。Release 恢复副本不受 Actions 到期时间影响。若连续发布恢复副本失败，额外保留最后一份有效 Release。清理任务会避开正在运行的正式编译，跳过来源不明或已被改动的包。
+
+GitHub 托管 Runner 在编译前不足 25 GiB 或制镜前不足 2 GiB 时，会额外清理未使用的预装工具并重新检查空间。若仍不足，流程会停止并报告失败。
 
 启动分区为 500 MiB，根分区为 8 GiB，`/tmp` 沿用系统按内存计算的 tmpfs 默认值。系统发行描述追加 `by Terry`。

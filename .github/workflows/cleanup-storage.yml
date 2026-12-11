@@ -1,12 +1,16 @@
-name: 清理已到期的构建 Release
+name: 保留当前固件和上一版，清理到期的编译缓存
 
 on:
   schedule:
     - cron: '23 3 * * *'
   workflow_dispatch:
+  workflow_run:
+    workflows: ["一键更新源码并编译", "Build ImmortalWrt"]
+    types: [completed]
+    branches: [main]
 
 permissions:
-  actions: read
+  actions: write
   contents: write
 
 concurrency:
@@ -15,14 +19,17 @@ concurrency:
 
 jobs:
   cleanup:
-    if: github.repository == 'terrytyc/Terry-s-immortalwrt' && github.repository_id == '1489333502' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'terrytyc/Terry-s-immortalwrt' && github.repository_id == '1489333502' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
-      - name: Remove expired releases and their unchanged tags
+      - name: Rotate verified firmware and remove expired checkpoints
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/cleanup-release-storage.py

@@ -23,6 +23,12 @@ runs:
         sudo apt-get clean
         df -h "$GITHUB_WORKSPACE"
         available=$(df -B1 --output=avail "$GITHUB_WORKSPACE" | tail -1)
+        if (( available < 25 * 1024 * 1024 * 1024 )) && [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+          echo '::notice::Low runner space. Removing unused browser and cloud tools.'
+          sudo rm -rf -- /opt/google/chrome /opt/microsoft/msedge /opt/az \
+            /usr/local/aws-cli /usr/local/aws-sam-cli /usr/lib/google-cloud-sdk
+          available=$(df -B1 --output=avail "$GITHUB_WORKSPACE" | tail -1)
+        fi
         printf 'Runner: %s CPUs, %s MiB free after cleanup.\n\n' \
           "$(nproc)" "$((available / 1024 / 1024))" >> "$GITHUB_STEP_SUMMARY"
         if (( available < 25 * 1024 * 1024 * 1024 )); then

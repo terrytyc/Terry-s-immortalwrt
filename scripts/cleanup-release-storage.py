@@ -1,4 +1,4 @@
-"""Expire firmware and checkpoint releases created by this repository's Actions bot."""
+"""Keep the current and previous verified firmware, and expire build checkpoints."""
 
 import json
 import os
@@ -14,6 +14,8 @@ HEX = r"[0-9a-f]{64}"
 TAG = re.compile(rf"terry-ci-(?:(?:checkpoint-(source|toolchain|llvm|rust|packages))|(firmware))-"
                  rf"([1-9][0-9]*)-([1-9][0-9]*)(?:-({HEX}))?(?:-({HEX}))?")
 DAYS = {"source": 1, "toolchain": 30, "llvm": 30, "rust": 30, "packages": 30, "firmware": 7}
+BUILD_PATHS = {".github/workflows/build-router.yml", ".github/workflows/build.yml"}
+FIRMWARE = re.compile(r"immortalwrt-x86-64-uefi-[0-9]{4}-[0-9]{2}-[0-9]{2}-([1-9][0-9]*)(?:-attempt-([1-9][0-9]*))?")
 
 
 def api(path="", *, method="GET", missing_ok=False):
@@ -38,7 +40,7 @@ def utc(value):
         return None
 
 
-def expired(release, now):
+def expired(release, now, *, rotate=False):
     tag = release.get("tag_name") or ""
     match = TAG.fullmatch(tag)
     if not match:
@@ -59,7 +61,7 @@ def expired(release, now):
     published = utc(release.get("published_at"))
     if created is None or (release["draft"] and release.get("published_at") is not None) or (not release["draft"] and not published):
         return None
-    deadline = now - timedelta(days=DAYS[stage])
+    deadline = now if rotate and firmware else now - timedelta(days=DAYS[stage])
     if max(created, published or created) > deadline:
         return None
     return run, attempt, sha, deadline
@@ -85,10 +87,93 @@ def delete_tag(tag, sha):
                     "https://github.com/" + REPO + ".git", ":" + ref], check=True)
 
 
-def cleanup(releases, repo_id, now):
+def pages(path, key=None):
+    page = 1
+    while True:
+        result = api(f"{path}?per_page=100&page={page}")
+        items = result[key] if key else result
+        yield from items
+        if len(items) < 100:
+            return
+        page += 1
+
+
+def firmware_rotation(releases, artifacts, repo_id, now):
+    # A release and an Actions artifact for the same run/attempt are one version.
+    versions, copies, runs = {}, {}, {}
+
+    def verified(number, attempt, sha, stamp):
+        key = (number, attempt)
+        if key not in runs:
+            runs[key] = api(f"/actions/runs/{number}/attempts/{attempt}", missing_ok=True)
+        run = runs[key]
+        if (run and run.get("path") in BUILD_PATHS and run.get("conclusion") == "success"
+                and matches_run(run, repo_id, (number, attempt, sha, now),
+                                {"created_at": stamp, "published_at": stamp})):
+            return run
+        return None
+
+    def matches_name(name, run):
+        m = FIRMWARE.fullmatch(name)
+        return m and int(m[1]) == run.get("run_number") and int(m[2] or 1) == run["run_attempt"]
+
+    for r in releases:
+        if not (r.get("tag_name") or "").startswith("terry-ci-firmware-") or r.get("draft"):
+            continue
+        identity = expired(r, now, rotate=True)
+        if not identity:
+            continue
+        number, attempt, sha, _ = identity
+        run = verified(number, attempt, sha, r["published_at"])
+        if not run:
+            continue
+        assets = r.get("assets", [])
+        if (len(assets) != 2 or not any(a.get("name") == "manifest.json" for a in assets)
+                or not any(a.get("name", "").endswith(".zip") and matches_name(a["name"][:-4], run) for a in assets)
+                or not all(a.get("state") == "uploaded" and a.get("size", 0) > 0
+                           and (a.get("uploader") or {}).get("id") == 41898282
+                           and re.fullmatch("sha256:" + HEX, a.get("digest") or "") for a in assets)):
+            continue
+        ref = api("/git/ref/tags/" + r["tag_name"], missing_ok=True)
+        if not ref or ref.get("object", {}).get("sha") != sha or ref["object"].get("type") != "commit":
+            continue
+        key = (number, attempt)
+        versions[key] = utc(r["published_at"])
+        copies["release", r["id"]] = key
+
+    for a in artifacts:
+        origin = a.get("workflow_run") or {}
+        match = FIRMWARE.fullmatch(a.get("name") or "")
+        if (not match or a.get("expired") is not False or not utc(a.get("created_at"))
+                or not re.fullmatch("sha256:" + HEX, a.get("digest") or "") or a.get("size_in_bytes", 0) <= 0
+                or type(a.get("id")) is not int or type(origin.get("id")) is not int
+                or origin.get("repository_id") != repo_id or origin.get("head_repository_id") != repo_id
+                or origin.get("head_branch") != "main"):
+            continue
+        key = (str(origin["id"]), match[2] or "1")
+        run = verified(*key, origin.get("head_sha"), a["created_at"])
+        if not run or not matches_name(a["name"], run):
+            continue
+        versions.setdefault(key, utc(a["created_at"]))
+        copies["artifact", a["id"]] = key
+
+    keep = set(sorted(versions, key=versions.get, reverse=True)[:2])
+    # Actions archives expire on their own. Never lose the last durable recovery copy.
+    durable = [key for (kind, _), key in copies.items() if kind == "release"]
+    if durable:
+        keep.add(max(durable, key=versions.get))
+    print("Retaining firmware run/attempt:", sorted(keep))
+    return {copy for copy, key in copies.items() if key not in keep}
+
+
+def cleanup(releases, repo_id, now, superseded=frozenset()):
     failed = removed = 0
     for listed in releases:
-        identity = expired(listed, now)
+        rotate = ("release", listed.get("id")) in superseded
+        if ((listed.get("tag_name") or "").startswith("terry-ci-firmware-")
+                and not listed.get("draft") and not rotate):
+            continue
+        identity = expired(listed, now, rotate=rotate)
         if not identity or type(listed.get("id")) is not int:
             continue
         release_path = "/releases/" + str(listed["id"])
@@ -96,7 +181,9 @@ def cleanup(releases, repo_id, now):
         try:
             # Re-read the release by immutable ID: a replaced or edited release cannot borrow this decision.
             release = api(release_path, missing_ok=True)
-            if not release or release.get("id") != listed["id"] or release.get("tag_name") != tag or expired(release, now) != identity:
+            if (not release or release.get("id") != listed["id"] or release.get("tag_name") != tag
+                    or expired(release, now, rotate=rotate) != identity
+                    or (rotate and release.get("assets") != listed.get("assets"))):
                 continue
             number, attempt, sha, _ = identity
             run = api(f"/actions/runs/{number}/attempts/{attempt}", missing_ok=True)
@@ -132,16 +219,25 @@ def main():
     if (repository.get("full_name") != REPO
             or str(repository.get("id")) != os.environ.get("GITHUB_REPOSITORY_ID")):
         raise ValueError("Repository identity mismatch.")
-    releases = []
-    page = 1
-    # Finish pagination before deleting anything, so page boundaries cannot move.
-    while True:
-        batch = api(f"/releases?per_page=100&page={page}")
-        releases.extend(batch)
-        if len(batch) < 100:
-            break
-        page += 1
-    cleanup(releases, repository["id"], datetime.now(timezone.utc))
+    # An older compiler checkpoint may still be in use by a newer build.
+    for path in BUILD_PATHS:
+        active = api(f"/actions/workflows/{path.split('/')[-1]}/runs?branch=main&status=in_progress&per_page=1")
+        if active["total_count"]:
+            print("Build in progress, deferring cleanup.")
+            return
+    releases = list(pages("/releases"))
+    artifacts = list(pages("/actions/artifacts", "artifacts"))
+    now = datetime.now(timezone.utc)
+    superseded = firmware_rotation(releases, artifacts, repository["id"], now)
+    for a in artifacts:
+        if ("artifact", a["id"]) not in superseded:
+            continue
+        path = f"/actions/artifacts/{a['id']}"
+        current = api(path, missing_ok=True)
+        if current and all(current.get(k) == a[k] for k in ("id", "name", "digest", "workflow_run", "created_at")):
+            api(path, method="DELETE", missing_ok=True)
+            print("Removed old firmware artifact:", a["name"])
+    cleanup(releases, repository["id"], now, superseded)
 
 
 if __name__ == "__main__":

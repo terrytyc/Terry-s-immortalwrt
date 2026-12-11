@@ -76,7 +76,7 @@ class CleanupTest(unittest.TestCase):
             return ref if tag_exists else None
 
         with patch.object(storage, "api", side_effect=api), patch.object(storage, "delete_tag", side_effect=lambda t, s: actions.append((t, s))):
-            storage.cleanup([r], 123, NOW)
+            storage.cleanup([r], 123, NOW, {("release", r["id"])} if tag.startswith("terry-ci-firmware-") else set())
         return actions
 
     def test_drafts_and_published_releases(self):
@@ -106,13 +106,82 @@ class CleanupTest(unittest.TestCase):
             api.assert_not_called()
         repo = {"id": 123, "private": False, "full_name": storage.REPO}
         env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
-        with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=[repo, []]) as api:
+        idle = {"total_count": 0}
+        with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=[repo, idle, idle, [], {"artifacts": []}]) as api:
+            storage.main()
+            self.assertEqual(api.call_count, 5)
+        with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=[repo, {"total_count": 1}]) as api:
             storage.main()
             self.assertEqual(api.call_count, 2)
         with patch.dict(os.environ, env), patch.object(storage, "api", return_value=dict(repo, id=124)) as api:
             with self.assertRaises(ValueError):
                 storage.main()
             api.assert_called_once_with()
+
+    def firmware(self, number, days):
+        r = release(days=days)
+        tag = f"terry-ci-firmware-{number}-2"
+        r.update(id=100 + number, name=tag, tag_name=tag,
+                 body=r["body"].replace("run=17 ", f"run={number} ").replace("terry-ci-firmware-17-2", tag))
+        name = f"immortalwrt-x86-64-uefi-2026-12-10-{number}-attempt-2"
+        r["assets"] = [{"name": n, "uploader": {"id": 41898282}, "state": "uploaded",
+                        "size": 123, "digest": "sha256:" + "a" * 64} for n in ("manifest.json", name + ".zip")]
+        a = {"id": 200 + number, "expired": False, "digest": "sha256:" + "b" * 64, "size_in_bytes": 456,
+             "name": name, "created_at": r["created_at"], "workflow_run": {
+                 "id": number, "head_sha": SHA, "head_branch": "main", "repository_id": 123, "head_repository_id": 123}}
+        run = dict(origin(r), id=number, run_number=number, conclusion="success", path=".github/workflows/build-router.yml")
+        return r, a, run
+
+    def test_new_and_rollback_versions_survive_across_backends(self):
+        old, previous, new, other = [self.firmware(i, days) for i, days in [(1, 84), (2, 37), (3, 10), (4, 1)]]
+        def api(path, **kwargs):
+            if path.startswith("/git/ref/"):
+                return {"object": {"type": "commit", "sha": SHA}}
+            return (old, previous, new, other)[int(path.split("/")[3]) - 1][2]
+        with patch.object(storage, "api", side_effect=api):
+            r, a, run = other
+            run["conclusion"] = "failure"
+            # Newest has two copies. The old release and artifact belong to just one superseded build.
+            self.assertEqual(storage.firmware_rotation([new[0], r, old[0], previous[0]], [a, new[1], old[1]], 123, NOW),
+                             {("release", 101), ("artifact", 201)})
+            # Expiring artifacts alone must not displace the last durable copy.
+            self.assertFalse(storage.firmware_rotation([old[0]], [previous[1], new[1]], 123, NOW))
+            run["conclusion"] = "success"
+            r["assets"].pop()
+            a["workflow_run"]["head_repository_id"] = 42
+            self.assertFalse(storage.firmware_rotation([old[0], previous[0], r], [a], 123, NOW))
+        with patch.object(storage, "api") as unused:
+            storage.cleanup([old[0], previous[0]], 123, NOW)
+            unused.assert_not_called()
+
+    def test_only_unchanged_old_artifacts_are_removed(self):
+        repo = {"id": 123, "full_name": storage.REPO}
+        env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
+        builds = [self.firmware(i, 5-i) for i in range(1, 5)]
+        artifacts = [b[1] for b in builds]
+        removed = []
+        def api(path="", *, method="GET", **kwargs):
+            if not path:
+                return repo
+            if method == "DELETE":
+                removed.append(path)
+            elif "/workflows/" in path:
+                return {"total_count": 0}
+            elif path.startswith("/releases?"):
+                return []
+            elif path.startswith("/actions/artifacts?"):
+                return {"artifacts": artifacts}
+            elif path.startswith("/actions/runs/"):
+                return builds[int(path.split("/")[3]) - 1][2]
+            elif path == "/actions/artifacts/201":
+                return artifacts[0]
+            elif path == "/actions/artifacts/202":
+                return dict(artifacts[1], digest="changed")
+            else:
+                self.fail(path)
+        with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=api):
+            storage.main()
+        self.assertEqual(removed, ["/actions/artifacts/201"])
 
     def test_atomic_tag_lease_preserves_concurrent_replacement(self):
         # Redirect the production HTTPS URL to an isolated bare repository; no network traffic.

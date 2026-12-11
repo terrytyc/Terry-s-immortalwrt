@@ -244,9 +244,9 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - name: Save a firmware release when artifact storage is unavailable
+      - name: Keep a recovery release independently of the Actions storage quota
         id: release
-        if: steps.artifact.outcome == 'failure'
+        continue-on-error: ${{ steps.artifact.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -258,7 +258,14 @@ jobs:
       - name: Link the firmware bundle
         env:
           DOWNLOAD_URL: ${{ steps.artifact.outcome == 'success' && steps.artifact.outputs.artifact-url || steps.release.outputs.release-url }}
+          RECOVERY_URL: ${{ steps.release.outputs.release-url }}
         run: |
           [[ "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts/"* ||
              "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
-          printf '[下载已验收的固件 %s](%s)（含本次 PPPoE 配置，保留 7 天）。\n' "$FIRMWARE_NAME" "$DOWNLOAD_URL" >> "$GITHUB_STEP_SUMMARY"
+          printf '[下载已验收的固件 %s](%s)（含本次 PPPoE 配置）。\n' "$FIRMWARE_NAME" "$DOWNLOAD_URL" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$RECOVERY_URL" ]]; then
+            printf '[恢复副本](%s)随成功构建轮换，保留当前版和上一版。\n' "$RECOVERY_URL" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '::warning::Recovery release unavailable. The Actions artifact expires in 7 days.'
+            echo '恢复副本上传失败，请在 7 天内下载 Actions 产物。' >> "$GITHUB_STEP_SUMMARY"
+          fi

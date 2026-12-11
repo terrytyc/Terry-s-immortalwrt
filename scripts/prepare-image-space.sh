@@ -14,6 +14,20 @@ for cache in dl/go-mod-cache tmp/go-build dl/cargo dl/rustc; do
 done
 [[ ${2:-} != --prune-only ]] || exit 0
 
+# Keep the source archives and build tree intact for make and any cold retry.
+available=$(df -B1 --output=avail . | tail -1)
+if (( available < 2 * 1024 * 1024 * 1024 )) && [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    echo '::notice::Low image space. Removing unused Java and PowerShell tools.'
+    sudo apt-get clean
+    sudo rm -rf -- /usr/lib/jvm /usr/share/gradle /usr/share/kotlinc /opt/microsoft/powershell
+    available=$(df -B1 --output=avail . | tail -1)
+    printf 'Free after extra cleanup: %s MiB.\n' "$((available / 1024 / 1024))"
+    if (( available < 2 * 1024 * 1024 * 1024 )); then
+        echo '::error::Less than 2 GiB remains for sparse image assembly after cleanup.'
+        exit 1
+    fi
+fi
+
 # Keep zero-filled regions sparse until compression. The boot and root copies
 # only write inside their partitions. Padding leaves the existing GPT intact.
 git apply <<'PATCH'
