@@ -1,4 +1,4 @@
-"""Select immutable build checkpoints from trusted jobs in this private repository."""
+"""Select immutable build checkpoints from trusted jobs in this repository."""
 import argparse
 import json
 import os
@@ -115,10 +115,11 @@ def sealed_assets(assets):
 
 def release_sha(item, tag, repo, run_id, attempt, published, now):
     sha = item.get("target_commitish")
+    origin = f"repo={repo} run={run_id} attempt={attempt} sha={sha} tag={tag}"
     if (item.get("name") == tag and is_bot(item.get("author"))
             and item.get("draft") is False and item.get("prerelease") is True
             and published and now - RELEASE_LIFETIME < published <= now
-            and item.get("body") == f"terry-ci-private-payload-v1 repo={repo} run={run_id} attempt={attempt} sha={sha} tag={tag}"
+            and item.get("body") in (f"terry-ci-payload-v1 {origin}", f"terry-ci-private-payload-v1 {origin}")
             and sealed_assets(item.get("assets"))):
         return sha
 
@@ -159,7 +160,7 @@ def catalog(repo, repo_id, current_run, keys, mode, backend):
         if backend == "release":
             repository = api(endpoint)
             if (not isinstance(repository, dict) or str(repository.get("id")) != repo_id
-                    or repository.get("private") is not True or not isinstance(repository.get("full_name"), str)
+                    or not isinstance(repository.get("full_name"), str)
                     or repository["full_name"].casefold() != repo.casefold()):
                 return {}
             items = api(f"{endpoint}/releases?per_page=100", "releases")
@@ -176,7 +177,7 @@ def trusted_run(run, origin, repo_id):
             and run.get("status") == "completed" and run.get("event") == "workflow_dispatch"
             and run.get("head_sha") == origin.sha and run.get("head_branch") == "main"
             and run.get("path") in WORKFLOW_PREFIX
-            and str((run.get("repository") or {}).get("id")) == repo_id and run["repository"].get("private") is True
+            and str((run.get("repository") or {}).get("id")) == repo_id
             and str((run.get("head_repository") or {}).get("id")) == repo_id)
 
 

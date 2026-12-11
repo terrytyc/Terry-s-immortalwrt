@@ -357,7 +357,7 @@ def fingerprint(root):
           "Missing stable core provenance.")
     files = source_files(root)
     base_cmd, llvm_cmd, rust_cmd, pkgs_cmd = stage_commands()
-    pack_format = "private-packages-v3:receipt-1"
+    pack_format = "packages-v4:receipt-1:aes-gcm"
     machine = runner()
     fallback = digest(SCHEMA, release, machine, config, versions, files)
     try:

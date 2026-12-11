@@ -48,8 +48,8 @@ function Start-FirmwareBuild([string]$Username, [string]$Password) {
             }
             if (!$env:GH_TOKEN) { throw '请先使用 gh auth login 登录有权访问此仓库的 GitHub 账号。' }
         }
-        $private = & $gh api "repos/$repo" --jq '.private' 2>$null
-        if ($LASTEXITCODE -or $private -cne 'true') { throw '请确认当前账号可以访问 Terry-s-immortalwrt 私有仓库。' }
+        $canBuild = & $gh api "repos/$repo" --jq '.id == 1489333502 and .permissions.push' 2>$null
+        if ($LASTEXITCODE -or $canBuild -cne 'true') { throw '请使用有权在 Terry-s-immortalwrt 运行工作流的 GitHub 账号。' }
 
         $endpoint = "repos/$repo/actions/workflows/build-router.yml"
         # This API version returns the exact run ID. Send the dispatch only once.
@@ -92,7 +92,7 @@ $fields = foreach ($item in @(@('PPPoE 账号', 18), @('PPPoE 密码', 84))) {
 }
 $fields[1].UseSystemPasswordChar = $true
 $button = New-Object Windows.Forms.Button
-$button.Text = '更新源码并编译'
+$button.Text = '更新源码并编译（固件含公开的拨号信息）'
 $button.SetBounds(24, 157, 368, 36)
 $form.Controls.Add($button)
 $form.AcceptButton = $button

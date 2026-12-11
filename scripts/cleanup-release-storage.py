@@ -1,4 +1,4 @@
-"""Expire private firmware and checkpoint releases created by this repository's Actions bot."""
+"""Expire firmware and checkpoint releases created by this repository's Actions bot."""
 
 import json
 import os
@@ -48,10 +48,11 @@ def expired(release, now):
     if bool(key) != bool(checkpoint) or bool(partial) != (stage == "packages"):
         return None
     sha = release.get("target_commitish") or ""
-    marker = f"terry-ci-private-payload-v1 repo={REPO} run={run} attempt={attempt} sha={sha} tag={tag}"
+    origin = f"repo={REPO} run={run} attempt={attempt} sha={sha} tag={tag}"
     author = release.get("author") or {}
     if (author.get("login") != "github-actions[bot]" or author.get("id") != 41898282 or author.get("type") != "Bot"
-            or release.get("body") != marker or release.get("name") != tag or not re.fullmatch(r"[0-9a-f]{40}", sha)
+            or release.get("body") not in (f"terry-ci-payload-v1 {origin}", f"terry-ci-private-payload-v1 {origin}")
+            or release.get("name") != tag or not re.fullmatch(r"[0-9a-f]{40}", sha)
             or release.get("prerelease") is not True or type(release.get("draft")) is not bool):
         return None
     created = utc(release.get("created_at"))
@@ -71,6 +72,7 @@ def matches_run(run, repo_id, identity, release):
     created = utc(release["created_at"])
     published = utc(release.get("published_at"))
     return (run.get("id") == int(number) and run.get("run_attempt") == int(attempt) and run.get("head_sha") == sha
+            and run.get("event") == "workflow_dispatch" and run.get("head_branch") == "main"
             and run.get("status") == "completed" and started is not None and started <= deadline
             and ended is not None and created <= ended and (published is None or started <= published <= ended)
             and (run.get("repository") or {}).get("id") == repo_id and (run.get("head_repository") or {}).get("id") == repo_id)
@@ -118,7 +120,7 @@ def cleanup(releases, repo_id, now):
         except (OSError, subprocess.CalledProcessError) as exc:
             failed += 1
             print(f"::warning::Cleanup failed for {tag}: {exc}")
-    print(f"Expired {removed} private CI releases.")
+    print(f"Expired {removed} CI releases.")
     if failed:
         raise RuntimeError(f"Cleanup failed for {failed} releases.")
 
@@ -127,9 +129,9 @@ def main():
     if os.environ.get("GITHUB_REPOSITORY") != REPO:
         raise ValueError("Unexpected repository.")
     repository = api()
-    if (repository.get("private") is not True or repository.get("full_name") != REPO
+    if (repository.get("full_name") != REPO
             or str(repository.get("id")) != os.environ.get("GITHUB_REPOSITORY_ID")):
-        raise ValueError("Private repository identity mismatch.")
+        raise ValueError("Repository identity mismatch.")
     releases = []
     page = 1
     # Finish pagination before deleting anything, so page boundaries cannot move.

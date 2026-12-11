@@ -157,14 +157,14 @@ class CheckpointTest(unittest.TestCase):
         h.add("toolchain", 99, 90)
         self.assertFalse(h.select())
 
-    def test_run_and_job_must_match_private_producing_attempt(self):
+    def test_run_and_job_must_match_producing_attempt(self):
         h = History()
         h.add("packages", 1, 10, attempt=2, domain=DOMAIN)
         run = h.runs[1, 2]
         job = h.jobs[1, 2][0]
         for record, field, value in [(run, "event", "pull_request"), (run, "run_attempt", 3),
                                      (run, "path", ".github/workflows/unverified.yml"), (run, "head_sha", "b" * 40),
-                                     (run["repository"], "private", False), (job, "run_attempt", 1),
+                                     (run["repository"], "id", 999), (job, "run_attempt", 1),
                                      (job, "status", "in_progress"), (job, "conclusion", "failure"),
                                      (job, "name", "firmware / firmware")]:
             with self.subTest(field=field, value=value), patch.dict(record, {field: value}):
@@ -213,12 +213,26 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(h.select("partial")["packages-id"], 31)
         self.assertFalse(h.select("exact", DOMAIN))
 
-    def test_release_requires_private_repo_matching_seal_and_trusted_producer(self):
+    def test_public_repo_can_reuse_legacy_compilers_and_new_packages(self):
+        h = History()
+        h.add_release("toolchain", 2, 20)
+        h.runs[2, 1]["conclusion"] = "failure"  # The producer succeeded before a subsequent job failed.
+        h.repository["private"] = False
+        r = h.add_release("packages", 3, 30, domain=DOMAIN)
+        r["body"] = r["body"].replace("terry-ci-private-payload-v1", "terry-ci-payload-v1")
+        h.runs[3, 1]["repository"]["private"] = False
+        self.assertEqual(h.select()["base-id"], 20)
+        self.assertEqual(h.select("exact")["packages-id"], 30)
+        self.assertEqual(h.select("partial")["packages-id"], 30)
+        h.runs[3, 1]["head_repository"]["id"] = 555
+        self.assertFalse(h.select("exact"))
+
+    def test_release_requires_matching_repo_seal_and_trusted_producer(self):
         h = History()
         r = h.add_release("packages", 2, 30, domain=DOMAIN)
         time = h.time
         for record, field, value in [
-                (h.repository, "private", False), (h.repository, "id", 100), (h.repository, "full_name", "test/fork"),
+                (h.repository, "id", 100), (h.repository, "full_name", "test/fork"),
                 (r, "draft", True), (r, "prerelease", False), (r, "author", {"login": "another[bot]"}),
                 (r, "target_commitish", "main"), (r, "target_commitish", "b" * 40), (r, "id", 0), (r, "name", "fake"),
                 (r, "body", r["body"].replace(REPO, "test/fork")), (r, "body", ""), (r, "tag_name", r["name"][9:]),

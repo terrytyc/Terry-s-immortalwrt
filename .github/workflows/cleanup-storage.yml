@@ -1,4 +1,4 @@
-name: 清理已到期的私有构建 Release
+name: 清理已到期的构建 Release
 
 on:
   schedule:
@@ -10,19 +10,19 @@ permissions:
   contents: write
 
 concurrency:
-  group: private-release-storage-cleanup
+  group: release-storage-cleanup
   cancel-in-progress: false
 
 jobs:
   cleanup:
-    if: github.repository == 'terrytyc/Terry-s-immortalwrt' && github.event.repository.private && github.ref_name == github.event.repository.default_branch
+    if: github.repository == 'terrytyc/Terry-s-immortalwrt' && github.repository_id == '1489333502' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
-      - name: Remove expired private releases and their unchanged tags
+      - name: Remove expired releases and their unchanged tags
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/cleanup-release-storage.py

@@ -2,10 +2,10 @@ name: Assemble and verify a personalized firmware image
 description: Provision and check the delivered image on one, two and four ports
 inputs:
   request-id:
-    description: Optional private provisioning request
+    description: Optional provisioning request
     required: false
   pppoe-credentials:
-    description: Credentials for a private provisioning request
+    description: Credentials for a provisioning request
     required: false
   pppoe-provisioning-script:
     description: Saved provisioning script for manual dispatch
@@ -27,7 +27,7 @@ runs:
       shell: bash
       run: python3 scripts/prefer-stable-apks.py "$SOURCE_DIR"
 
-    - name: Add the private PPPoE provisioning file
+    - name: Add the PPPoE provisioning file
       env:
         REQUEST_ID: ${{ inputs.request-id }}
         PPPOE_CREDENTIALS: ${{ inputs.pppoe-credentials }}
@@ -47,7 +47,7 @@ runs:
           echo '::error::Less than 2 GiB remains for package installation and sparse image assembly.'
           exit 1
         fi
-        # Build the private image and its manifest. profiles.json is for a firmware selector.
+        # Build the image and its manifest. profiles.json is for a firmware selector.
         for goal in package/install target/install; do
           make -C "$SOURCE_DIR" -j"$(nproc)" "$goal" V=s
         done

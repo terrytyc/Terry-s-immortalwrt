@@ -28,6 +28,7 @@ class PackageCheckpointTest(unittest.TestCase):
                         GITHUB_REPOSITORY_VISIBILITY="private", PACKAGES_KEY="a" * 64,
                         GITHUB_SHA="b" * 40, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
                         PRIOR_SHA="b" * 40, PRIOR_RUN_ID="123", PRIOR_ATTEMPT="1")
+        self.env.pop("PACKAGE_CHECKPOINT_KEY", None)
         self.write(".config", "CONFIG_USE_APK=y\nCONFIG_SIGNED_PACKAGES=y\n")
         self.write(".terry-source-versions", "stable")
         self.write("staging_dir/host/bin/unchanged", "original host tool")
@@ -86,7 +87,34 @@ class PackageCheckpointTest(unittest.TestCase):
         for name in ("id_rsa", "dl/secret", "staging_dir/host/bin/removed", "bin/targets/x86/64/packages/extra-1.apk"):
             self.assertFalse((self.root / name).exists(), name)
 
-    def test_rejects_missing_artifacts_public_or_provisioned_builds(self):
+    def test_public_archive_authenticates_before_restoring_signing_material(self):
+        self.env["GITHUB_REPOSITORY_VISIBILITY"] = "public"
+        self.run_step("baseline")
+        self.compile()
+        self.write("key-build", "usign secret")
+        self.write("key-build.pub", "usign public")
+        self.write("key-build.ucert", "usign cert")
+        self.env["PACKAGE_CHECKPOINT_KEY"] = "a1" * 32
+        self.run_step("save", self.archive)
+        sealed = self.archive.read_bytes()
+        self.assertNotEqual(sealed[:4], b"\x28\xb5\x2f\xfd")
+        self.run_step("save", self.archive)
+        self.assertNotEqual(sealed[:12], self.archive.read_bytes()[:12])
+        for name in ("private-key.pem", "key-build"):
+            (self.root / name).unlink()
+        self.env["PACKAGE_CHECKPOINT_KEY"] = "b2" * 32
+        self.assertIn("authentication failed", self.run_step("restore", self.archive, success=False))
+        self.env["PACKAGE_CHECKPOINT_KEY"] = "a1" * 32
+        self.archive.write_bytes(sealed[:-1] + bytes([sealed[-1] ^ 1]))
+        self.assertIn("authentication failed", self.run_step("restore", self.archive, success=False))
+        for name in ("private-key.pem", "key-build"):
+            self.assertFalse((self.root / name).exists())
+        self.archive.write_bytes(sealed)
+        self.run_step("restore", self.archive)
+        self.assertEqual((self.root / "private-key.pem").read_text(), "private-key.pem")
+        self.assertEqual((self.root / "key-build").read_text(), "usign secret")
+
+    def test_rejects_missing_artifacts_missing_secret_or_provisioned_builds(self):
         self.compile()
         grub = self.target + "image/grub2/bootx64.efi"
         (self.root / grub).unlink()

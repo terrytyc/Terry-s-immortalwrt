@@ -2,6 +2,11 @@ name: Build ImmortalWrt
 
 on:
   workflow_call:
+    secrets:
+      PPPOE_PROVISIONING_SCRIPT:
+        required: false
+      PACKAGE_CHECKPOINT_KEY:
+        required: true
   workflow_dispatch:
 
 permissions:
@@ -12,12 +17,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Check private repository and branch
-        env:
-          PRIVATE: ${{ github.event.repository.private }}
-          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+      - name: Check build repository and branch
         run: |
-          test "$PRIVATE" = true && test "$GITHUB_REF" = "$DEFAULT_REF"
+          [[ "$GITHUB_REPOSITORY" == terrytyc/Terry-s-immortalwrt && "$GITHUB_REPOSITORY_ID" == 1489333502 ]]
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -61,3 +64,4 @@ jobs:
       partial-key: ${{ needs.toolchain.outputs.partial-key }}
     secrets:
       PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
+      PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}

@@ -24,7 +24,9 @@ class Repo:
     def __init__(self):
         self.release = self.ref = None
         self.blobs, self.objects, self.calls = {}, {}, []
+        self.repository = dict(id=123, full_name=self.repo, private=False)
         self.workflow = dict(id=17, run_attempt=2, head_sha=SHA, repository={"full_name": self.repo},
+                             event="workflow_dispatch", head_branch="main",
                              head_repository={"full_name": self.repo})
         self.fail_after_write = False
 
@@ -43,6 +45,8 @@ class Repo:
 
     def api(self, path, method="GET", body=None, length=None):
         self.calls.append((method, path))
+        if path == "":
+            return self.repository
         if path == "/actions/runs/17/attempts/2":
             return self.workflow
         if path == "/git/tags/" + "f"*40:
@@ -91,6 +95,23 @@ class Payloads(unittest.TestCase):
 
     def upload(self):
         mod.upload(self.api, TAG, self.src, "image.zip")
+
+    def test_public_repository_cli_and_legacy_download(self):
+        env = dict(GITHUB_REPOSITORY=self.api.repo, GITHUB_REPOSITORY_ID="123", GH_TOKEN="fixture")
+        with patch.dict(os.environ, env), patch.object(mod, "GitHub", return_value=self.api):
+            with patch("sys.argv", ["release", "upload", TAG, str(self.src), "--filename", "image.zip"]):
+                mod.main()
+            self.assertTrue(self.api.release["body"].startswith("terry-ci-payload-v1 "))
+            self.api.release["body"] = self.api.release["body"].replace("terry-ci-payload-v1", "terry-ci-private-payload-v1")
+            with patch("sys.argv", ["release", "download", "31", str(self.dest)]):
+                mod.main()
+                self.assertEqual(self.dest.read_bytes(), self.src.read_bytes())
+                for change in ({"id": 321}, {"full_name": "someone/fork"}):
+                    with patch.dict(self.api.repository, change), self.assertRaisesRegex(mod.ValidationError, "identity"):
+                        mod.main()
+                for change in ({"head_branch": "experiment"}, {"event": "pull_request"}):
+                    with patch.dict(self.api.workflow, change), self.assertRaisesRegex(mod.ValidationError, "producer"):
+                        mod.main()
 
     def test_single_asset_direct_name_retry_and_annotated_tag(self):
         self.api.fail_after_write = True

@@ -1,5 +1,6 @@
-"""Private package-stage delta over a restored, compatible x86_64 base tree."""
+"""Package-stage delta over a restored, compatible x86_64 base tree."""
 
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -17,6 +18,9 @@ import tempfile
 MIB = 1024**2
 MAX_RAW = 2048 * MIB
 MAX_ARCHIVE = 768 * MIB
+ARCHIVE_CONTEXT = b"terry-ci-packages-v1"
+NONCE_SIZE = 12
+TAG_SIZE = 16
 HEADER = ".terry-package-checkpoint.json"
 STAMPS = {".package_compile", ".package_cleanup"}
 LOCAL_KEYS = {"private-key.pem", "public-key.pem", "key-build", "key-build.pub", "key-build.ucert"}
@@ -27,6 +31,37 @@ LEAF = re.compile(r"package/(?:feeds/luci|terry)/(luci-app-[a-z0-9][a-z0-9_.-]*)
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def checkpoint_cipher():
+    # The archive contains OpenWrt signing keys. Never pass the wrapping key to build tools.
+    key = os.environ.pop("PACKAGE_CHECKPOINT_KEY", "")
+    if not key and os.environ["GITHUB_REPOSITORY_VISIBILITY"] == "private":
+        return None
+    require(re.fullmatch(r"[0-9a-fA-F]{64}", key), "Missing or invalid package checkpoint secret.")
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    return AESGCM(bytes.fromhex(key))
+
+
+@contextmanager
+def open_archive(archive):
+    cipher = checkpoint_cipher()
+    length = archive.stat().st_size
+    with archive.open("rb") as stream:
+        if cipher is None:
+            require(0 < length <= MAX_ARCHIVE, "Invalid package archive size.")
+            yield stream
+            return
+        from cryptography.exceptions import InvalidTag
+        require(0 < length - NONCE_SIZE - TAG_SIZE <= MAX_ARCHIVE, "Invalid sealed package archive size.")
+        nonce = stream.read(NONCE_SIZE)
+        with tempfile.TemporaryFile(dir=archive.parent) as decrypted:
+            try:
+                decrypted.write(cipher.decrypt(nonce, stream.read(), ARCHIVE_CONTEXT))
+            except InvalidTag:
+                raise ValueError("Package checkpoint authentication failed.") from None
+            decrypted.seek(0)
+            yield decrypted
 
 
 def one(paths):
@@ -298,6 +333,7 @@ def rebuild_leaves(tree, changed, inventory):
 
 
 def save(tree, archive, baseline):
+    cipher = checkpoint_cipher()
     before = json.loads(baseline.read_text())
     require(before["source"] == str(tree.root) and before["key"] == os.environ["PACKAGES_KEY"], "Stale package baseline.")
     after = tree.delta()
@@ -360,15 +396,20 @@ def save(tree, archive, baseline):
             require(proc.wait() == 0, "Package compression failed.")
         length = Path(tmp).stat().st_size
         require(length <= MAX_ARCHIVE, "Compressed package checkpoint exceeds 768 MiB.")
+        if cipher is not None:
+            nonce = os.urandom(NONCE_SIZE)
+            sealed = cipher.encrypt(nonce, Path(tmp).read_bytes(), ARCHIVE_CONTEXT)
+            with Path(tmp).open("wb") as out:
+                out.write(nonce)
+                out.write(sealed)
         os.replace(tmp, archive)
-        print(f"Saved private package checkpoint ({length // MIB} MiB compressed).")
+        print(f"Saved package checkpoint ({length // MIB} MiB compressed).")
     finally:
         Path(tmp).unlink(missing_ok=True)
 
 
 def restore(tree, archive, partial=False):
-    require(0 < archive.stat().st_size <= MAX_ARCHIVE, "Invalid package archive size.")
-    with tempfile.TemporaryDirectory(dir=tree.root.parent) as tmp, archive.open("rb") as compressed:
+    with tempfile.TemporaryDirectory(dir=tree.root.parent) as tmp, open_archive(archive) as compressed:
         stage = Path(tmp)
         with subprocess.Popen(["zstd", "-qd", "-c"], stdin=compressed, stdout=subprocess.PIPE) as proc:
             with proc.stdout, tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
@@ -447,13 +488,13 @@ def restore(tree, archive, partial=False):
                 dest.symlink_to(links[name])
             else:
                 os.replace(stage / name, dest)
-        print(f"Restored {len(names)} private package files from run {header['origin'][1]}.")
+        print(f"Restored {len(names)} package files from run {header['origin'][1]}.")
     if partial:
         rebuild_leaves(tree, changed, inventory)
 
 
 def main():
-    require(os.environ.get("GITHUB_REPOSITORY_VISIBILITY") == "private", "Package checkpoints require a private repository.")
+    require(os.environ.get("GITHUB_REPOSITORY_VISIBILITY") in {"public", "private"}, "Unknown repository visibility.")
     require(re.fullmatch(r"[0-9a-f]{64}", os.environ.get("PACKAGES_KEY", "")), "Invalid package key.")
     tree = Tree()
     action, *args = sys.argv[1:]

@@ -108,6 +108,22 @@ class LeafReuseTest(unittest.TestCase):
         for p, old in self.old_inventory.items():
             self.assertEqual(old == current[p], old["name"] not in self.names)
 
+    def test_public_partial_rebuild_keeps_checkpoint_secret_out_of_build_tools(self):
+        key = "d7" * 32
+        os.environ.update(GITHUB_REPOSITORY_VISIBILITY="public", PACKAGE_CHECKPOINT_KEY=key,
+                          PACKAGES_KEY=os.environ["PRIOR_PACKAGES_KEY"])
+        self.receipt["leaves"][self.target]["assets"] = "b" * 64
+        self.write_receipt()
+        checkpoint.save(self.tree, self.f.archive, self.f.temp / ".terry-package-baseline.json")
+        self.assertNotIn("PACKAGE_CHECKPOINT_KEY", os.environ)
+        os.environ.update(PACKAGE_CHECKPOINT_KEY=key, PACKAGES_KEY="c" * 64)
+        self.receipt["leaves"][self.target]["assets"] = "d" * 64
+        self.write_receipt()
+        with patch.object(subprocess, "run", side_effect=self.make):
+            checkpoint.restore(self.tree, self.f.archive, partial=True)
+        self.assertNotIn("PACKAGE_CHECKPOINT_KEY", os.environ)
+        self.assertEqual(self.make_calls, [self.target + "/clean", self.target + "/compile"])
+
     def test_incompatible_inputs_kernel_and_unexpected_rebuild(self):
         original = self.receipt["partial_key"]
         self.receipt["partial_key"] = "f" * 64

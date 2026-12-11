@@ -1,4 +1,4 @@
-"""Store verified Actions payloads in same-repository, private GitHub prereleases."""
+"""Store verified Actions payloads in same-repository GitHub prereleases."""
 import argparse
 import hashlib
 import http.client
@@ -19,7 +19,8 @@ PART_BYTES = 1024**3
 BUFFER = 2**20
 MANIFEST = "manifest.json"
 BOT = "github-actions[bot]"
-MARKER = "terry-ci-private-payload-v1"
+MARKER = "terry-ci-payload-v1"
+LEGACY_MARKER = "terry-ci-private-payload-v1"
 SHA = r"[0-9a-f]{40}"
 DIGEST = r"[0-9a-f]{64}"
 POSITIVE = r"[1-9][0-9]*"
@@ -93,7 +94,7 @@ class DownloadsOnly(urllib.request.HTTPRedirectHandler):
                 and dest.port in (None, 443) and dest.hostname and dest.hostname.endswith((".githubusercontent.com", ".blob.core.windows.net")),
                 "Rejected unexpected release asset redirect.")
         # Construct a fresh request: never forward the repository token to object storage.
-        return urllib.request.Request(newurl, headers={"User-Agent": "terry-private-release"})
+        return urllib.request.Request(newurl, headers={"User-Agent": "terry-ci-release"})
 
 
 class GitHub:
@@ -107,7 +108,7 @@ class GitHub:
         upload = length is not None
         host = "uploads.github.com" if upload else "api.github.com"
         url = f"https://{host}/repos/{self.repo}{path}"
-        headers = {"User-Agent": "terry-private-release", "X-GitHub-Api-Version": "2022-11-28",
+        headers = {"User-Agent": "terry-ci-release", "X-GitHub-Api-Version": "2022-11-28",
                    "Accept": "application/octet-stream" if binary else "application/vnd.github+json"}
         if upload:
             headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(length)})
@@ -159,19 +160,20 @@ def source(api, tag, sha):
     require(isinstance(sha, str) and re.fullmatch(SHA, sha), "Invalid producer commit.")
     data = api.api(f"/actions/runs/{run}/attempts/{attempt}")
     require(data["id"] == run and data["run_attempt"] == attempt and data["head_sha"] == sha and
+            data.get("event") == "workflow_dispatch" and data.get("head_branch") == "main" and
             all((data.get(k) or {}).get("full_name", "").lower() == api.repo.lower() for k in ("repository", "head_repository")),
             "Release producer does not match its repository, commit or attempt.")
     return dict(schema=1, repo=api.repo, tag=tag, run=run, attempt=attempt, sha=sha)
 
 
-def notes(src):
-    return "{marker} repo={repo} run={run} attempt={attempt} sha={sha} tag={tag}".format(marker=MARKER, **src)
+def notes(src, marker=MARKER):
+    return "{marker} repo={repo} run={run} attempt={attempt} sha={sha} tag={tag}".format(marker=marker, **src)
 
 
 def check_release(release, src):
     require(release.get("author", {}).get("login") == BOT and release.get("prerelease") is True
             and release.get("tag_name") == release.get("name") == src["tag"]
-            and release.get("target_commitish") == src["sha"] and release.get("body") == notes(src)
+            and release.get("target_commitish") == src["sha"] and release.get("body") in (notes(src), notes(src, LEGACY_MARKER))
             and type(release.get("id")) is int and release["id"] > 0 and type(release.get("draft")) is bool,
             "Release provenance or ownership mismatch.")
 
@@ -357,7 +359,7 @@ def upload(api, tag, path, name):
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             out.write(f"release-id={rid}\nrelease-url={url}\n")
-    print(f"Verified private prerelease {rid} ({data['size']} bytes, {len(data['parts'])} part(s)).")
+    print(f"Verified prerelease {rid} ({data['size']} bytes, {len(data['parts'])} part(s)).")
 
 
 def download(api, release_id, dest):
@@ -381,7 +383,7 @@ def download(api, release_id, dest):
         os.replace(tmp, dest)
     finally:
         Path(tmp).unlink(missing_ok=True)
-    print(f"Verified private release {release_id} ({data['size']} bytes).")
+    print(f"Verified release {release_id} ({data['size']} bytes).")
 
 
 def main():
@@ -397,7 +399,9 @@ def main():
     args = parser.parse_args()
     api = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])
     repo = api.api("")
-    require(repo.get("private") is True and repo.get("full_name", "").lower() == api.repo.lower(), "A matching private repository is required.")
+    repo_id = os.getenv("GITHUB_REPOSITORY_ID")
+    require(repo.get("full_name", "").lower() == api.repo.lower() and (not repo_id or str(repo.get("id")) == repo_id),
+            "Repository identity mismatch.")
     if args.action == "upload":
         upload(api, args.tag, args.path, args.filename or args.path.name)
     else:
@@ -410,5 +414,5 @@ if __name__ == "__main__":
     except (ValueError, APIError, OSError, http.client.HTTPException, KeyError, TypeError):
         # Signed storage URLs and API response bodies must never be written to the Actions log.
         exc = sys.exc_info()[1]
-        print(str(exc) if isinstance(exc, (APIError, ValidationError)) else "Private release operation failed.", file=sys.stderr)
+        print(str(exc) if isinstance(exc, (APIError, ValidationError)) else "Release operation failed.", file=sys.stderr)
         sys.exit(1)

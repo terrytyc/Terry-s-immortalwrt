@@ -1,16 +1,11 @@
-name: Prepare the private firmware runner
+name: Prepare the firmware runner
 description: Install build tools and check available disk space
 runs:
   using: composite
   steps:
     - shell: bash
-      env:
-        PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
       run: |
-        if [[ "$PRIVATE_REPOSITORY" != true ]]; then
-          echo '::error::This build requires a private repository.'
-          exit 1
-        fi
+        [[ "$GITHUB_REPOSITORY_ID" == 1489333502 && "$GITHUB_REF" == refs/heads/main ]]
         df -h "$GITHUB_WORKSPACE"
         sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc \
           /usr/local/.ghcup /usr/share/swift /usr/share/miniconda \

@@ -30,6 +30,7 @@ def release(stage="firmware", days=32, draft=False):
 def origin(record):
     created = datetime.fromisoformat(record["created_at"])
     return {"id": 17, "run_attempt": 2, "head_sha": SHA, "status": "completed", "repository": {"id": 123},
+            "event": "workflow_dispatch", "head_branch": "main",
             "head_repository": {"id": 123}, "run_started_at": (created - timedelta(minutes=2)).isoformat(),
             "updated_at": (created + timedelta(hours=1)).isoformat()}
 
@@ -82,6 +83,8 @@ class CleanupTest(unittest.TestCase):
         ordinary = release()
         expected = (ordinary["tag_name"], SHA)
         self.assertEqual(self.simulate(ordinary), [expected, "release"])
+        current = dict(ordinary, body=ordinary["body"].replace("terry-ci-private-payload-v1", "terry-ci-payload-v1"))
+        self.assertEqual(self.simulate(current), [expected, "release"])
         self.assertEqual(self.simulate(dict(ordinary, immutable=True)), ["release", expected])
         self.assertEqual(self.simulate(release("source", 3, draft=True), tag_exists=False), ["release"])
 
@@ -92,16 +95,21 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(self.simulate(r, changes={"object": {"type": "commit", "sha": "c" * 40}}), [])
         for fields in ({"id": 18}, {"run_attempt": 1}, {"head_sha": "f" * 40}, {"repository": {"id": 42}},
                        {"head_repository": {"id": 42}}, {"status": "in_progress"},
+                       {"event": "pull_request"}, {"head_branch": "feature"},
                        {"updated_at": (NOW - timedelta(days=40)).isoformat()}, {"run_started_at": NOW.isoformat()}):
             self.assertEqual(self.simulate(r, run=dict(origin(r), **fields)), [])
 
-    def test_foreign_or_public_repositories_are_never_enumerated(self):
+    def test_public_repository_cleanup_and_foreign_repository_rejection(self):
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "elsewhere/fork"}), patch.object(storage, "api") as api:
             with self.assertRaises(ValueError):
                 storage.main()
             api.assert_not_called()
-        with patch.dict(os.environ, {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}), \
-                patch.object(storage, "api", return_value={"id": 123, "private": False, "full_name": storage.REPO}) as api:
+        repo = {"id": 123, "private": False, "full_name": storage.REPO}
+        env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
+        with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=[repo, []]) as api:
+            storage.main()
+            self.assertEqual(api.call_count, 2)
+        with patch.dict(os.environ, env), patch.object(storage, "api", return_value=dict(repo, id=124)) as api:
             with self.assertRaises(ValueError):
                 storage.main()
             api.assert_called_once_with()
