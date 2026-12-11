@@ -39,7 +39,7 @@ def digest(path):
 
 
 def run(args):
-    return subprocess.check_output(args, text=True)
+    return subprocess.check_output(args, encoding="utf-8")
 
 
 def download(url, dest, expected=None):
@@ -144,7 +144,26 @@ def abi_field(meta, name):
     return sorted(value) if isinstance(value, list) else value
 
 
-def compatible(local, candidate, selected):
+def command_files(package):
+    """Recognize standalone commands with no library, plugin or SDK surface."""
+    commands = set()
+    for directory in package.get("paths", ()):
+        folder = directory.get("name", "")
+        for item in directory.get("files", ()):
+            name = item["name"]
+            if folder == "lib/apk/packages":
+                continue
+            if folder in ("bin", "sbin", "usr/bin", "usr/sbin"):
+                if item.get("target") or not item.get("acl", {}).get("mode", 0) & 0o111:
+                    return set()
+                commands.add(folder + "/" + name)
+            elif (not folder.startswith(("etc/", "usr/share/", "var/")) and folder not in ("etc", "usr/share", "var")
+                  or re.search(r"\.(?:so(?:\.|$)|a$|ko(?:\.|$)|h$)", name)):
+                return set()
+    return commands
+
+
+def compatible(local, candidate, selected, standalone=False):
     if local["name"] != candidate["name"] or local["arch"] != candidate["arch"] or local["arch"] not in ("x86_64", "noarch"):
         return "different package or target architecture"
     name = local["name"]
@@ -157,7 +176,7 @@ def compatible(local, candidate, selected):
     if any(abi_field(local, k) != abi_field(candidate, k) for k in RELATIONS):
         return "different ABI, virtual provides or install rules"
     ui = local["arch"] == "noarch" and name.startswith(("luci-app-", "luci-i18n-"))
-    if local["version"] != candidate["version"] and not ui:
+    if local["version"] != candidate["version"] and not (ui or standalone):
         return "different native or system package version"
     previous, proposed = set(local.get("depends", ())), set(candidate.get("depends", ()))
     # Removed simple dependencies must still be selected by the image. Added constraints are checked by apk's solver.
@@ -222,7 +241,11 @@ def select_solvable(local, candidates, check):
 
 
 def apply(root, apk, work, local, candidates, requested):
-    (work / "root").mkdir()
+    # In simulate mode apk opens a pre-existing empty database and never initializes it.
+    for name in ("lib/apk/db/installed", "etc/apk/world"):
+        file = work / "root" / name
+        file.parent.mkdir(parents=True)
+        file.touch()
     chosen = select_solvable(local, candidates, lambda packages: solve(apk, work, packages, requested))
     final = local | chosen
     # Read identities from the same population consumed by the offline solver and the image installer.
@@ -300,11 +323,20 @@ def prefer(root):
                 candidate = catalog.get((area, pkg.path.parent.name, name))
                 if not candidate:
                     return None
-            why = compatible(pkg.meta, candidate.meta, selected)
+            standalone = False
+            if (pkg.meta["arch"] == "x86_64" and pkg.meta["version"] != candidate.meta["version"]
+                    and not pkg.meta.get("tags") and not candidate.meta.get("tags") and name not in THIRD):
+                old_files = json.loads(run([apk, "adbdump", "--format", "json", pkg.path]))
+                commands = command_files(old_files)
+                if commands:
+                    download(candidate.source, candidate.path, candidate.sha256)
+                    new_files = json.loads(run([apk, "adbdump", "--format", "json", candidate.path]))
+                    standalone = commands == command_files(new_files)
+            why = compatible(pkg.meta, candidate.meta, selected, standalone)
             if why:
                 pkg.reason = why + ": " + candidate.source
                 return None
-            if candidate.kind == "official":
+            if candidate.kind == "official" and not candidate.path.exists():
                 download(candidate.source, candidate.path, candidate.sha256)
             return candidate
 

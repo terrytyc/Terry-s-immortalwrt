@@ -60,6 +60,8 @@ loop=$(sudo losetup --read-only --find --show --offset "$offset" --sizelimit "$l
 [[ $(sudo blkid -s TYPE -o value "$loop") == ext4 ]]
 sudo e2fsck -fn "$loop"
 if [[ -n ${RUNNER_TEMP:-} ]]; then
+    # The runner owns the proof file. Only reading the loop device requires sudo.
+    # shellcheck disable=SC2024
     sudo debugfs -R 'cat /lib/apk/db/installed' "$loop" > "$RUNNER_TEMP/terry-apk-installed"
     test -s "$RUNNER_TEMP/terry-apk-installed"
 fi
