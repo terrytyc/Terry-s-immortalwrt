@@ -75,15 +75,15 @@ class Policy(unittest.TestCase):
                 stable.checksum_list(path)
 
     def test_later_dependency_makes_an_earlier_published_ui_installable(self):
-        local = {n: stable.Package(pkg(n), Path(n), "source", "", "") for n in ("bad", "ui", "ucode", "zz")}
+        local = {n: stable.Package(pkg(n), Path(n), "source", "", "") for n in ("bad", "pushbot", "ucode", "zz")}
         candidates = {n: stable.Package(pkg(n), Path(n), "official", "", "") for n in local}
 
         def check(plan):
             published = {n for n, p in plan.items() if p.kind == "official"}
-            broken = "bad" in published or ("ucode" in published and "zz" not in published)
+            broken = "bad" in published or ("pushbot" in published and "ucode" not in published)
             return subprocess.CompletedProcess("", int(broken), stderr="unsatisfied dependencies")
 
-        self.assertEqual(set(stable.select_solvable(local, candidates, check)), {"ucode", "ui", "zz"})
+        self.assertEqual(set(stable.select_solvable(local, candidates, check)), {"pushbot", "ucode", "zz"})
 
     def test_upstream_install_abi_suffixes_and_world_pins(self):
         with tempfile.TemporaryDirectory() as directory:
