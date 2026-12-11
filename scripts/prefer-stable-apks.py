@@ -1,0 +1,357 @@
+"""Select authenticated stable APKs for the existing x86_64 image installation world."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote
+
+
+OFFICIAL = "https://downloads.immortalwrt.org/releases"
+FEEDS = ("base", "luci", "packages", "routing", "telephony")
+THIRD = {
+    "luci-app-adguardhome": "adguardhome", "luci-i18n-adguardhome-zh-cn": "adguardhome",
+    "luci-app-oaf": "oaf", "luci-i18n-oaf-zh-cn": "oaf", "appfilter": "oaf", "kmod-oaf": "oaf",
+    "luci-app-onliner": "onliner", "luci-i18n-onliner-zh-cn": "onliner",
+    "luci-app-pushbot": "pushbot", "luci-i18n-pushbot-zh-cn": "pushbot",
+}
+PROTECTED = {"kernel", "base-files", "libc", "openwrt-keyring"}
+RELATIONS = ("provides", "replaces", "install-if", "recommends", "tags", "provider-priority", "replaces-priority", "layer")
+PKG = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_~-]*")
+HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def run(args):
+    return subprocess.check_output(args, encoding="utf-8")
+
+
+def download(url, dest, expected=None):
+    subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+                    "-o", dest, url], check=True)
+    if expected and digest(dest) != expected:
+        raise ValueError("SHA256 mismatch: " + url)
+
+
+def checksum_list(path):
+    result = {}
+    for line in path.read_text().splitlines():
+        parts = line.split(" ", 1)
+        require(len(parts) == 2 and HEX.fullmatch(parts[0]) and parts[1][:1] in ("*", " "), "Malformed official checksums")
+        name = parts[1][1:]
+        require(name not in result, "Ambiguous checksum: " + name)
+        result[name] = parts[0]
+    return result
+
+
+def info(apk, path):
+    return json.loads(run([apk, "adbdump", "--format", "json", path]))["info"]
+
+
+def filename(meta):
+    require(PKG.fullmatch(meta["name"]) and PKG.fullmatch(meta["version"]), "Invalid APK name/version")
+    return meta["name"] + "-" + meta["version"] + ".apk"
+
+
+@dataclass
+class Package:
+    meta: dict
+    path: Path
+    kind: str
+    source: str
+    reason: str
+    sha256: str = ""
+    identity: str = ""
+
+
+def official_catalog(root, apk, work, release):
+    recipe = (root / "package/system/openwrt-keyring/Makefile").read_text()
+    require("PKG_SOURCE_URL=https://github.com/immortalwrt/keyring.git" in recipe, "Unexpected release keyring repository")
+    commit = re.search(r"^PKG_SOURCE_VERSION:=([0-9a-f]{40})$", recipe, re.M)
+    signer = re.search(r"\$\(PKG_BUILD_DIR\)/usign/([0-9a-f]{16})\s", recipe)
+    series = release.rsplit(".", 1)[0]
+    require(commit and signer and f"/apk/immortalwrt-{series}.pem " in recipe, "Unknown stable release signing keys")
+    key_base = "https://raw.githubusercontent.com/immortalwrt/keyring/" + commit[1]
+    keys = work / "keys"
+    keys.mkdir()
+    usign_key = work / signer[1]
+    download(f"{key_base}/usign/{signer[1]}", usign_key)
+    download(f"{key_base}/apk/immortalwrt-{series}.pem", keys / "immortalwrt.pem")
+    catalog = {}
+    for area, feeds in (("packages/x86_64", FEEDS), ("targets/x86/64", ("packages",))):
+        base = f"{OFFICIAL}/{release}/{area}"
+        sums, sig = work / "sha256sums", work / "sha256sums.sig"
+        download(base + "/sha256sums", sums)
+        download(base + "/sha256sums.sig", sig)
+        subprocess.run([root / "staging_dir/host/bin/usign", "-V", "-p", usign_key, "-m", sums, "-x", sig], check=True)
+        checksums = checksum_list(sums)
+        for feed in feeds:
+            index = work / "packages.adb"
+            index_name = feed + "/packages.adb"
+            download(base + "/" + index_name, index, checksums[index_name])
+            subprocess.run([apk, "--keys-dir", keys, "verify", index], check=True)
+            entries = json.loads(run([apk, "adbdump", "--format", "json", index]))["packages"]
+            for entry in entries:
+                name = filename(entry)
+                relative = feed + "/" + name
+                require(HEX.fullmatch(entry["hashes"]) and relative in checksums, "Missing signed APK identity: " + relative)
+                key = (area, feed, entry["name"])
+                require(key not in catalog, "Ambiguous stable versions: " + str(key))
+                catalog[key] = Package(entry, work / name, "official", base + "/" + quote(relative),
+                                       "release-signed package index and archive SHA256", checksums[relative], entry["hashes"])
+    return catalog
+
+
+def local_packages(root, apk, third):
+    result = {}
+    paths = sorted((root / "bin/packages/x86_64").glob("*/*.apk")) + sorted((root / "bin/targets/x86/64/packages").glob("*.apk"))
+    for path in paths:
+        meta = info(apk, path)
+        name = meta["name"]
+        require(not path.is_symlink() and path.name == filename(meta) and name not in result, "Unexpected local APK: " + str(path))
+        repo = third.get(THIRD.get(name), {})
+        source = (f"https://github.com/{repo['repo']}/tree/{repo['commit']}" if repo
+                  else "ImmortalWrt source-versions.txt: " + meta["origin"])
+        result[name] = Package(meta, path, "source", source, "no matching stable release APK")
+    require(PROTECTED.issubset(result), "Incomplete x86_64 package build")
+    return result
+
+
+def protected(meta):
+    name = meta["name"]
+    return (name in PROTECTED or name.startswith(("kmod-", "default-settings"))
+            or meta["origin"].endswith(("/toolchain", "/default-settings", "/base-files")))
+
+
+def abi_field(meta, name):
+    value = meta.get(name)
+    if name == "tags":
+        # SDKs can add a UI category independently of the package's ABI.
+        return sorted(v for v in value or [] if not v.startswith("openwrt:section="))
+    return sorted(value) if isinstance(value, list) else value
+
+
+def command_files(package):
+    """Recognize standalone commands with no library, plugin or SDK surface."""
+    commands = set()
+    for directory in package.get("paths", ()):
+        folder = directory.get("name", "")
+        for item in directory.get("files", ()):
+            name = item["name"]
+            if folder == "lib/apk/packages":
+                continue
+            if folder in ("bin", "sbin", "usr/bin", "usr/sbin"):
+                if item.get("target") or not item.get("acl", {}).get("mode", 0) & 0o111:
+                    return set()
+                commands.add(folder + "/" + name)
+            elif (not folder.startswith(("etc/", "usr/share/", "var/")) and folder not in ("etc", "usr/share", "var")
+                  or re.search(r"\.(?:so(?:\.|$)|a$|ko(?:\.|$)|h$)", name)):
+                return set()
+    return commands
+
+
+def compatible(local, candidate, selected, standalone=False):
+    if local["name"] != candidate["name"] or local["arch"] != candidate["arch"] or local["arch"] not in ("x86_64", "noarch"):
+        return "different package or target architecture"
+    name = local["name"]
+    if name in THIRD:
+        # A release published by the designated project may use a different SDK feed prefix.
+        if local["origin"].split("/")[-1] != candidate["origin"].split("/")[-1]:
+            return "different upstream package recipe"
+    elif local["origin"] != candidate["origin"]:
+        return "different upstream package recipe"
+    if any(abi_field(local, k) != abi_field(candidate, k) for k in RELATIONS):
+        return "different ABI, virtual provides or install rules"
+    ui = local["arch"] == "noarch" and name.startswith(("luci-app-", "luci-i18n-"))
+    if local["version"] != candidate["version"] and not (ui or standalone):
+        return "different native or system package version"
+    previous, proposed = set(local.get("depends", ())), set(candidate.get("depends", ()))
+    # Removed simple dependencies must still be selected by the image. Added constraints are checked by apk's solver.
+    if previous != proposed and (not ui or not (previous - proposed).issubset(selected)):
+        return "different runtime dependencies or ABI"
+    return ""
+
+
+def world(root):
+    target, = root.glob("staging_dir/target-*")
+    pkginfo = target / "pkginfo"
+    selected = {name for file in pkginfo.glob("*.install") for name in file.read_text().split()}
+    require(bool(selected), "Missing selected package installation list")
+    result = set()
+    for name in selected:
+        abi = pkginfo / (name + ".version")
+        suffix = "" if not abi.is_file() or name.startswith("kmod-") else abi.read_text().strip()
+        result.add(name + ("-" if suffix and name[-1].isdigit() else "") + suffix)
+    for name in ("base-files", "libc", "kernel"):
+        result.add(name + "=" + (target / (name + ".version")).read_text().strip())
+    return sorted(result), selected
+
+
+def solve(apk, work, packages, requested):
+    index = work / "image.adb"
+    subprocess.run([apk, "--allow-untrusted", "mkndx", "--output", index, *(p.path for p in packages.values())],
+                   check=True, stdout=subprocess.DEVNULL)
+    args = [apk, "--root", work / "root", "--arch", "x86_64", "--repositories-file", "/dev/null", "--no-network",
+            "--allow-untrusted", "--repository", index, "add", "--simulate", "--initdb", "--no-scripts", *requested]
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def select_solvable(local, candidates, check):
+    if not candidates:
+        return {}
+    if check(local | candidates).returncode == 0:
+        return candidates
+    baseline = check(local)
+    require(baseline.returncode == 0, "Source-built packages do not resolve: " + baseline.stderr[-1400:])
+    accepted = {}
+
+    def attempt(items):
+        proposed = dict(items)
+        result = check(local | accepted | proposed)
+        if result.returncode == 0:
+            accepted.update(proposed)
+        elif len(items) == 1:
+            name, = proposed
+            local[name].reason = "published APK conflicts with the selected image dependencies"
+            print(f"{name}: {local[name].reason}; {result.stderr.strip()[:300]}")
+        else:
+            mid = len(items) // 2
+            attempt(items[:mid])
+            attempt(items[mid:])
+
+    # A later accepted dependency (for example ucode) can make an earlier UI upgrade solvable.
+    pending = sorted(candidates.items())
+    while pending:
+        count = len(accepted)
+        attempt(pending)
+        if len(accepted) == count:
+            break
+        pending = [(name, candidate) for name, candidate in pending if name not in accepted]
+    return accepted
+
+
+def apply(root, apk, work, local, candidates, requested):
+    # In simulate mode apk opens a pre-existing empty database and never initializes it.
+    for name in ("lib/apk/db/installed", "etc/apk/world"):
+        file = work / "root" / name
+        file.parent.mkdir(parents=True)
+        file.touch()
+    chosen = select_solvable(local, candidates, lambda packages: solve(apk, work, packages, requested))
+    final = local | chosen
+    # Read identities from the same population consumed by the offline solver and the image installer.
+    final_check = solve(apk, work, final, requested)
+    require(final_check.returncode == 0, "Final APK solver failure: " + final_check.stderr[-1400:])
+    metadata = json.loads(run([apk, "adbdump", "--format", "json", work / "image.adb"]))["packages"]
+    identities = {(p["name"], p["version"]): p["hashes"] for p in metadata}
+    rows = []
+    for name, package in sorted(final.items()):
+        dest = local[name].path.with_name(filename(package.meta))
+        identity = identities[name, package.meta["version"]]
+        require(HEX.fullmatch(identity) and (not package.identity or package.identity == identity),
+                "APK identity mismatch: " + name)
+        require(dest == local[name].path or not dest.exists(), "Destination already exists: " + str(dest))
+        rows.append(dict(name=name, version=package.meta["version"], arch=package.meta["arch"], kind=package.kind,
+                         source=package.source, reason=package.reason, sha256=package.sha256 or digest(package.path),
+                         index_hash=identity, path=dest.relative_to(root).as_posix()))
+    report = work / "origins.json"
+    report.write_text(json.dumps({"schema": 1, "packages": rows}, ensure_ascii=False, indent=2) + "\n")
+    old = work / "source-apks"
+    old.mkdir()
+    moved = []
+    try:
+        for name, candidate in chosen.items():
+            previous = local[name].path
+            destination = previous.with_name(filename(candidate.meta))
+            previous.replace(old / previous.name)
+            moved.append((previous, destination))
+            candidate.path.replace(destination)
+        report.replace(root / ".terry-apk-origins.json")
+    except BaseException:
+        for previous, destination in reversed(moved):
+            destination.unlink(missing_ok=True)
+            (old / previous.name).replace(previous)
+        raise
+    print(f"Selected {len(chosen)} published and {len(local) - len(chosen)} source-built APKs.")
+
+
+def prefer(root):
+    root = root.resolve(strict=True)
+    apk = root / "staging_dir/host/bin/apk"
+    config = (root / ".config").read_text()
+    version = re.search(r'^CONFIG_VERSION_NUMBER="([0-9]+\.[0-9]+\.[0-9]+)"$', config, re.M)
+    require(version and "CONFIG_TARGET_x86_64=y" in config.splitlines(), "Expected a stable x86_64 build")
+    receipt = json.loads((root / ".terry-third-party-releases.json").read_bytes())
+    require(receipt["schema"] == 1 and set(receipt["sources"]) == set(THIRD.values()), "Missing designated third-party releases")
+    requested, selected = world(root)
+    local = local_packages(root, apk, receipt["sources"])
+    with tempfile.TemporaryDirectory(dir=root, prefix=".terry-apks-") as scratch:
+        work = Path(scratch)
+        catalog = official_catalog(root, apk, work, version[1])
+
+        def lookup(pkg):
+            name = pkg.meta["name"]
+            if protected(pkg.meta):
+                pkg.reason = "source-built image customization, toolchain or kernel ABI"
+                return None
+            if name in THIRD:
+                asset = receipt["sources"][THIRD[name]]["assets"].get(name)
+                if not asset:
+                    pkg.reason = "designated release has no standalone compatible APK"
+                    return None
+                asset_dir = work / ("third-" + name)
+                asset_dir.mkdir()
+                dest = asset_dir / "upstream.apk"
+                subprocess.run([sys.executable, Path(__file__).with_name("third-party-releases.py"), "download",
+                                root, name, dest], check=True)
+                require(HEX.fullmatch(asset["sha256"]) and digest(dest) == asset["sha256"], "Third-party asset digest mismatch: " + name)
+                meta = info(apk, dest)
+                require(meta["name"] == name, "Wrong release APK: " + name)
+                dest = dest.rename(asset_dir / filename(meta))
+                candidate = Package(meta, dest, "third-party", asset["url"], "designated release asset SHA256", asset["sha256"])
+            else:
+                area = "targets/x86/64" if pkg.path.is_relative_to(root / "bin/targets") else "packages/x86_64"
+                candidate = catalog.get((area, pkg.path.parent.name, name))
+                if not candidate:
+                    return None
+            standalone = False
+            if (pkg.meta["arch"] == "x86_64" and pkg.meta["version"] != candidate.meta["version"]
+                    and not abi_field(pkg.meta, "tags") and not abi_field(candidate.meta, "tags") and name not in THIRD):
+                old_files = json.loads(run([apk, "adbdump", "--format", "json", pkg.path]))
+                commands = command_files(old_files)
+                if commands:
+                    download(candidate.source, candidate.path, candidate.sha256)
+                    new_files = json.loads(run([apk, "adbdump", "--format", "json", candidate.path]))
+                    standalone = commands == command_files(new_files)
+            why = compatible(pkg.meta, candidate.meta, selected, standalone)
+            if why:
+                pkg.reason = why + ": " + candidate.source
+                return None
+            if candidate.kind == "official" and not candidate.path.exists():
+                download(candidate.source, candidate.path, candidate.sha256)
+            return candidate
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            candidates = {name: candidate for name, candidate in zip(local, pool.map(lookup, local.values())) if candidate}
+        apply(root, apk, work, local, candidates, requested)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    prefer(parser.parse_args().source)
