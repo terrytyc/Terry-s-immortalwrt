@@ -43,10 +43,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/runner-setup
-      - name: Resolve stable feeds and configure the firmware
+      - name: Resolve the official stable sources and feeds
+        run: bash scripts/prepare-source.sh "$SOURCE_DIR"
+      - name: Resolve published third-party releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/third-party-releases.py resolve "$SOURCE_DIR" > /dev/null
+      - name: Configure the firmware and compute stage fingerprints
         id: configure
         run: |
-          bash scripts/prepare-source.sh "$SOURCE_DIR"
           bash scripts/configure-firmware.sh "$SOURCE_DIR"
           bash scripts/checkpoint-key.sh "$SOURCE_DIR" >> "$GITHUB_OUTPUT"
           jq -r '"具备独立重编条件的 LuCI 应用（\(.leaves|length) 个）：\(.leaves|keys|map(split("/")[-1])|join("、"))。"' \

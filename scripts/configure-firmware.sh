@@ -17,31 +17,22 @@ mkdir -p -- "$custom_packages"
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
-fetch_package() {
-    local name=$1 repository=$2 ref=HEAD prefix redirect tag
-    if [[ $# == 3 ]]; then
-        prefix="302 https://github.com/$repository/releases/tag/"
-        redirect=$(curl --fail --silent --show-error --retry 3 --head --proto '=https' \
-            --output /dev/null --write-out '%{http_code} %{redirect_url}' "https://github.com/$repository/releases/latest")
-        tag=${redirect#"$prefix"}
-        if [[ $redirect != "$prefix"* || ! $tag =~ $3 ]]; then
-            printf 'Unexpected latest release redirect for %s\n' "$repository" >&2
-            return 1
-        fi
-        ref="refs/tags/$tag"
-    fi
+if [[ -f .terry-third-party-releases.json ]]; then
+    release_action=sources
+else
+    release_action=resolve
+fi
+python3 "$project/scripts/third-party-releases.py" "$release_action" "$PWD" > "$scratch/releases.tsv"
+while IFS=$'\t' read -r name repository ref expected; do
     git init -q "$scratch/$name"
     git -C "$scratch/$name" fetch -q --depth=1 "https://github.com/$repository.git" "$ref"
-    git -C "$scratch/$name" archive FETCH_HEAD | tar -xf - -C "$scratch/$name"
-    printf '%s https://github.com/%s %s %s\n' "$name" "$repository" "$ref" \
-        "$(git -C "$scratch/$name" rev-parse 'FETCH_HEAD^{commit}')" >> .terry-source-versions
-}
-
-fetch_package adguardhome terrytyc/luci-app-adguardhome '^v[0-9]+(\.[0-9]+)*(-r[0-9]+)?$'
-fetch_package oaf destan19/OpenAppFilter '^v[0-9]+(\.[0-9]+)+$'
-# This repository publishes releases for other packages; Onliner lives on its default branch.
-fetch_package onliner danchexiaoyang/luci-app-onliner
-fetch_package pushbot zzsj0928/luci-app-pushbot '^luci-app-pushbot-v[0-9]+(\.[0-9]+)*(-r[0-9]+)?$'
+    if [[ $(git -C "$scratch/$name" rev-parse 'FETCH_HEAD^{commit}') != "$expected" ]]; then
+        printf 'Release tag changed since resolution: %s %s\n' "$repository" "$ref" >&2
+        exit 1
+    fi
+    git -C "$scratch/$name" archive "$expected" | tar -xf - -C "$scratch/$name"
+    printf '%s https://github.com/%s %s %s\n' "$name" "$repository" "$ref" "$expected" >> .terry-source-versions
+done < "$scratch/releases.tsv"
 test -s "$scratch/pushbot/Makefile" && test -s "$scratch/pushbot/po/zh_Hans/pushbot.po" || {
     echo 'Expected the PushBot source recipe and Simplified Chinese translation in its release.' >&2
     exit 1
