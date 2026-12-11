@@ -68,6 +68,15 @@ oaf_pins() {
         END { if (count != 4) exit 1 }
     ' /lib/apk/db/installed /etc/apk/world
 }
+wireguard_idle() {
+    local interfaces network rules
+    interfaces=$(wg show interfaces) || return 1
+    [ -z "$interfaces" ] || return 1
+    network=$(uci -q show network) || return 1
+    if printf '%s\n' "$network" | grep -Eq "^network\.[^.]+(\.proto='wireguard'|=wireguard_[[:alnum:]_]+)$"; then return 1; fi
+    rules=$(nft list table inet fw4) || return 1
+    ! printf '%s\n' "$rules" | grep -Eq 'udp dport 51820 .*accept'
+}
 luci_request() {
     curl --noproxy '*' --silent --show-error --insecure --connect-timeout 3 --max-time 15 "$@"
 }
@@ -90,6 +99,7 @@ check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
 check official-stable-apk official_feeds
 check oaf-version-locks oaf_pins
+check wireguard-idle wireguard_idle
 check initial-network-applied test ! -e /etc/.terry-network-pending
 lan_bridge=$(lan_bridge_section)
 check lan-bridge test -n "$lan_bridge"
