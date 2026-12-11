@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +20,8 @@ KEYS = {"toolchain": "1" * 64, "rust": "2" * 64, "llvm": "3" * 64}
 FULL = "4" * 64
 DOMAIN = "5" * 64
 REPO_ID = "10"
+REPO = "test/repo"
+BOT = {"login": "github-actions[bot]"}
 STEPS = {
     "toolchain": ("toolchain / toolchain", ["Download sources and compile tools, cross-toolchain and kernel",
                                           "Run ./.github/actions/save-state"]),
@@ -32,9 +35,13 @@ STEPS = {
 class History:
     def __init__(self):
         self.artifacts = []
+        self.releases = []
+        self.repository = {"id": 10, "private": True, "full_name": REPO}
         self.runs = {}
         self.jobs = {}
         self.queries = []
+        self.unavailable = set()
+        self.time = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=30)
 
     def add(self, stage, run_id, artifact_id, *, attempt=1, key=None, domain=None):
         key = key or (FULL if stage == "packages" else KEYS[stage])
@@ -52,13 +59,32 @@ class History:
         self.jobs.setdefault(attempt_key, []).append({
             "name": "build / " + job_name, "run_id": run_id, "run_attempt": attempt, "head_sha": SHA,
             "head_branch": "main", "status": "completed", "conclusion": "success",
-            "steps": [{"name": n, "conclusion": "success"} for n in steps],
+            "steps": [{"name": n, "conclusion": "success", "started_at": self.time.isoformat(),
+                       "completed_at": (self.time + timedelta(minutes=1)).isoformat()} for n in steps],
         })
+
+    def add_release(self, stage, run_id, release_id, *, attempt=1, **kwargs):
+        self.add(stage, run_id, release_id, attempt=attempt, **kwargs)
+        tag = "terry-ci-" + self.artifacts.pop()["name"]
+        release = {"tag_name": tag, "name": tag, "target_commitish": SHA, "author": BOT, "id": release_id,
+                   "draft": False, "prerelease": True, "published_at": self.time.isoformat(), "assets": [],
+                   "body": f"terry-ci-private-payload-v1 repo={REPO} run={run_id} attempt={attempt} sha={SHA} tag={tag}"}
+        for asset_id, name in enumerate(("manifest.json", "state.tar.zst"), 1):
+            release["assets"].append({"id": asset_id, "name": name, "uploader": BOT, "state": "uploaded",
+                                      "size": 100, "digest": "sha256:" + "a" * 64})
+        self.releases.append(release)
+        return release
 
     def api(self, url, collection=None):
         self.queries.append(url)
+        if (collection or url) in self.unavailable:
+            raise subprocess.CalledProcessError(1, ["gh"])
         if collection == "artifacts":
             return self.artifacts
+        if collection == "releases":
+            return self.releases
+        if url == f"repos/{REPO}":
+            return self.repository
         run, _, attempt, *_ = url.split("/runs/")[1].split("/")
         key = int(run), int(attempt)
         return self.jobs[key] if collection == "jobs" else self.runs[key]
@@ -66,7 +92,7 @@ class History:
     def select(self, mode="compilers", key=None):
         keys = KEYS if mode == "compilers" else {"packages": key or (FULL if mode == "exact" else DOMAIN)}
         with patch.object(resolver, "api", self.api), patch.object(resolver, "compatible_revision", return_value=True):
-            return resolver.select_checkpoint("test/repo", REPO_ID, "99", SHA, keys, mode)
+            return resolver.select_checkpoint(REPO, REPO_ID, "99", SHA, keys, mode)
 
 
 class CheckpointTest(unittest.TestCase):
@@ -82,7 +108,7 @@ class CheckpointTest(unittest.TestCase):
         for name, stage, item, run, attempt in [("base", "toolchain", 11, 1, 1), ("rust", "rust", 12, 1, 1),
                                                 ("llvm", "llvm", 42, 4, 2)]:
             self.assertEqual(json.loads(picked[name + "-ref"]), {"id": str(item), "run": str(run),
-                             "sha": SHA, "attempt": str(attempt), "key": KEYS[stage], "stage": stage})
+                             "sha": SHA, "attempt": str(attempt), "key": KEYS[stage], "stage": stage, "backend": "artifact"})
         self.assertEqual(picked["rust-run-id"], 1)
         self.assertEqual(picked["llvm-attempt"], 2)
 
@@ -158,9 +184,10 @@ class CheckpointTest(unittest.TestCase):
         h.add("packages", 2, 20, key="7" * 64, domain=DOMAIN)
         h.add("packages", 3, 30, key="8" * 64, domain="a" * 64)
         h.add("packages", 4, 40)  # Old, single-key package archive has no dependency manifest.
-        self.assertEqual(h.select("exact"), {"run-id": 1, "attempt": 1, "sha": SHA, "packages-id": 10, "candidate-key": FULL})
+        self.assertEqual(h.select("exact"), {"run-id": 1, "attempt": 1, "sha": SHA, "packages-id": 10,
+                                             "candidate-key": FULL, "backend": "artifact"})
         self.assertEqual(h.select("partial"), {"run-id": 2, "attempt": 1, "sha": SHA, "packages-id": 20,
-                                               "candidate-key": "7" * 64})
+                                               "candidate-key": "7" * 64, "backend": "artifact"})
         self.assertFalse(h.select("exact", "f" * 64))
         self.assertFalse(h.select("partial", "f" * 64))
 
@@ -173,6 +200,90 @@ class CheckpointTest(unittest.TestCase):
         attempts = [u for u in h.queries if "/attempts/" in u]
         self.assertEqual(len(attempts), resolver.PARTIAL_CANDIDATE_LIMIT)
 
+    def test_mixed_transport_and_release_package_selection(self):
+        h = History()
+        h.add("toolchain", 1, 10)
+        h.add_release("rust", 1, 11)
+        h.add_release("llvm", 2, 20)
+        self.assertEqual([(json.loads(h.select()[s + "-ref"])["backend"], h.select()[s + "-id"])
+                          for s in ("base", "rust", "llvm")], [("artifact", 10), ("release", 11), ("release", 20)])
+        h.add_release("packages", 3, 31, attempt=2, domain=DOMAIN)
+        self.assertEqual(h.select("exact"), {"run-id": 3, "attempt": 2, "sha": SHA, "packages-id": 31,
+                                             "candidate-key": FULL, "backend": "release"})
+        self.assertEqual(h.select("partial")["packages-id"], 31)
+        self.assertFalse(h.select("exact", DOMAIN))
+
+    def test_release_requires_private_repo_matching_seal_and_trusted_producer(self):
+        h = History()
+        r = h.add_release("packages", 2, 30, domain=DOMAIN)
+        time = h.time
+        for record, field, value in [
+                (h.repository, "private", False), (h.repository, "id", 100), (h.repository, "full_name", "test/fork"),
+                (r, "draft", True), (r, "prerelease", False), (r, "author", {"login": "another[bot]"}),
+                (r, "target_commitish", "main"), (r, "target_commitish", "b" * 40), (r, "id", 0), (r, "name", "fake"),
+                (r, "body", r["body"].replace(REPO, "test/fork")), (r, "body", ""), (r, "tag_name", r["name"][9:]),
+                (r, "published_at", "not-a-date"), (r, "published_at", (time - timedelta(days=31)).isoformat()),
+                (r, "published_at", (time + timedelta(days=1)).isoformat()),
+                (r, "published_at", (time + timedelta(minutes=2)).isoformat()),  # After original save step.
+                (h.runs[2, 1]["head_repository"], "id", 321), (h.runs[2, 1], "head_branch", "fork"),
+                (h.runs[2, 1], "conclusion", "failure"), (h.jobs[2, 1][0]["steps"][2], "conclusion", "failure"),
+                (h.jobs[2, 1][0]["steps"][1], "started_at", None),
+        ]:
+            with self.subTest(field=field, value=value), patch.dict(record, {field: value}):
+                self.assertFalse(h.select("exact"))
+        # Even if a stale release has a timing-consistent producer, it is outside the retention window.
+        old = (time - timedelta(days=32)).isoformat()
+        with patch.dict(r, published_at=old), patch.dict(h.jobs[2, 1][0]["steps"][1], started_at=old, completed_at=old):
+            self.assertFalse(h.select("exact"))
+        with patch.object(resolver, "api", h.api), patch.object(resolver, "compatible_revision", return_value=False):
+            self.assertFalse(resolver.select_checkpoint(REPO, REPO_ID, "99", SHA, {"packages": FULL}, "exact"))
+
+    def test_release_assets_are_complete_uploaded_and_identified(self):
+        h = History()
+        r = h.add_release("rust", 2, 30)
+        manifest, data = r["assets"]
+        part1 = dict(data, name="state.tar.zst.part0001", size=resolver.CHUNK_SIZE)
+        part2 = dict(data, name="state.tar.zst.part0002", id=data["id"] + 1)
+        for assets in [[], [manifest], [data], [data, deepcopy(data)], [manifest, part1], [manifest, data, part1],
+                       [manifest, dict(data, digest="")], [manifest, dict(data, state="new")],
+                       [manifest, dict(data, uploader={"login": "test"})], [manifest, dict(data, size=0)],
+                       [dict(manifest, size=0), data], [manifest, dict(data, id=manifest["id"])],
+                       [manifest, dict(data, name="unrelated.zip")], [manifest, dict(data, size=resolver.CHUNK_SIZE + 1)],
+                       [manifest, part1, dict(part2, name="state.tar.zst.part0003")],
+                       [manifest, dict(part1, size=1), part2], [manifest, part1, dict(part2, size=resolver.CHUNK_SIZE + 1)]]:
+            with self.subTest(assets=[a["name"] for a in assets]), patch.dict(r, assets=assets):
+                self.assertFalse(h.select())
+        with patch.dict(r, assets=[part2, manifest, part1]):
+            self.assertEqual(h.select()["rust-id"], 30)
+
+    def test_a_catalog_or_run_failure_preserves_other_valid_candidates(self):
+        for failure, expected in [("releases", 10), (f"repos/{REPO}", 10), ("artifacts", 20)]:
+            with self.subTest(failure=failure):
+                h = History()
+                h.add("toolchain", 1, 10)
+                h.add_release("toolchain", 2, 20)
+                h.unavailable.add(failure)
+                self.assertEqual(h.select()["base-id"], expected)
+        h = History()
+        h.add("toolchain", 1, 10)
+        h.add_release("toolchain", 2, 20)
+        h.unavailable.add(f"repos/{REPO}/actions/runs/2/attempts/1")
+        self.assertEqual(h.select()["base-id"], 10)
+        h = History()
+        h.add("toolchain", 1, 10)
+        r = h.add_release("toolchain", 1, 20)
+        self.assertEqual(h.select()["base-id"], 20)
+        with patch.dict(r, published_at=(h.time + timedelta(minutes=5)).isoformat()):
+            self.assertEqual(h.select()["base-id"], 10)
+        h.releases.append(deepcopy(r))
+        self.assertEqual(h.select()["base-id"], 10)
+
+    def test_github_release_pagination_is_an_array_per_page(self):
+        pages = [[{"id": 10}], [{"id": 22}]]
+        with patch.object(resolver.subprocess, "check_output", return_value=json.dumps(pages)) as command:
+            self.assertEqual(resolver.api("repos/test/repo/releases", "releases"), [{"id": 10}, {"id": 22}])
+            self.assertIn("--paginate", command.call_args.args[0])
+
     def test_metadata_error_returns_empty_refs_for_a_clean_build(self):
         with tempfile.TemporaryDirectory() as temp:
             result = Path(temp) / "output"
@@ -183,7 +294,7 @@ class CheckpointTest(unittest.TestCase):
                         patch.object(resolver, "api", side_effect=subprocess.CalledProcessError(1, ["gh"])) as api:
                     result.write_text("")
                     resolver.main()
-                    api.assert_called_once()
+                    self.assertEqual(api.call_count, 2)
                     values = dict(line.split("=", 1) for line in result.read_text().splitlines())
                     self.assertTrue(values)
                     self.assertTrue(all(value == "" for value in values.values()))

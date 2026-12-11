@@ -1,0 +1,171 @@
+import copy
+import hashlib
+import importlib.util
+import io
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.parse
+import urllib.request
+
+
+spec = importlib.util.spec_from_file_location("release_payload", Path(__file__).resolve().parents[1] / "scripts/release-payload.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+SHA = "b" * 40
+TAG = "terry-ci-firmware-17-2"
+
+
+class Repo:
+    repo = "example/qa"
+
+    def __init__(self):
+        self.release = self.ref = None
+        self.blobs, self.objects, self.calls = {}, {}, []
+        self.workflow = dict(id=17, run_attempt=2, head_sha=SHA, repository={"full_name": self.repo},
+                             head_repository={"full_name": self.repo})
+        self.fail_after_write = False
+
+    def optional(self, path):
+        if path.startswith("/git/ref/tags/"):
+            return self.ref
+        if path.startswith("/releases/tags/"):
+            return self.release if self.release and not self.release["draft"] else None
+        raise AssertionError(path)
+
+    def pages(self, path):
+        if path == "/releases":
+            return [copy.deepcopy(self.release)] if self.release else []
+        assert path == "/releases/31/assets"
+        return list(copy.deepcopy(self.objects).values())
+
+    def api(self, path, method="GET", body=None, length=None):
+        self.calls.append((method, path))
+        if path == "/actions/runs/17/attempts/2":
+            return self.workflow
+        if path == "/git/tags/" + "f"*40:
+            return dict(sha="f"*40, object=dict(type="commit", sha=SHA))
+        if path == "/releases" and method == "POST":
+            assert self.release is None and body["make_latest"] == "false"
+            self.release = dict(**body, id=31, author={"login": mod.BOT}, published_at=None)
+            return copy.deepcopy(self.release)
+        if path == "/releases/31":
+            if method == "PATCH":
+                assert body["make_latest"] == "false" and "manifest.json" in self.objects
+                self.release.update(**body, published_at="2026-12-11T00:00:00Z")
+                self.ref = dict(ref="refs/tags/"+self.release["tag_name"], object=dict(type="commit", sha=self.release["target_commitish"]))
+            return copy.deepcopy(self.release)
+        if path.startswith("/releases/31/assets?name=") and method == "POST":
+            name = urllib.parse.parse_qs(path.partition("?")[2])["name"][0]
+            assert name not in self.objects
+            blob = body if isinstance(body, bytes) else b"".join(body)
+            assert len(blob) == length
+            obj = dict(id=len(self.blobs)+41, name=name, size=length, uploader={"login": mod.BOT}, state="uploaded",
+                       digest="sha256:" + hashlib.sha256(blob).hexdigest())
+            self.objects[name], self.blobs[obj["id"]] = obj, blob
+            if self.fail_after_write:
+                self.fail_after_write = False
+                raise mod.APIError(502)
+            return copy.deepcopy(obj)
+        raise AssertionError(path)
+
+    def open(self, method, path, binary=False):
+        assert method == "GET" and binary
+        return io.BytesIO(self.blobs[int(path.rsplit("/", 1)[1])])
+
+
+class Payloads(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.src = self.tmp / "input"
+        self.src.write_bytes(b"original verified firmware bytes")
+        self.dest = self.tmp / "sub" / "image.zip"
+        self.api = Repo()
+        self.enterContext(patch.dict(os.environ, GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="2",
+                                     GITHUB_SHA=SHA, GITHUB_OUTPUT=str(self.tmp / "output")))
+        self.enterContext(patch.object(mod.time, "sleep", lambda _: None))
+
+    def upload(self):
+        mod.upload(self.api, TAG, self.src, "image.zip")
+
+    def test_single_asset_direct_name_retry_and_annotated_tag(self):
+        self.api.fail_after_write = True
+        self.upload()
+        self.assertEqual(set(self.api.objects), {"image.zip", "manifest.json"})
+        self.assertIn("release-id=31\n", (self.tmp / "output").read_text())
+        self.assertIn("release-url=https://github.com/example/qa/releases/tag/" + TAG, (self.tmp / "output").read_text())
+        self.api.ref["object"] = dict(type="tag", sha="f"*40)
+        self.upload()
+        self.assertEqual(sum(x[0] == "PATCH" for x in self.api.calls), 1)
+        mod.download(self.api, "31", self.dest)
+        self.assertEqual(self.dest.read_bytes(), self.src.read_bytes())
+        self.src.write_bytes(b"changed")
+        with self.assertRaises(mod.ValidationError):
+            self.upload()
+
+    def test_multipart_and_atomic_corruption_failure(self):
+        with patch.object(mod, "PART_BYTES", 10):
+            self.upload()
+            self.assertEqual(set(self.api.objects), {"image.zip.part0001", "image.zip.part0002",
+                             "image.zip.part0003", "image.zip.part0004", "manifest.json"})
+            mod.download(self.api, "31", self.dest)
+            self.assertEqual(self.src.read_bytes(), self.dest.read_bytes())
+            self.dest.write_bytes(b"previous known good")
+            part = self.api.objects["image.zip.part0002"]
+            self.api.blobs[part["id"]] = b"x" * part["size"]
+            with self.assertRaisesRegex(mod.ValidationError, "SHA-256"):
+                mod.download(self.api, "31", self.dest)
+            self.assertEqual(self.dest.read_bytes(), b"previous known good")
+            self.assertEqual(list(self.dest.parent.iterdir()), [self.dest])
+
+    def test_refuse_foreign_draft_unowned_tag_and_wrong_run(self):
+        src = mod.source(self.api, TAG, SHA)
+        self.api.ref = dict(ref="refs/tags/"+TAG, object=dict(type="commit", sha=SHA))
+        with self.assertRaisesRegex(mod.ValidationError, "pre-existing"):
+            self.upload()
+        self.api.ref = None
+        mod.draft(self.api, src)
+        self.api.release["author"]["login"] = "different-user"
+        with self.assertRaisesRegex(mod.ValidationError, "ownership"):
+            self.upload()
+        self.api.workflow["head_repository"]["full_name"] = "someone/fork"
+        with self.assertRaisesRegex(mod.ValidationError, "producer"):
+            self.upload()
+        self.assertFalse(self.api.blobs)
+
+    def test_sealed_manifest_has_to_match_release_and_files(self):
+        self.upload()
+        obj = self.api.objects["manifest.json"]
+        raw = self.api.blobs[obj["id"]].replace(b'"attempt":2', b'"attempt":1')
+        self.api.blobs[obj["id"]] = raw
+        obj["digest"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(mod.ValidationError, "manifest"):
+            mod.download(self.api, "31", self.dest)
+        self.assertFalse(self.dest.exists())
+        self.api.release["draft"] = True
+        with self.assertRaisesRegex(mod.ValidationError, "published"):
+            mod.download(self.api, "31", self.dest)
+
+    def test_redirects_and_tag_validation(self):
+        req = urllib.request.Request("https://api.github.com/repos/example/qa/releases/assets/12",
+                                     headers={"Authorization": "Bearer example"})
+        redir = mod.DownloadsOnly()
+        forwarded = redir.redirect_request(req, None, 302, "", {},
+                                           "https://release-assets.githubusercontent.com/object?sig=placeholder")
+        self.assertFalse(forwarded.has_header("Authorization"))
+        for target in ("http://release-assets.githubusercontent.com/a", "https://evil.test/x", "https://a.githubusercontent.com:81/x"):
+            with self.subTest(target=target), self.assertRaises(mod.ValidationError):
+                redir.redirect_request(req, None, 302, "", {}, target)
+        self.assertEqual(mod.tag_origin("terry-ci-checkpoint-packages-17-2-" + "a"*64 + "-" + "b"*64), (17, 2))
+        with self.assertRaises(mod.ValidationError):
+            mod.tag_origin("terry-ci-checkpoint-llvm-17-2-" + "a"*64 + "-" + "b"*64)
+        for name in ("../state.tar.zst", "manifest.json", "MANIFEST.JSON", "injected\nfilename"):
+            self.assertFalse(mod.filename_ok(name))
+
+
+if __name__ == "__main__":
+    unittest.main()

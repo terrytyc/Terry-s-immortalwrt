@@ -27,22 +27,24 @@ runs:
         printf '%s checkpoint: %s MiB compressed.\n\n' "$STAGE" \
           "$(du -m "$RUNNER_TEMP/state.tar.zst" | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
     - id: upload
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: checkpoint-${{ inputs.stage }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.cache-key }}${{ inputs.partial-key && format('-{0}', inputs.partial-key) || '' }}
-        path: ${{ runner.temp }}/state.tar.zst
-        if-no-files-found: error
-        compression-level: 0
-        retention-days: ${{ inputs.stage == 'source' && 1 || 30 }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        STAGE: ${{ inputs.stage }}
+        KEY: ${{ inputs.cache-key }}
+        PARTIAL_KEY: ${{ inputs.partial-key }}
+      run: |
+        tag="terry-ci-checkpoint-$STAGE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$KEY"
+        python3 scripts/release-payload.py upload "${tag}${PARTIAL_KEY:+-$PARTIAL_KEY}" "$RUNNER_TEMP/state.tar.zst"
     - id: ref
       shell: bash
       env:
-        ID: ${{ steps.upload.outputs.artifact-id }}
+        ID: ${{ steps.upload.outputs.release-id }}
         STAGE: ${{ inputs.stage }}
         KEY: ${{ inputs.cache-key }}
       run: |
         [[ $ID =~ ^[1-9][0-9]*$ && $KEY =~ ^[0-9a-f]{64}$ ]]
         ref=$(jq -cn --arg id "$ID" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-          --arg sha "$GITHUB_SHA" --arg key "$KEY" --arg stage "$STAGE" '$ARGS.named')
+          --arg sha "$GITHUB_SHA" --arg key "$KEY" --arg stage "$STAGE" --arg backend release '$ARGS.named')
         echo "ref=$ref" >> "$GITHUB_OUTPUT"
         rm -f -- "$RUNNER_TEMP/state.tar.zst"

@@ -14,7 +14,17 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+    - if: fromJSON(inputs.ref).backend == 'release'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        STAGE: ${{ inputs.stage }}
+        RELEASE_ID: ${{ fromJSON(inputs.ref).id }}
+      run: |
+        mkdir -p -- "$RUNNER_TEMP/restore-$STAGE"
+        python3 scripts/release-payload.py download "$RELEASE_ID" "$RUNNER_TEMP/restore-$STAGE/state.tar.zst"
+    - if: fromJSON(inputs.ref).backend != 'release'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         github-token: ${{ github.token }}
         repository: ${{ github.repository }}
