@@ -57,6 +57,16 @@ install -D -m 0644 "$project/files/etc/board.d/98-terry-network" files/etc/board
 install -D -m 0644 "$project/files/lib/preinit/81-terry-network" files/lib/preinit/81-terry-network
 install -D -m 0644 "$project/files/etc/uci-defaults/zz-terry-network-defaults" files/etc/uci-defaults/zz-terry-network-defaults
 
+# Load the BBR module without overriding the kernel's default congestion control.
+bbr_sysctl=package/kernel/linux/files/sysctl-tcp-bbr.conf
+if [[ -f $bbr_sysctl ]]; then
+    sed -i '/^net\.ipv4\.tcp_congestion_control=bbr$/d' "$bbr_sysctl"
+fi
+
+# Intel i801 can register the iTCO device. Probe it before the boot-time watchdog driver.
+sed -i 's/i2c_defaults,$(I2C_I801_MODULES),59)/i2c_defaults,$(I2C_I801_MODULES),49,1)/' \
+    package/kernel/linux/modules/i2c.mk
+
 # Keep the stable official URL as the Chinese defaults' fallback; retain an explicitly configured mirror.
 sed -i 's|apk_mirror="https://mirrors.vsean.net/openwrt"|apk_mirror="https://downloads.immortalwrt.org"|' \
     package/emortal/default-settings/files/99-default-settings-chinese

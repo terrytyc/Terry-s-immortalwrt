@@ -100,6 +100,13 @@ check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os
 check official-stable-apk official_feeds
 check oaf-version-locks oaf_pins
 check wireguard-idle wireguard_idle
+check i915-guc-firmware test -s /lib/firmware/i915/tgl_guc_70.bin
+check i915-huc-firmware test -s /lib/firmware/i915/tgl_huc.bin
+check i801-early-load grep -qx i2c-i801 /etc/modules-boot.d/49-i2c-i801
+check itco-early-load grep -qx iTCO_wdt /etc/modules-boot.d/50-itco-wdt
+check bbr-available grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control
+check tcp-default-cubic grep -qx cubic /proc/sys/net/ipv4/tcp_congestion_control
+check default-qdisc grep -qx fq_codel /proc/sys/net/core/default_qdisc
 check initial-network-applied test ! -e /etc/.terry-network-pending
 lan_bridge=$(lan_bridge_section)
 check lan-bridge test -n "$lan_bridge"

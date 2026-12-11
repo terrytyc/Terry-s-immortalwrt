@@ -32,6 +32,10 @@ IPv4 启用 Full Cone NAT，`packet_steering` 为 `2`，软件和硬件流量卸
 
 固件预装 WireGuard 内核模块、`wg` 命令和 LuCI 协议支持。全新安装时不创建隧道、不生成密钥，也不开放入站端口。需要时可在 LuCI 的「网络 → 接口 → 添加新接口」中选择 WireGuard VPN。
 
+固件预装 `kmod-tcp-bbr`、`kmod-sched-cake` 和 `kmod-ifb`。全新安装时，路由器自身发起的 TCP 连接默认使用 CUBIC，默认队列为 `fq_codel`。BBR 可按需切换，CAKE 不自动启用限速。
+
+针对 Intel N305，固件补齐 `i915-firmware-guc` 和 `i915-firmware-huc`，并在启动时依次加载 `kmod-i2c-i801` 和 `kmod-itco-wdt` 的驱动。硬件看门狗能否启用取决于主板和 BIOS，可在实机执行 `ubus call system watchdog` 查看状态。
+
 首次启动时，拨号配置会将该次构建的凭据写入 `/etc/config/network`。保留现有网络配置的升级会沿用原有设置。
 
 全新安装后，在 LAN 打开 `http://192.168.1.254`，使用 `root` 登录 LuCI，密码栏留空。保留配置升级会沿用已有管理密码。
