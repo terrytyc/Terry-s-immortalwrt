@@ -23,6 +23,10 @@ runs:
         sudo apt-get install -y --no-install-recommends e2fsprogs qemu-system-x86 ovmf python3-pexpect
         bash scripts/prepare-image-space.sh "$SOURCE_DIR"
 
+    - name: Select and verify published stable APKs
+      shell: bash
+      run: python3 scripts/prefer-stable-apks.py "$SOURCE_DIR"
+
     - name: Add the private PPPoE provisioning file
       env:
         REQUEST_ID: ${{ inputs.request-id }}
@@ -69,6 +73,8 @@ runs:
         build_date=$(TZ=Asia/Shanghai date +%F)
         bash "$GITHUB_WORKSPACE/scripts/collect-firmware.sh" "$image" "${manifests[0]}" \
           "$SOURCE_DIR/.terry-source-versions" "$artifact" "$build_date"
+        python3 "$GITHUB_WORKSPACE/scripts/verify-apk-origins.py" \
+          "$SOURCE_DIR" "${manifests[0]}" "$RUNNER_TEMP/terry-apk-installed" "$artifact/apk-origins.json"
         echo "date=$build_date" >> "$GITHUB_OUTPUT"
         {
           printf '### Firmware verified\n\n```text\n'

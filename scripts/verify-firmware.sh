@@ -59,6 +59,10 @@ read -r offset length < "$work/root-partition"
 loop=$(sudo losetup --read-only --find --show --offset "$offset" --sizelimit "$length" "$work/disk.img")
 [[ $(sudo blkid -s TYPE -o value "$loop") == ext4 ]]
 sudo e2fsck -fn "$loop"
+if [[ -n ${RUNNER_TEMP:-} ]]; then
+    sudo debugfs -R 'cat /lib/apk/db/installed' "$loop" > "$RUNNER_TEMP/terry-apk-installed"
+    test -s "$RUNNER_TEMP/terry-apk-installed"
+fi
 sudo losetup -d "$loop"
 loop=
 /usr/bin/python3 "$project/scripts/verify-first-boot.py" "$work/disk.img" "$release"
