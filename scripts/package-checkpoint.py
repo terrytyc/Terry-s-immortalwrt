@@ -20,6 +20,8 @@ MAX_ARCHIVE = 768 * MIB
 HEADER = ".terry-package-checkpoint.json"
 STAMPS = {".package_compile", ".package_cleanup"}
 LOCAL_KEYS = {"private-key.pem", "public-key.pem", "key-build", "key-build.pub", "key-build.ucert"}
+HEX_KEY = re.compile(r"[0-9a-f]{64}")
+LEAF = re.compile(r"package/(?:feeds/luci|terry)/(luci-app-[a-z0-9][a-z0-9_.-]*)")
 
 
 def require(ok, message):
@@ -145,6 +147,156 @@ def safe_link(tree, name, link):
                 and resolved.is_relative_to(Path("/usr").resolve()), "External checkpoint link: " + name)
 
 
+def source_receipt(tree):
+    path = tree.root / ".terry-package-inputs.json"
+    if not path.exists():
+        return None
+    receipt = json.loads(path.read_bytes())
+    require(receipt["schema"] == 1 and HEX_KEY.fullmatch(receipt["partial_key"]), "Invalid package input receipt.")
+    require(os.environ.get("PARTIAL_KEY", receipt["partial_key"]) == receipt["partial_key"], "Wrong partial key.")
+    selected = set((tree.root / ".config").read_text().splitlines())
+    seen = set()
+    for target, leaf in receipt["leaves"].items():
+        match = LEAF.fullmatch(target)
+        require(match and HEX_KEY.fullmatch(leaf["assets"]), "Invalid LuCI build target or asset digest.")
+        app = match[1]
+        names = leaf["packages"]
+        require(isinstance(names, list) and app in names and len(set(names)) == len(names)
+                and not seen.intersection(names), "Ambiguous LuCI output ownership.")
+        for name in names:
+            require((name == app or re.fullmatch("luci-i18n-" + re.escape(app.removeprefix("luci-app-")) + r"-[a-z0-9-]+", name))
+                    and any("CONFIG_PACKAGE_" + name + "=" + value in selected for value in ("y", "m")),
+                    "Unknown or unselected LuCI output.")
+        seen.update(names)
+    return receipt
+
+
+def file_digest(path):
+    require(not path.is_symlink() and path.is_file(), "Expected a regular package or signing file.")
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def effective_config(root):
+    lines = sorted(line for line in (root / ".config").read_text().splitlines()
+                   if line.startswith(("CONFIG_", "# CONFIG_KERNEL_")))
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def apk_paths(tree):
+    return sorted(p.relative_to(tree.root).as_posix() for d in tree.apk_trees
+                  for p in walk(tree.root / d) if p.suffix == ".apk")
+
+
+def apk_inventory(tree):
+    apk = tree.root / "staging_dir/host/bin/apk"
+    result = {}
+    for name in apk_paths(tree):
+        path = tree.root / name
+        pkg = json.loads(subprocess.check_output([apk, "adbdump", "--format", "json", name], cwd=tree.root))["info"]
+        require(path.name == pkg["name"] + "-" + pkg["version"] + ".apk", "APK filename disagrees with metadata.")
+        result[name] = {k: pkg[k] for k in ("name", "version", "arch", "origin")}
+        result[name].update(size=path.stat().st_size, sha256=file_digest(path))
+    return result
+
+
+def signed_manifest(header):
+    return json.dumps({k: v for k, v in header.items() if k != "signature"},
+                      sort_keys=True, separators=(",", ":")).encode()
+
+
+def verify_manifest(header, stage):
+    # OpenWrt signs its repository index; individual mkpkg outputs can be unsigned.
+    # Verify the producer's signature over every APK digest, its origin and its build inputs.
+    public = stage / "public-key.pem"
+    require(file_digest(public) == header["signing_key"], "Package signing key changed.")
+    with tempfile.NamedTemporaryFile(dir=stage.parent, delete=False) as f:
+        signature = Path(f.name)
+    try:
+        signature.write_bytes(bytes.fromhex(header["signature"]))
+        subprocess.run(["openssl", "dgst", "-sha256", "-verify", public, "-signature", signature],
+                       input=signed_manifest(header), check=True, stdout=subprocess.DEVNULL)
+    finally:
+        signature.unlink(missing_ok=True)
+
+
+def produced_by(tree, target, packages, inventory):
+    recipe = (tree.root / target).resolve(strict=True).relative_to(tree.root).as_posix()
+    source = "feeds/base/" + recipe.removeprefix("package/") if recipe.startswith("package/") else recipe
+    # The 25.12 buildroot also emits feeds/luci/feeds/luci/... for feed recipes.
+    origins = {source}
+    if recipe.startswith("feeds/luci/"):
+        origins.add("feeds/luci/" + recipe)
+    owned = {p: a for p, a in inventory.items() if a["origin"] in origins}
+    require({a["name"] for a in owned.values()} == set(packages) and len(owned) == len(packages)
+            and all(a["arch"] == "noarch" for a in owned.values()), "LuCI recipe produced unexpected APKs.")
+    require(all(a["origin"] in origins for a in inventory.values() if a["name"] in packages),
+            "Another source provides a selected LuCI output.")
+    return owned
+
+
+def changed_leaves(old, fresh):
+    require(fresh and old["schema"] == fresh["schema"] and old["partial_key"] == fresh["partial_key"]
+            and old["leaves"].keys() == fresh["leaves"].keys(), "Incompatible package inputs or leaf set.")
+    changed = {}
+    for target, leaf in fresh["leaves"].items():
+        previous = old["leaves"][target]
+        require(previous["packages"] == leaf["packages"], "LuCI package selection changed.")
+        if previous["assets"] != leaf["assets"]:
+            changed[target] = leaf["packages"]
+    require(changed, "No changed LuCI assets account for this partial candidate.")
+    return changed
+
+
+def rebuild_leaves(tree, changed, inventory):
+    retained = inventory.copy()
+    pkginfo = tree.root / tree.target / "pkginfo"
+    configured = set((tree.root / ".config").read_text().splitlines())
+    protected = {p: file_digest(p) for p in walk(pkginfo)}
+    changed_meta = set()
+    signing_files = {tree.root / name: file_digest(tree.root / name) for name in LOCAL_KEYS if (tree.root / name).exists()}
+    old_versions = {}
+    for target, packages in changed.items():
+        owned = produced_by(tree, target, packages, inventory)
+        for name, record in owned.items():
+            old_versions[record["name"]] = record["version"]
+            del retained[name]
+            (tree.root / name).unlink()
+        app = PurePosixPath(target).name
+        metadata = [app + ".default.install", app + ".default.install.flags"]
+        metadata.extend(name + suffix for name in packages for suffix in (".provides", ".version"))
+        for name in metadata:
+            p = pkginfo / name
+            changed_meta.add(p)
+            protected.pop(p, None)
+            p.unlink(missing_ok=True)
+        # Clean the leaf's stale build stamps before compiling its current source.
+        for goal in ("clean", "compile"):
+            subprocess.run(["make", "-j" + str(os.cpu_count() or 1), "NO_DEPS=1", target + "/" + goal, "V=s"],
+                           cwd=tree.root, check=True)
+        installed = (pkginfo / (app + ".default.install")).read_text().split()
+        require(set(installed) == {p for p in packages if "CONFIG_PACKAGE_" + p + "=y" in configured},
+                "Rebuilt LuCI install list differs from current firmware selection.")
+    current = apk_inventory(tree)
+    replacements = set()
+    for target, packages in changed.items():
+        recreated = produced_by(tree, target, packages, current)
+        require(all(a["size"] > 0 and a["version"] == old_versions[a["name"]] for a in recreated.values()),
+                "Empty APK or a package version changed beyond the permitted assets.")
+        replacements.update(recreated)
+    require({n: a for n, a in current.items() if n not in replacements} == retained,
+            "A package outside the proven leaf set changed.")
+    require(set(walk(pkginfo)) - changed_meta == protected.keys() and all(file_digest(p) == h for p, h in protected.items()),
+            "Unrelated package metadata changed.")
+    require(all(file_digest(p) == h for p, h in signing_files.items()), "Repository signing material changed.")
+    apps = ", ".join(sorted(PurePosixPath(target).name for target in changed))
+    message = f"从本次源码重编 {apps}，其余 {len(retained)} 个 APK 的 SHA-256 与签名清单一致。"
+    print(message)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(summary).open("a", encoding="utf-8") as f:
+            print(message, file=f)
+
+
 def save(tree, archive, baseline):
     before = json.loads(baseline.read_text())
     require(before["source"] == str(tree.root) and before["key"] == os.environ["PACKAGES_KEY"], "Stale package baseline.")
@@ -163,8 +315,29 @@ def save(tree, archive, baseline):
     # The compressed stream is capped, leaving space for assembly on a standard runner.
     require(shutil.disk_usage(archive.parent).free >= min(total + 16 * MIB, MAX_ARCHIVE) + 512 * MIB,
             "Insufficient free space for the compressed package checkpoint.")
-    header = json.dumps(dict(key=before["key"], source=before["source"], inputs=before["inputs"],
-                             origin=origin(False), files=len(added), size=total, deleted=deleted)).encode()
+    header = dict(key=before["key"], source=before["source"], inputs=before["inputs"],
+                  origin=origin(False), files=len(added), size=total, deleted=deleted)
+    try:
+        receipt = source_receipt(tree)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        receipt = None
+        print(f"::warning::Partial package inputs unavailable ({exc}); saving an exact checkpoint.")
+    if receipt:
+        header["package_inputs"] = receipt
+        header["effective_config"] = effective_config(tree.root)
+        if receipt["leaves"] and tree.signed:
+            try:
+                signed = dict(header, apks=apk_inventory(tree), signing_key=file_digest(tree.root / "public-key.pem"))
+                signed["signature"] = subprocess.check_output(
+                    ["openssl", "dgst", "-sha256", "-sign", tree.root / "private-key.pem"], input=signed_manifest(signed)).hex()
+                verify_manifest(signed, tree.root)
+                require(len(json.dumps(signed).encode()) < 4 * MIB, "Large signed inventory.")
+            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+                print(f"::warning::Partial package reuse unavailable ({exc}); saving an exact checkpoint.")
+            else:
+                header = signed
+    header = json.dumps(header).encode()
+    require(len(header) < 4 * MIB, "Package inventory exceeds the archive header size limit.")
     fd, tmp = tempfile.mkstemp(dir=archive.parent)
     try:
         with os.fdopen(fd, "wb") as out, subprocess.Popen(["zstd", "-q", "-T2", "-3", "-c"], stdin=subprocess.PIPE, stdout=out) as proc:
@@ -193,7 +366,7 @@ def save(tree, archive, baseline):
         Path(tmp).unlink(missing_ok=True)
 
 
-def restore(tree, archive):
+def restore(tree, archive, partial=False):
     require(0 < archive.stat().st_size <= MAX_ARCHIVE, "Invalid package archive size.")
     with tempfile.TemporaryDirectory(dir=tree.root.parent) as tmp, archive.open("rb") as compressed:
         stage = Path(tmp)
@@ -202,8 +375,23 @@ def restore(tree, archive):
                 member = tar.next()
                 require(member and member.name == HEADER and member.isreg() and member.size < 4 * MIB, "Missing package identity.")
                 header = json.load(tar.extractfile(member))
-                require(header["key"] == os.environ["PACKAGES_KEY"] and header["source"] == str(tree.root)
-                        and header["origin"] == origin(True) and header["inputs"] == tree.identity(), "Incompatible package origin, source or kernel ABI.")
+                expected = os.environ["PRIOR_PACKAGES_KEY" if partial else "PACKAGES_KEY"]
+                require(HEX_KEY.fullmatch(expected) and header["key"] == expected and header["source"] == str(tree.root)
+                        and header["origin"] == origin(True), "Incompatible package key, origin or source directory.")
+                fresh = source_receipt(tree) if partial or "package_inputs" in header else None
+                previous, identity = header["inputs"].copy(), tree.identity()
+                changed = {}
+                if partial:
+                    require(expected != os.environ["PACKAGES_KEY"] and "apks" in header,
+                            "Partial restore requires a different full key and an APK inventory.")
+                    changed = changed_leaves(header["package_inputs"], fresh)
+                if "package_inputs" in header:
+                    require(fresh and (partial or fresh == header["package_inputs"]), "Package input receipt changed.")
+                    require(header["effective_config"] == effective_config(tree.root), "Incompatible effective package configuration.")
+                    # The stage keys cover effective Kconfig and source inputs, excluding menu comments and unrelated feed tips.
+                    for field in (".config", ".terry-source-versions"):
+                        del previous[field], identity[field]
+                require(previous == identity, "Incompatible package configuration or kernel ABI.")
                 require(0 < header["files"] <= 100000 and 0 < header["size"] <= MAX_RAW, "Invalid package payload size.")
                 require(shutil.disk_usage(stage).free >= header["size"] + 512 * MIB, "Insufficient space to restore package payload.")
                 deleted = set(header["deleted"])
@@ -232,6 +420,17 @@ def restore(tree, archive):
                 while proc.stdout.read(1024 * 1024):
                     pass
             require(proc.wait() == 0, "Corrupt compressed checkpoint.")
+        if "apks" in header:
+            inventory = header["apks"]
+            verify_manifest(header, stage)
+            require({p for p in names if p.endswith(".apk") and any(p.startswith(d + "/") for d in tree.apk_trees)}
+                    == inventory.keys(), "Incomplete APK inventory.")
+            for name, record in inventory.items():
+                p = stage / name
+                require(name not in links and p.stat().st_size == record["size"] and file_digest(p) == record["sha256"],
+                        "Package archive size or hash mismatch.")
+        for target, packages in changed.items():
+            produced_by(tree, target, packages, inventory)
         # All input, provenance and checksums are validated before touching the base tree.
         deleted.update(tree.complete() - names)
         for name in deleted | names:
@@ -249,6 +448,8 @@ def restore(tree, archive):
             else:
                 os.replace(stage / name, dest)
         print(f"Restored {len(names)} private package files from run {header['origin'][1]}.")
+    if partial:
+        rebuild_leaves(tree, changed, inventory)
 
 
 def main():
@@ -262,14 +463,14 @@ def main():
                                             inputs=tree.identity(), state=tree.delta())))
     elif action == "save" and len(args) == 1:
         save(tree, Path(args[0]).resolve(), baseline)
-    elif action == "restore" and len(args) == 1:
-        restore(tree, Path(args[0]).resolve())
+    elif action in {"restore", "restore-partial"} and len(args) == 1:
+        restore(tree, Path(args[0]).resolve(), partial=action == "restore-partial")
     else:
-        raise ValueError("Expected baseline, save ARCHIVE or restore ARCHIVE.")
+        raise ValueError("Expected baseline, save ARCHIVE, restore ARCHIVE or restore-partial ARCHIVE.")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, tarfile.TarError, KeyError) as exc:
+    except (ValueError, OSError, tarfile.TarError, KeyError, subprocess.CalledProcessError) as exc:
         sys.exit(f"Package checkpoint unavailable: {exc}")

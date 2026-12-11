@@ -20,3 +20,4 @@ id_rsa.*
 .idea/
 .DS_Store
 Thumbs.db
+__pycache__/

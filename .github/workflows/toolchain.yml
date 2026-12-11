@@ -3,20 +3,22 @@ name: Build the x86 toolchain and kernel
 on:
   workflow_call:
     outputs:
-      toolchain-id:
-        value: ${{ jobs.toolchain.outputs.artifact-id }}
-      cache-key:
-        value: ${{ jobs.toolchain.outputs.cache-key }}
-      run-id:
-        value: ${{ jobs.toolchain.outputs.run-id }}
-      sha:
-        value: ${{ jobs.toolchain.outputs.sha }}
-      attempt:
-        value: ${{ jobs.toolchain.outputs.attempt }}
-      llvm-id:
-        value: ${{ jobs.toolchain.outputs.llvm-id }}
-      rust-id:
-        value: ${{ jobs.toolchain.outputs.rust-id }}
+      source-ref:
+        value: ${{ jobs.toolchain.outputs.source-ref }}
+      base-ref:
+        value: ${{ jobs.toolchain.outputs.base-ref }}
+      rust-ref:
+        value: ${{ jobs.toolchain.outputs.rust-ref }}
+      llvm-ref:
+        value: ${{ jobs.toolchain.outputs.llvm-ref }}
+      rust-key:
+        value: ${{ jobs.toolchain.outputs.rust-key }}
+      llvm-key:
+        value: ${{ jobs.toolchain.outputs.llvm-key }}
+      packages-key:
+        value: ${{ jobs.toolchain.outputs.packages-key }}
+      partial-key:
+        value: ${{ jobs.toolchain.outputs.partial-key }}
 
 permissions:
   actions: read
@@ -26,17 +28,15 @@ jobs:
   toolchain:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
-    defaults:
-      run:
-        shell: bash
     outputs:
-      artifact-id: ${{ steps.save.outputs.artifact-id }}
-      cache-key: ${{ steps.configure.outputs.key }}
-      run-id: ${{ steps.restore.outcome == 'success' && steps.checkpoint.outputs.run-id || '' }}
-      sha: ${{ steps.restore.outcome == 'success' && steps.checkpoint.outputs.sha || '' }}
-      attempt: ${{ steps.restore.outcome == 'success' && steps.checkpoint.outputs.attempt || '' }}
-      llvm-id: ${{ steps.restore.outcome == 'success' && steps.checkpoint.outputs.llvm-id || '' }}
-      rust-id: ${{ steps.restore.outcome == 'success' && steps.checkpoint.outputs.rust-id || '' }}
+      source-ref: ${{ steps.source.outputs.ref }}
+      base-ref: ${{ steps.base.outcome == 'success' && steps.prior.outputs.base-ref || steps.save.outputs.ref }}
+      rust-ref: ${{ steps.prior.outputs.rust-ref }}
+      llvm-ref: ${{ steps.prior.outputs.llvm-ref }}
+      rust-key: ${{ steps.configure.outputs.rust-key }}
+      llvm-key: ${{ steps.configure.outputs.llvm-key }}
+      packages-key: ${{ steps.configure.outputs.packages-key }}
+      partial-key: ${{ steps.configure.outputs.partial-key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,58 +48,47 @@ jobs:
         run: |
           bash scripts/prepare-source.sh "$SOURCE_DIR"
           bash scripts/configure-firmware.sh "$SOURCE_DIR"
-          key=$(bash scripts/checkpoint-key.sh "$SOURCE_DIR")
-          [[ $key =~ ^[0-9a-f]{64}$ ]]
-          echo "key=$key" >> "$GITHUB_OUTPUT"
+          bash scripts/checkpoint-key.sh "$SOURCE_DIR" >> "$GITHUB_OUTPUT"
+          jq -r '"具备独立重编条件的 LuCI 应用（\(.leaves|length) 个）：\(.leaves|keys|map(split("/")[-1])|join("、"))。"' \
+            "$SOURCE_DIR/.terry-package-inputs.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Snapshot this run's resolved sources
+        env:
+          CACHE_KEY: ${{ steps.configure.outputs.packages-key }}
+        run: bash scripts/stage-state.sh pack source
+      - name: Save the current sources for downstream jobs
+        id: source
+        uses: ./.github/actions/save-state
+        with:
+          stage: source
+          cache-key: ${{ steps.configure.outputs.packages-key }}
       - name: Find compatible main build checkpoints
-        id: checkpoint
+        id: prior
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: ${{ steps.configure.outputs.key }}
+          CACHE_KEY: ${{ steps.configure.outputs.base-key }}
+          RUST_KEY: ${{ steps.configure.outputs.rust-key }}
+          LLVM_KEY: ${{ steps.configure.outputs.llvm-key }}
         run: python3 scripts/resolve-toolchain-checkpoint.py
-      - name: Download the matching base checkpoint
-        id: download
-        if: steps.checkpoint.outputs.base-id != ''
+      - name: Verify the matching compiler and kernel
+        id: base
+        if: steps.prior.outputs.base-ref != ''
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: ./.github/actions/restore-state
         with:
-          github-token: ${{ github.token }}
-          repository: ${{ github.repository }}
-          run-id: ${{ steps.checkpoint.outputs.run-id }}
-          artifact-ids: ${{ steps.checkpoint.outputs.base-id }}
-          path: ${{ runner.temp }}/prior-toolchain
-          merge-multiple: true
-          digest-mismatch: error
-      - name: Compare and restore the base checkpoint
-        id: restore
-        if: steps.download.outcome == 'success'
-        continue-on-error: true
-        env:
-          PRIOR_RUN_ID: ${{ steps.checkpoint.outputs.run-id }}
-          PRIOR_SHA: ${{ steps.checkpoint.outputs.sha }}
-          LEGACY: ${{ steps.checkpoint.outputs.legacy }}
-          CACHE_KEY: ${{ steps.configure.outputs.key }}
-        run: bash scripts/restore-base-checkpoint.sh "$RUNNER_TEMP/prior-toolchain/state.tar.zst"
-      - name: Remove the downloaded checkpoint archive
-        if: steps.checkpoint.outputs.base-id != ''
-        run: rm -rf -- "$RUNNER_TEMP/prior-toolchain"
+          stage: toolchain
+          mode: probe
+          ref: ${{ steps.prior.outputs.base-ref }}
       - name: Download sources and compile tools, cross-toolchain and kernel
-        if: steps.restore.outcome != 'success'
-        run: |
-          echo '基础工具链未命中，使用本次已解析的源码编译。' >> "$GITHUB_STEP_SUMMARY"
-          make -C "$SOURCE_DIR" -j8 download
-          make -C "$SOURCE_DIR" -j"$(nproc)" prepare V=s
-      - name: Pack the prepared build tree
+        if: steps.base.outcome != 'success'
         env:
-          CACHE_KEY: ${{ steps.configure.outputs.key }}
+          CACHE_KEY: ${{ steps.configure.outputs.base-key }}
         run: |
-          cd "$SOURCE_DIR"
-          printf '%s\n' "$SOURCE_DIR" "$GITHUB_SHA" "$GITHUB_RUN_ID" > .terry-build-origin
-          printf '%s\n' "$CACHE_KEY" > .terry-checkpoint-key
-          tar --format=posix --sparse --exclude=./logs -cf - . \
-            | zstd -T2 -3 -o "$RUNNER_TEMP/state.tar.zst"
+          bash scripts/build-base-stage.sh
+          bash scripts/stage-state.sh pack toolchain
+          echo '基础工具链和内核已从本次解析的稳定源码编译。' >> "$GITHUB_STEP_SUMMARY"
       - id: save
+        if: steps.base.outcome != 'success'
         uses: ./.github/actions/save-state
         with:
           stage: toolchain
-          cache-key: ${{ steps.configure.outputs.key }}
+          cache-key: ${{ steps.configure.outputs.base-key }}

@@ -1,0 +1,29 @@
+name: Restore the configured build tree
+description: Start from this run's resolved sources and add compatible compiler outputs
+inputs:
+  source-ref:
+    description: This run's source archive
+    required: true
+  base-ref:
+    description: Toolchain and kernel build outputs
+    required: true
+  rust-ref:
+    description: Installed Rust toolchain
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/restore-state
+      with:
+        stage: source
+        ref: ${{ inputs.source-ref }}
+    - uses: ./.github/actions/restore-state
+      with:
+        stage: toolchain
+        ref: ${{ inputs.base-ref }}
+    - if: inputs.rust-ref != ''
+      uses: ./.github/actions/restore-state
+      with:
+        stage: rust
+        ref: ${{ inputs.rust-ref }}
