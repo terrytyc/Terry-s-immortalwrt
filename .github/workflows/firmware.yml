@@ -6,10 +6,19 @@ on:
       request_id:
         required: false
         type: string
-      toolchain-id:
+      source-ref:
         required: true
         type: string
-      rust-id:
+      base-ref:
+        required: true
+        type: string
+      rust-ref:
+        required: true
+        type: string
+      packages-key:
+        required: true
+        type: string
+      partial-key:
         required: true
         type: string
     secrets:
@@ -28,6 +37,8 @@ jobs:
     timeout-minutes: 355
     env:
       GITHUB_REPOSITORY_VISIBILITY: ${{ github.event.repository.private && 'private' || 'public' }}
+      PACKAGES_KEY: ${{ inputs.packages-key }}
+      PARTIAL_KEY: ${{ inputs.partial-key }}
     defaults:
       run:
         shell: bash
@@ -39,15 +50,12 @@ jobs:
 
       - uses: ./.github/actions/runner-setup
 
-      - name: Restore the toolchain and kernel
-        uses: ./.github/actions/restore-state
+      - name: Restore sources and compilers
+        uses: ./.github/actions/restore-build
         with:
-          artifact-id: ${{ inputs.toolchain-id }}
-
-      - name: Restore the Rust compiler and libraries
-        uses: ./.github/actions/restore-state
-        with:
-          artifact-id: ${{ inputs.rust-id }}
+          source-ref: ${{ inputs.source-ref }}
+          base-ref: ${{ inputs.base-ref }}
+          rust-ref: ${{ inputs.rust-ref }}
 
       - name: Verify the restored Rust compiler
         run: |
@@ -70,28 +78,27 @@ jobs:
         id: packages
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          read -r base_key < "$SOURCE_DIR/.terry-checkpoint-key"
-          [[ $base_key =~ ^[0-9a-f]{64}$ ]]
-          # Source versions, compiler inputs and the runner are covered by the base key.
-          CACHE_KEY=$({
-            printf '%s\n' "$base_key"
-            git ls-tree -r HEAD -- scripts/package-checkpoint.py .github/workflows/firmware.yml
-          } | sha256sum | cut -d ' ' -f 1)
-          echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
-          export CACHE_KEY
-          python3 scripts/resolve-toolchain-checkpoint.py --packages
+          CACHE_KEY: ${{ inputs.packages-key }}
+        run: python3 scripts/resolve-toolchain-checkpoint.py --packages
+
+      - name: Find a candidate for partial package reuse
+        id: partial
+        if: steps.packages.outputs.packages-id == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ inputs.partial-key }}
+        run: python3 scripts/resolve-toolchain-checkpoint.py --partial-packages
 
       - name: Download matching compiled packages
         id: download
-        if: steps.packages.outputs.packages-id != ''
+        if: steps.packages.outputs.packages-id != '' || steps.partial.outputs.packages-id != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
-          run-id: ${{ steps.packages.outputs.run-id }}
-          artifact-ids: ${{ steps.packages.outputs.packages-id }}
+          run-id: ${{ steps.packages.outputs.run-id || steps.partial.outputs.run-id }}
+          artifact-ids: ${{ steps.packages.outputs.packages-id || steps.partial.outputs.packages-id }}
           path: ${{ runner.temp }}/prior-packages
           merge-multiple: true
           digest-mismatch: error
@@ -101,14 +108,15 @@ jobs:
         if: steps.download.outcome == 'success'
         continue-on-error: true
         env:
-          PRIOR_SHA: ${{ steps.packages.outputs.sha }}
-          PRIOR_RUN_ID: ${{ steps.packages.outputs.run-id }}
-          PRIOR_ATTEMPT: ${{ steps.packages.outputs.attempt }}
-          PACKAGES_KEY: ${{ steps.packages.outputs.key }}
-        run: python3 scripts/package-checkpoint.py restore "$RUNNER_TEMP/prior-packages/state.tar.zst"
+          PRIOR_SHA: ${{ steps.packages.outputs.sha || steps.partial.outputs.sha }}
+          PRIOR_RUN_ID: ${{ steps.packages.outputs.run-id || steps.partial.outputs.run-id }}
+          PRIOR_ATTEMPT: ${{ steps.packages.outputs.attempt || steps.partial.outputs.attempt }}
+          PRIOR_PACKAGES_KEY: ${{ steps.packages.outputs.candidate-key || steps.partial.outputs.candidate-key }}
+          RESTORE_MODE: ${{ steps.packages.outputs.packages-id && 'restore' || 'restore-partial' }}
+        run: python3 scripts/package-checkpoint.py "$RESTORE_MODE" "$RUNNER_TEMP/prior-packages/state.tar.zst"
 
       - name: Remove the downloaded packages archive
-        if: steps.packages.outputs.packages-id != ''
+        if: steps.packages.outputs.packages-id != '' || steps.partial.outputs.packages-id != ''
         run: rm -rf -- "$RUNNER_TEMP/prior-packages"
 
       - name: Assemble and verify with reused packages
@@ -131,39 +139,27 @@ jobs:
           rm -f -- "$RUNNER_TEMP/.terry-pppoe-checksum"
           echo '软件包检查点未通过恢复或成品验收，使用干净工具链重编。' >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: ./.github/actions/restore-state
+      - uses: ./.github/actions/restore-build
         if: steps.reset.outcome == 'success'
         with:
-          artifact-id: ${{ inputs.toolchain-id }}
-      - uses: ./.github/actions/restore-state
-        if: steps.reset.outcome == 'success'
-        with:
-          artifact-id: ${{ inputs.rust-id }}
+          source-ref: ${{ inputs.source-ref }}
+          base-ref: ${{ inputs.base-ref }}
+          rust-ref: ${{ inputs.rust-ref }}
 
       - name: Record the compiler tree before building packages
         id: baseline
         if: steps.warm.outcome != 'success'
         continue-on-error: true
-        env:
-          PACKAGES_KEY: ${{ steps.packages.outputs.key }}
         run: python3 scripts/package-checkpoint.py baseline
 
       - name: Compile the firmware packages from source
         if: steps.warm.outcome != 'success'
-        run: |
-          df -h "$SOURCE_DIR"
-          shopt -s nullglob
-          target_stamps=("$SOURCE_DIR"/staging_dir/target-*/stamp)
-          (( ${#target_stamps[@]} == 1 ))
-          # Build world's package prerequisite, including its cleanup and completion stamp.
-          make -C "$SOURCE_DIR" -j"$(nproc)" "${target_stamps[0]}/.package_compile" V=s
+        run: bash scripts/compile-firmware-packages.sh
 
       - name: Pack the compiled packages before provisioning
         id: pack
         if: steps.baseline.outcome == 'success'
         continue-on-error: true
-        env:
-          PACKAGES_KEY: ${{ steps.packages.outputs.key }}
         run: |
           bash scripts/prepare-image-space.sh "$SOURCE_DIR" --prune-only
           python3 scripts/package-checkpoint.py save "$RUNNER_TEMP/state.tar.zst"
@@ -175,7 +171,8 @@ jobs:
         uses: ./.github/actions/save-state
         with:
           stage: packages
-          cache-key: ${{ steps.packages.outputs.key }}
+          cache-key: ${{ inputs.packages-key }}
+          partial-key: ${{ inputs.partial-key }}
 
       - name: Release the local packages archive
         if: steps.warm.outcome != 'success'
@@ -199,8 +196,9 @@ jobs:
       - name: Report package reuse
         if: steps.warm.outcome == 'success'
         env:
-          SOURCE_RUN: ${{ steps.packages.outputs.run-id }}
-        run: echo "已复用运行 $SOURCE_RUN 的源码软件包，本次拨号配置与镜像已重新验收。" >> "$GITHUB_STEP_SUMMARY"
+          SOURCE_RUN: ${{ steps.packages.outputs.run-id || steps.partial.outputs.run-id }}
+          REUSE: ${{ steps.packages.outputs.packages-id && '整套软件包已复用' || '已复用经校验的软件包，并从源码重编发生变更的 LuCI 包' }}
+        run: echo "$REUSE。来源运行 $SOURCE_RUN，本次镜像已通过单口、双口和四口验收。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Save the private firmware artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

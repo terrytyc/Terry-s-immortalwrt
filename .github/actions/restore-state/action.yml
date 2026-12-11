@@ -1,22 +1,42 @@
 name: Restore a build checkpoint
-description: Restore the producing job's archive at the original absolute build path
+description: Authenticate the producer and recover its build outputs
 inputs:
-  artifact-id:
-    description: Artifact ID returned by the producing job
+  ref:
+    description: Validated artifact ID, producer and stage key
     required: true
+  stage:
+    description: Expected archive format
+    required: true
+  mode:
+    description: Apply to the build tree or probe a disposable copy
+    required: false
+    default: apply
 runs:
   using: composite
   steps:
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        artifact-ids: ${{ inputs.artifact-id }}
-        path: ${{ runner.temp }}/checkpoint
+        github-token: ${{ github.token }}
+        repository: ${{ github.repository }}
+        run-id: ${{ fromJSON(inputs.ref).run }}
+        artifact-ids: ${{ fromJSON(inputs.ref).id }}
+        path: ${{ runner.temp }}/restore-${{ inputs.stage }}
         merge-multiple: true
         digest-mismatch: error
     - shell: bash
+      env:
+        STAGE: ${{ inputs.stage }}
+        REF_STAGE: ${{ fromJSON(inputs.ref).stage }}
+        MODE: ${{ inputs.mode }}
+        PRIOR_SHA: ${{ fromJSON(inputs.ref).sha }}
+        PRIOR_RUN_ID: ${{ fromJSON(inputs.ref).run }}
+        PRIOR_ATTEMPT: ${{ fromJSON(inputs.ref).attempt }}
+        CACHE_KEY: ${{ fromJSON(inputs.ref).key }}
       run: |
-        archive="$RUNNER_TEMP/checkpoint/state.tar.zst"
-        mkdir -p -- "$SOURCE_DIR"
-        tar --zstd -xf "$archive" -C "$SOURCE_DIR"
-        rm -- "$archive"
-        printf '%s\n' "$SOURCE_DIR" "$GITHUB_SHA" "$GITHUB_RUN_ID" | cmp - "$SOURCE_DIR/.terry-build-origin"
+        [[ "$REF_STAGE" == "$STAGE" ]]
+        bash scripts/stage-state.sh "$MODE" "$STAGE" "$RUNNER_TEMP/restore-$STAGE/state.tar.zst"
+    - if: always()
+      shell: bash
+      env:
+        STAGE: ${{ inputs.stage }}
+      run: rm -rf -- "${RUNNER_TEMP:?}/restore-$STAGE"

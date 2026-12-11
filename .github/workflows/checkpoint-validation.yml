@@ -1,0 +1,31 @@
+name: Verify checkpoint inputs on the stable source tree
+on:
+  push:
+    branches: [codex/checkpoint-input-validation]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/runner-setup
+      - name: Exercise checkpoint fingerprints on actual stable sources
+        run: |
+          bash scripts/prepare-source.sh "$SOURCE_DIR" > "$RUNNER_TEMP/prepare.log"
+          bash scripts/configure-firmware.sh "$SOURCE_DIR" > "$RUNNER_TEMP/configure.log"
+          bash scripts/checkpoint-key.sh "$SOURCE_DIR" | tee "$RUNNER_TEMP/keys"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          data=json.loads((Path(os.environ["SOURCE_DIR"])/".terry-package-inputs.json").read_text())
+          print("Eligible independent LuCI source directories:", sorted(data["leaves"]))
+          assert data["leaves"], "Expected at least one independently rebuildable selected LuCI app"
+          PY
+      - name: Exercise archive handoff and offline rejection paths
+        run: |
+          python3 -m unittest discover -s tests -p 'test_*.py'
+          if [[ -f tests/stage-state.sh ]]; then bash tests/stage-state.sh; fi

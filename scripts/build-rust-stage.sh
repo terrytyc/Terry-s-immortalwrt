@@ -55,7 +55,7 @@ test -f "$llvm/lib/cmake/llvm/LLVMConfig.cmake"
 
 if [[ "$stage" == llvm ]]; then
     # Carry the installed LLVM and its bootstrap stamp, without the CMake object tree.
-    tar --format=posix --exclude="$llvm/build" -cf - -- .terry-build-origin "$llvm" | zstd -T2 -3 -o "$archive"
+    tar --format=posix --exclude="$llvm/build" -cf - -- .terry-llvm-origin "$llvm" | zstd -T2 -3 -o "$archive"
     exit 0
 fi
 
@@ -87,5 +87,5 @@ if (( ${#prepared[@]} == 0 )); then
     exit 1
 fi
 
-tar --format=posix -cf - -- .terry-build-origin "$prefix" "${prepared[@]}" "$rust_dir/.configured" \
+tar --format=posix -cf - -- .terry-rust-origin "$prefix" "${prepared[@]}" "$rust_dir/.configured" \
     "$rust_dir/.built" staging_dir/hostpkg/stamp/.rust_installed | zstd -T2 -3 -o "$archive"

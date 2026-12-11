@@ -40,13 +40,12 @@ jobs:
       contents: read
     uses: ./.github/workflows/rust.yml
     with:
-      toolchain-id: ${{ needs.toolchain.outputs.toolchain-id }}
-      cache-key: ${{ needs.toolchain.outputs.cache-key }}
-      run-id: ${{ needs.toolchain.outputs.run-id }}
-      sha: ${{ needs.toolchain.outputs.sha }}
-      attempt: ${{ needs.toolchain.outputs.attempt }}
-      llvm-id: ${{ needs.toolchain.outputs.llvm-id }}
-      rust-id: ${{ needs.toolchain.outputs.rust-id }}
+      source-ref: ${{ needs.toolchain.outputs.source-ref }}
+      base-ref: ${{ needs.toolchain.outputs.base-ref }}
+      llvm-ref: ${{ needs.toolchain.outputs.llvm-ref }}
+      rust-ref: ${{ needs.toolchain.outputs.rust-ref }}
+      llvm-key: ${{ needs.toolchain.outputs.llvm-key }}
+      rust-key: ${{ needs.toolchain.outputs.rust-key }}
 
   firmware:
     needs: [toolchain, rust]
@@ -55,7 +54,10 @@ jobs:
       contents: read
     uses: ./.github/workflows/firmware.yml
     with:
-      toolchain-id: ${{ needs.toolchain.outputs.toolchain-id }}
-      rust-id: ${{ needs.rust.outputs.rust-id }}
+      source-ref: ${{ needs.toolchain.outputs.source-ref }}
+      base-ref: ${{ needs.toolchain.outputs.base-ref }}
+      rust-ref: ${{ needs.rust.outputs.rust-ref }}
+      packages-key: ${{ needs.toolchain.outputs.packages-key }}
+      partial-key: ${{ needs.toolchain.outputs.partial-key }}
     secrets:
       PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}

@@ -1,9 +1,10 @@
 import importlib.util
-import hashlib
+import json
 import os
 import subprocess
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,166 +14,180 @@ spec = importlib.util.spec_from_file_location("resolver", path)
 resolver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(resolver)
 
-KEY = "a" * 64
-SHA = "b" * 40
+SHA = "a" * 40
+KEYS = {"toolchain": "1" * 64, "rust": "2" * 64, "llvm": "3" * 64}
+FULL = "4" * 64
+DOMAIN = "5" * 64
+REPO_ID = "10"
+STEPS = {
+    "toolchain": ("toolchain / toolchain", ["Download sources and compile tools, cross-toolchain and kernel",
+                                          "Run ./.github/actions/save-state"]),
+    "llvm": ("rust / llvm", ["Compile the bundled LLVM", "Save the LLVM checkpoint"]),
+    "rust": ("rust / rust", ["Compile and install the Rust toolchain", "Save the compiled Rust checkpoint"]),
+    "packages": ("firmware / firmware", ["Compile the firmware packages from source",
+                                         "Save the compiled packages checkpoint", "Validate and collect the firmware"]),
+}
 
 
-def artifact(run, stage, number, attempt=1, key=KEY):
-    return {
-        "name": f"checkpoint-{stage}-{run}-{attempt}-{key}", "id": number,
-        "expired": False, "expires_at": "2099-01-01T00:00:00Z", "size_in_bytes": 100,
-        "digest": "sha256:" + "1" * 64, "workflow_run": {
-            "id": run, "head_branch": "main", "head_sha": SHA, "repository_id": 10, "head_repository_id": 10,
-        },
-    }
+class History:
+    def __init__(self):
+        self.artifacts = []
+        self.runs = {}
+        self.jobs = {}
+        self.queries = []
 
+    def add(self, stage, run_id, artifact_id, *, attempt=1, key=None, domain=None):
+        key = key or (FULL if stage == "packages" else KEYS[stage])
+        name = f"checkpoint-{stage}-{run_id}-{attempt}-{key}" + (f"-{domain}" if domain else "")
+        self.artifacts.append({"name": name, "id": artifact_id, "expired": False, "expires_at": "2099-01-01T00:00:00Z",
+                               "size_in_bytes": 100, "digest": "sha256:" + "6" * 64, "workflow_run": {
+                                   "id": run_id, "head_branch": "main", "head_sha": SHA, "repository_id": 10,
+                                   "head_repository_id": 10}})
+        attempt_key = run_id, attempt
+        self.runs[attempt_key] = {"id": run_id, "run_attempt": attempt, "head_sha": SHA, "event": "workflow_dispatch",
+                                  "status": "completed", "conclusion": "success", "head_branch": "main",
+                                  "path": ".github/workflows/build-router.yml", "repository": {"id": 10, "private": True},
+                                  "head_repository": {"id": 10}}
+        job_name, steps = STEPS[stage]
+        self.jobs.setdefault(attempt_key, []).append({
+            "name": "build / " + job_name, "run_id": run_id, "run_attempt": attempt, "head_sha": SHA,
+            "head_branch": "main", "status": "completed", "conclusion": "success",
+            "steps": [{"name": n, "conclusion": "success"} for n in steps],
+        })
 
-def job(run, stage, steps, attempt=1):
-    return {
-        "name": "build / " + stage, "run_id": run, "run_attempt": attempt,
-        "head_branch": "main", "head_sha": SHA, "conclusion": "success",
-        "steps": [{"name": step, "conclusion": "success"} for step in steps],
-    }
+    def api(self, url, collection=None):
+        self.queries.append(url)
+        if collection == "artifacts":
+            return self.artifacts
+        run, _, attempt, *_ = url.split("/runs/")[1].split("/")
+        key = int(run), int(attempt)
+        return self.jobs[key] if collection == "jobs" else self.runs[key]
+
+    def select(self, mode="compilers", key=None):
+        keys = KEYS if mode == "compilers" else {"packages": key or (FULL if mode == "exact" else DOMAIN)}
+        with patch.object(resolver, "api", self.api), patch.object(resolver, "compatible_revision", return_value=True):
+            return resolver.select_checkpoint("test/repo", REPO_ID, "99", SHA, keys, mode)
 
 
 class CheckpointTest(unittest.TestCase):
-    def test_packages_require_a_verified_cold_build_in_the_producing_attempt(self):
-        item = artifact(1, "packages", 11, attempt=2)
-        run = {"id": 1, "run_attempt": 2, "event": "workflow_dispatch", "status": "completed",
-               "conclusion": "success", "path": ".github/workflows/build-router.yml", "head_branch": "main",
-               "head_sha": SHA, "repository": {"id": 10, "private": True}, "head_repository": {"id": 10}}
-        producer = job(1, "firmware / firmware", ["Compile the firmware packages from source",
-                       "Save the compiled packages checkpoint", "Validate and collect the firmware"], attempt=2)
-        attempt = "repos/test/repo/actions/runs/1/attempts/2"
+    def test_co_located_independent_keys_and_partial_source_runs(self):
+        h = History()
+        h.add("toolchain", 1, 11)
+        h.add("rust", 1, 12)
+        h.add("rust", 3, 31)  # Newer isolated candidate, same Rust key.
+        h.add("llvm", 4, 42, attempt=2)
+        h.runs[1, 1]["conclusion"] = "failure"  # Subsequent firmware failed after the producer jobs succeeded.
+        picked = h.select()
+        self.assertEqual((picked["base-id"], picked["rust-id"], picked["llvm-id"]), (11, 12, 42))
+        for name, stage, item, run, attempt in [("base", "toolchain", 11, 1, 1), ("rust", "rust", 12, 1, 1),
+                                                ("llvm", "llvm", 42, 4, 2)]:
+            self.assertEqual(json.loads(picked[name + "-ref"]), {"id": str(item), "run": str(run),
+                             "sha": SHA, "attempt": str(attempt), "key": KEYS[stage], "stage": stage})
+        self.assertEqual(picked["rust-run-id"], 1)
+        self.assertEqual(picked["llvm-attempt"], 2)
 
-        def api(url, collection=None):
-            if collection == "artifacts":
-                return [item]  # A packages checkpoint is usable after the base artifact expires.
-            if collection == "jobs":
-                self.assertEqual(url, attempt + "/jobs?per_page=100")
-                return [producer]
-            self.assertEqual(url, attempt)
-            return run
+    def test_rust_and_llvm_can_be_restored_after_a_base_miss(self):
+        h = History()
+        h.add("toolchain", 2, 20, key="9" * 64)
+        h.add("rust", 3, 30)
+        h.add("llvm", 4, 40)
+        self.assertEqual(h.select()["rust-id"], 30)
+        self.assertEqual(h.select()["llvm-id"], 40)
+        self.assertNotIn("base-id", h.select())
 
-        with patch.object(resolver, "api", api), patch.object(resolver, "compatible_revision", return_value=True):
-            def pick():
-                return resolver.select_checkpoint("test/repo", "10", "4", SHA, KEY, packages=True)
-            self.assertEqual(pick(), {"run-id": 1, "attempt": 2, "sha": SHA, "packages-id": 11})
-            for record, field, value in [(run, "run_attempt", 3), (run, "conclusion", "failure"),
-                                         (producer, "run_attempt", 1), (producer, "conclusion", "failure"),
-                                         (producer, "name", "firmware / firmware")]:
-                with self.subTest(field=field, value=value), patch.dict(record, {field: value}):
-                    self.assertIsNone(pick())
-            for step in producer["steps"]:
-                with self.subTest(step=step["name"]), patch.dict(step, {"conclusion": "skipped"}):
-                    self.assertIsNone(pick())
-            with patch.dict(run, {"path": ".github/workflows/build.yml"}), \
-                    patch.dict(producer, {"name": "firmware / firmware"}):
-                self.assertEqual(pick()["packages-id"], 11)
+    def test_no_inferred_stage_key_or_unproven_producer(self):
+        for stage in ("rust", "llvm"):
+            with self.subTest(stage=stage):
+                h = History()
+                h.add(stage, 1, 10, key=KEYS["toolchain"])
+                self.assertFalse(h.select())
+                h.add(stage, 2, 20)
+                h.jobs[2, 1][0]["steps"][0]["conclusion"] = "skipped"
+                self.assertFalse(h.select())
 
-    def test_packages_only_accept_their_own_key_without_legacy_migration(self):
-        def groups(item):
-            return resolver.candidate_groups([item], "10", "4", KEY, True, packages=True)
-        self.assertFalse(groups(artifact(1, "toolchain", 5)))
-        self.assertFalse(groups(artifact(1, "packages", 5, key="c" * 64)))
-        self.assertFalse(groups(artifact(4, "packages", 5)))
-        item = artifact(1, "packages", 5)
-        for field, value in [("expired", True), ("digest", "unknown")]:
-            with self.subTest(field=field), patch.dict(item, {field: value}):
-                self.assertFalse(groups(item))
-        item["workflow_run"]["head_sha"] = resolver.LEGACY_BUILD
-        item["name"] = "checkpoint-packages-1-1"
-        self.assertFalse(groups(item))
-
-    def test_packages_metadata_error_produces_a_clean_build(self):
-        with tempfile.TemporaryDirectory() as temp:
-            result = Path(temp) / "output"
-            env = {"CACHE_KEY": KEY, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "test/repo",
-                   "GITHUB_REPOSITORY_ID": "10", "GITHUB_RUN_ID": "4", "GITHUB_SHA": SHA, "GITHUB_OUTPUT": str(result)}
-            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", "--packages"]), \
-                    patch.object(resolver, "api", side_effect=subprocess.CalledProcessError(1, ["gh"])) as api:
-                resolver.main()
-                api.assert_called_once()
-            self.assertEqual(result.read_text().splitlines(), ["run-id=", "attempt=", "sha=", "packages-id="])
-
-    def test_pair_selection_and_partial_fallback(self):
-        items = [artifact(1, "toolchain", 11), artifact(1, "rust", 12),
-                 artifact(2, "toolchain", 21), artifact(2, "llvm", 22), artifact(3, "toolchain", 31)]
-        runs = {
-            i: {"id": i, "run_attempt": 1, "event": "workflow_dispatch", "status": "completed",
-                "path": ".github/workflows/build-router.yml", "head_branch": "main", "head_sha": SHA,
-                "repository": {"id": 10, "private": True}, "head_repository": {"id": 10}}
-            for i in (1, 2, 3)
-        }
-        jobs = {i: [job(i, "toolchain / toolchain", ["Run ./.github/actions/save-state"])] for i in runs}
-        jobs[1].append(job(1, "rust / llvm", ["Restore and rebind the prior Rust checkpoint",
-                                              "Save the reused Rust checkpoint"]))
-        jobs[2].append(job(2, "rust / llvm", ["Compile the bundled LLVM", "Save the LLVM checkpoint"]))
-
-        def api(url, collection=None):
-            if collection == "artifacts":
-                return items
-            run = int(url.split("/runs/")[1].split("/")[0])
-            return jobs[run] if collection == "jobs" else runs[run]
-
-        with patch.object(resolver, "api", api), patch.object(resolver, "compatible_revision", return_value=True):
-            def pick():
-                return resolver.select_checkpoint("test/repo", "10", "4", SHA, KEY)
-            self.assertEqual(pick()["rust-id"], 12)
-            # Wrong producing attempt must not pair an unrelated Rust delta with the base.
-            jobs[1][1]["run_attempt"] = 2
-            self.assertEqual(pick()["llvm-id"], 22)
-            runs[2]["path"] = ".github/workflows/unrelated.yml"
-            self.assertEqual(pick()["base-id"], 31)
-            for run in runs.values():
-                run["repository"]["private"] = False
-            self.assertIsNone(pick())
-
-    def test_artifact_identity_and_expiry(self):
-        for field, value in [("digest", "unknown"), ("expired", True), ("expires_at", "2020-01-01T00:00:00Z"),
-                             ("size_in_bytes", 0), ("name", "checkpoint-toolchain-1-1-" + "c" * 64)]:
-            with self.subTest(field=field):
-                item = artifact(1, "toolchain", 1)
-                item[field] = value
-                self.assertFalse(resolver.candidate_groups([item], "10", "4", KEY))
-        item = artifact(1, "toolchain", 1)
-        item["workflow_run"]["head_repository_id"] = 99
-        self.assertFalse(resolver.candidate_groups([item], "10", "4", KEY))
-
-    def test_legacy_requires_the_cold_producer(self):
-        group = (1, 1, SHA, True)
-        imported = job(1, "toolchain / toolchain", ["Run ./.github/actions/save-state"])
-        self.assertNotIn("toolchain", resolver.producers([imported], group, "build / "))
-        item = artifact(1, "toolchain", 5)
-        item["name"] = "checkpoint-toolchain-1-1"
-        self.assertFalse(resolver.candidate_groups([item], "10", "4", KEY, True))
-        item["workflow_run"]["head_sha"] = resolver.LEGACY_BUILD
-        self.assertFalse(resolver.candidate_groups([item], "10", "4", KEY))
-        self.assertTrue(resolver.candidate_groups([item], "10", "4", KEY, True))
-
-    def test_legacy_migration_cannot_accept_a_different_modern_key(self):
-        item = artifact(1, "toolchain", 5)
-        item["workflow_run"]["head_sha"] = resolver.LEGACY_BUILD
-        self.assertFalse(resolver.candidate_groups([item], "10", "4", "c" * 64, True))
-
-    def test_keyed_artifacts_do_not_depend_on_legacy_recipes(self):
+    def test_previous_format_or_non_ancestor_is_rejected(self):
         resolver.compatible_revision.cache_clear()
         self.addCleanup(resolver.compatible_revision.cache_clear)
-        with patch.object(resolver, "git_ok", return_value=True), \
-                patch.object(resolver, "audited_legacy_recipe", return_value=False) as audit:
-            self.assertFalse(resolver.compatible_revision(resolver.LEGACY_BUILD, SHA, True))
-            self.assertTrue(resolver.compatible_revision(resolver.LEGACY_BUILD, SHA, False))
-            audit.assert_called_once_with(SHA)
+        with patch.object(resolver, "git_ok", side_effect=[True, False]) as git:
+            self.assertFalse(resolver.compatible_revision(SHA, SHA))
+            self.assertEqual(git.call_args.args, ("cat-file", "-e", f"{SHA}:scripts/checkpoint-inputs.py"))
+        with patch.object(resolver, "git_ok", return_value=False) as git:
+            self.assertFalse(resolver.compatible_revision("b" * 40, SHA))
+            git.assert_called_once_with("merge-base", "--is-ancestor", "b" * 40, SHA)
 
-    def test_legacy_source_or_runner_change_is_a_miss(self):
+    def test_rejects_duplicate_expired_foreign_or_current_artifacts(self):
+        h = History()
+        h.add("rust", 1, 10)
+        item = h.artifacts[0]
+        for field, value in [("digest", "bad"), ("expired", True), ("expires_at", "2020-01-01T00:00:00Z"),
+                             ("id", -1), ("size_in_bytes", 0), ("name", "checkpoint-rust-1-1")]:
+            with self.subTest(field=field), patch.dict(item, {field: value}):
+                self.assertFalse(h.select())
+        for field, value in [("id", 456), ("head_repository_id", 30), ("head_branch", "feature")]:
+            with self.subTest(field=field), patch.dict(item["workflow_run"], {field: value}):
+                self.assertFalse(h.select())
+        h.artifacts.append(deepcopy(item))
+        self.assertFalse(h.select())
+        h.add("toolchain", 99, 90)
+        self.assertFalse(h.select())
+
+    def test_run_and_job_must_match_private_producing_attempt(self):
+        h = History()
+        h.add("packages", 1, 10, attempt=2, domain=DOMAIN)
+        run = h.runs[1, 2]
+        job = h.jobs[1, 2][0]
+        for record, field, value in [(run, "event", "pull_request"), (run, "run_attempt", 3),
+                                     (run, "path", ".github/workflows/unverified.yml"), (run, "head_sha", "b" * 40),
+                                     (run["repository"], "private", False), (job, "run_attempt", 1),
+                                     (job, "status", "in_progress"), (job, "conclusion", "failure"),
+                                     (job, "name", "firmware / firmware")]:
+            with self.subTest(field=field, value=value), patch.dict(record, {field: value}):
+                self.assertFalse(h.select("exact"))
+        for step in job["steps"]:
+            with self.subTest(step=step["name"]), patch.dict(step, {"conclusion": "skipped"}):
+                self.assertFalse(h.select("partial"))
+        with patch.dict(run, {"conclusion": "failure"}):
+            self.assertFalse(h.select("exact"))
+            self.assertFalse(h.select("partial"))
+        with patch.dict(run, {"path": ".github/workflows/build.yml"}), patch.dict(job, {"name": "firmware / firmware"}):
+            self.assertEqual(h.select("exact")["packages-id"], 10)
+
+    def test_partial_is_an_abi_candidate_and_never_an_exact_hit(self):
+        h = History()
+        h.add("packages", 1, 10, domain=DOMAIN)
+        h.add("packages", 2, 20, key="7" * 64, domain=DOMAIN)
+        h.add("packages", 3, 30, key="8" * 64, domain="a" * 64)
+        h.add("packages", 4, 40)  # Old, single-key package archive has no dependency manifest.
+        self.assertEqual(h.select("exact"), {"run-id": 1, "attempt": 1, "sha": SHA, "packages-id": 10, "candidate-key": FULL})
+        self.assertEqual(h.select("partial"), {"run-id": 2, "attempt": 1, "sha": SHA, "packages-id": 20,
+                                               "candidate-key": "7" * 64})
+        self.assertFalse(h.select("exact", "f" * 64))
+        self.assertFalse(h.select("partial", "f" * 64))
+
+    def test_partial_query_budget(self):
+        h = History()
+        for run in range(1, 8):
+            h.add("packages", run, run, domain=DOMAIN)
+            h.runs[run, 1]["conclusion"] = "failure"
+        self.assertFalse(h.select("partial"))
+        attempts = [u for u in h.queries if "/attempts/" in u]
+        self.assertEqual(len(attempts), resolver.PARTIAL_CANDIDATE_LIMIT)
+
+    def test_metadata_error_returns_empty_refs_for_a_clean_build(self):
         with tempfile.TemporaryDirectory() as temp:
-            lock = Path(temp) / ".terry-source-versions"
-            lock.write_bytes(b"verified-source-revisions")
-            with patch.object(resolver, "LEGACY_SOURCES", hashlib.sha256(lock.read_bytes()).hexdigest()):
-                self.assertTrue(resolver.legacy_inputs_match(temp, "20261129.29.1"))
-                self.assertFalse(resolver.legacy_inputs_match(temp, "other"))
-                lock.write_bytes(b"new-upstream")
-                self.assertFalse(resolver.legacy_inputs_match(temp, "20261129.29.1"))
+            result = Path(temp) / "output"
+            env = {"CACHE_KEY": FULL, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "test/repo",
+                   "GITHUB_REPOSITORY_ID": REPO_ID, "GITHUB_RUN_ID": "99", "GITHUB_SHA": SHA, "GITHUB_OUTPUT": str(result)}
+            for mode in ([], ["--packages"], ["--partial-packages"]):
+                with self.subTest(mode=mode), patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", *mode]), \
+                        patch.object(resolver, "api", side_effect=subprocess.CalledProcessError(1, ["gh"])) as api:
+                    result.write_text("")
+                    resolver.main()
+                    api.assert_called_once()
+                    values = dict(line.split("=", 1) for line in result.read_text().splitlines())
+                    self.assertTrue(values)
+                    self.assertTrue(all(value == "" for value in values.values()))
+                    self.assertIn("packages-id" if mode else "rust-ref", values)
 
 
 if __name__ == "__main__":
