@@ -5,6 +5,7 @@ project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 image=${1:?Expected compressed UEFI firmware}
 manifest=${2:?Expected APK manifest}
 release=${3:?Expected stable release number}
+microcode=${4:?Expected the prepared Intel microcode directory}
 [[ $release =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 umask 077
 work=$(mktemp -d)
@@ -53,9 +54,13 @@ with disk.open("rb") as f:
         if offset < previous or length != mib * 1024**2 or offset + length > size:
             sys.exit(f"Unexpected bounds for partition {index+1}")
         previous = offset + length
-    print(offset, length)
+        if index == 0:
+            boot_offset = offset
+    print(boot_offset, offset, length)
 PY
-read -r offset length < "$work/root-partition"
+read -r boot_offset offset length < "$work/root-partition"
+mcopy -i "$work/disk.img@@$boot_offset" ::/boot/grub/grub.cfg ::/boot/intel-ucode.img ::/boot/intel-ucode.license "$work/"
+python3 "$project/scripts/intel-microcode.py" verify "$microcode" "$work"
 loop=$(sudo losetup --read-only --find --show --offset "$offset" --sizelimit "$length" "$work/disk.img")
 [[ $(sudo blkid -s TYPE -o value "$loop") == ext4 ]]
 sudo e2fsck -fn "$loop"

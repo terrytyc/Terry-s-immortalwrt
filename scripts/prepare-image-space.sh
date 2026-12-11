@@ -53,4 +53,14 @@ diff --git a/target/linux/x86/image/Makefile b/target/linux/x86/image/Makefile
      IMAGES-$$(CONFIG_GRUB_IMAGES) += combined.img.gz
      IMAGES-$$(CONFIG_GRUB_EFI_IMAGES) += combined-efi.img.gz
    else
+diff --git a/target/linux/x86/image/grub-efi.cfg b/target/linux/x86/image/grub-efi.cfg
+--- a/target/linux/x86/image/grub-efi.cfg
++++ b/target/linux/x86/image/grub-efi.cfg
+@@ -8,4 +8,5 @@ search -l kernel -s root
+ menuentry "@TITLE@" {
+-	linux /boot/vmlinuz @GPT_ROOTPART@ @CMDLINE@ noinitrd
++	linux /boot/vmlinuz @GPT_ROOTPART@ @CMDLINE@
++	initrd /boot/intel-ucode.img
+ }
+ menuentry "@TITLE@ (failsafe)" {
 PATCH

@@ -50,6 +50,19 @@ runs:
         # Build the image and its manifest. profiles.json is for a firmware selector.
         make -C "$SOURCE_DIR" -j"$(nproc)" package/install V=s
         python3 scripts/prefer-stable-apks.py --pin-oaf "$SOURCE_DIR"
+        # Reinstall after any package checkpoint, including a partial restore.
+        shopt -s nullglob
+        targets=("$SOURCE_DIR"/staging_dir/target-*)
+        kernels=("$SOURCE_DIR"/build_dir/target-*/linux-x86_64/linux-[0-9]*/.config)
+        if (( ${#targets[@]} != 1 || ${#kernels[@]} != 1 )) ||
+           ! grep -Fxq CONFIG_MICROCODE=y "${kernels[0]}" ||
+           ! grep -Fxq CONFIG_BLK_DEV_INITRD=y "${kernels[0]}"; then
+          echo '::error::Expected one x86 target with kernel microcode and initrd support.'
+          exit 1
+        fi
+        boot="${targets[0]}/root-x86/boot"
+        mkdir -p "$boot"
+        cp --remove-destination "$RUNNER_TEMP/intel-ucode"/intel-ucode.{img,license} "$boot/"
         make -C "$SOURCE_DIR" -j"$(nproc)" target/install V=s
 
     - name: Validate and collect the firmware
@@ -68,17 +81,20 @@ runs:
         fi
         image=${images[0]}
         release=$(sed -n 's/^CONFIG_VERSION_NUMBER="\([0-9.]*\)"$/\1/p' "$SOURCE_DIR/.config")
-        bash "$GITHUB_WORKSPACE/scripts/verify-firmware.sh" "$image" "${manifests[0]}" "$release"
+        bash "$GITHUB_WORKSPACE/scripts/verify-firmware.sh" "$image" "${manifests[0]}" "$release" "$RUNNER_TEMP/intel-ucode"
         artifact="$RUNNER_TEMP/firmware-artifact"
         build_date=$(TZ=Asia/Shanghai date +%F)
         bash "$GITHUB_WORKSPACE/scripts/collect-firmware.sh" "$image" "${manifests[0]}" \
           "$SOURCE_DIR/.terry-source-versions" "$artifact" "$build_date"
+        cat "$RUNNER_TEMP/intel-ucode/version.txt" >> "$artifact/source-versions.txt"
+        cp "$RUNNER_TEMP/intel-ucode"/intel-ucode.{license,tsv} "$artifact/"
         python3 "$GITHUB_WORKSPACE/scripts/verify-apk-origins.py" \
           "$SOURCE_DIR" "${manifests[0]}" "$RUNNER_TEMP/terry-apk-installed" "$artifact/apk-origins.json"
         echo "date=$build_date" >> "$GITHUB_OUTPUT"
         {
           printf '### Firmware verified\n\n```text\n'
           cat "$artifact/SHA256SUMS"
+          cat "$RUNNER_TEMP/intel-ucode/version.txt"
           printf '\nSelected package versions:\n'
           awk '$1 ~ /^(apk-openssl|dnsmasq-full|adguardhome|luci-app-adguardhome|luci-app-passwall|luci-app-oaf|luci-app-onliner|luci-app-pushbot|sing-box|xray-core|kmod-wireguard|wireguard-tools|luci-proto-wireguard)$/ ||
                $1 ~ /^(i915-firmware-(guc|huc)|kmod-(i2c-i801|itco-wdt|tcp-bbr|sched-cake|ifb))$/ { print }' "${manifests[0]}"

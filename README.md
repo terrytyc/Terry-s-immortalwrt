@@ -40,6 +40,19 @@ IPv4 启用 Full Cone NAT，`packet_steering` 为 `2`，软件和硬件流量卸
 
 全新安装后，在 LAN 打开 `http://192.168.1.254`，使用 `root` 登录 LuCI，密码栏留空。保留配置升级会沿用已有管理密码。
 
+## Intel CPU 微码
+
+每次组装固件时，工作流从 [Intel 最新正式版](https://github.com/intel/Intel-Linux-Processor-Microcode-Data-Files/releases/latest) 的 `intel-ucode` 目录读取全部生产微码。即使复用已编译的软件包，也会重新生成 EFI 启动分区中的 `/boot/intel-ucode.img`。无需在编译页面选择 CPU 型号。
+
+正常启动时，GRUB 把未压缩的微码包交给 Linux。内核在启动早期按 CPU 签名、平台标识和当前修订版本选择更新。没有匹配的新版本时，系统沿用已有微码。此过程不会改写 BIOS。`failsafe` 启动项保留 `noinitrd`，可跳过该微码包。
+
+成品中的 `intel-ucode.tsv` 列出本次发布覆盖的 CPUID、平台掩码和修订号。同一型号可能有不同步进，需按实际 CPU 核对。发布标签、提交和微码 SHA-256 记录在 `source-versions.txt`。实机启动后可用以下命令检查加载日志和各核心生效的版本。
+
+```sh
+dmesg | grep -i microcode
+cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
+```
+
 ## 编译固件
 
 各阶段使用 GitHub 标准 Ubuntu Runner。源码编译前会清理磁盘并确认至少有 25 GiB 可用空间。命中 Rust 或 LLVM 时，先验证原产物，再决定是否启用源码编译环境。需要沿用仓库里预设的 `PPPOE_PROVISIONING_SCRIPT` 时，也可以在 **Actions → Build ImmortalWrt → Run workflow** 选择 `main`，直接运行。
@@ -51,7 +64,7 @@ IPv4 启用 Full Cone NAT，`packet_steering` 为 `2`，软件和硬件流量卸
 | Rust | 使用上述 LLVM 编译 Rust 编译器、Cargo 和 musl 标准库 | 已安装的 Rust 工具链和 OpenWrt 构建标记 |
 | 软件包与固件 | 构建本地包，校验并选用已发布的稳定 APK，注入拨号配置，组装 UEFI ext4 镜像 | 固件、SHA-256 校验文件、软件包清单和源码版本记录 |
 
-发布前会对实际镜像执行 ext4 只读检查，再用单网口、双网口和四网口 UEFI 虚拟机分别做首次启动测试。单网口验证空桥和管理地址，双网口和四网口验证 LAN 成员。每种拓扑都会检查网桥设置、拨号配置、DHCP、IPv6、APK 源，并实际以 `root` 空密码登录 LuCI。任一验收失败，本次运行会停止发布。
+发布前会从实际镜像的 EFI 分区读回并核对微码、许可证和两个 GRUB 启动项，执行 ext4 只读检查，再用单网口、双网口和四网口 UEFI 虚拟机分别做首次启动测试。单网口验证空桥和管理地址，双网口和四网口验证 LAN 成员。每种拓扑都会检查网桥设置、拨号配置、DHCP、IPv6、APK 源，并实际以 `root` 空密码登录 LuCI。任一验收失败，本次运行会停止发布。
 
 每次从官方稳定源解析版本和依赖后，流程会在本仓库的 `main` 编译记录中自动选取仍然有效的产物。工具链和内核、LLVM、Rust、软件包检查点存放在本仓库的 GitHub Releases，分别可复用 **30 天**，从各自产生之日计算。不同阶段可以来自不同运行。本次解析的源码快照在作业之间传递，保留 1 天。工作流按运行编号、尝试次数、提交和 SHA-256 校验每个检查点。定时清理任务移除到期的构建 Release 和对应标签。过期后需要从头启动一次流程，仍有效的编译产物可以继续复用。
 

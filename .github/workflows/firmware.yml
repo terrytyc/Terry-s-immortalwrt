@@ -52,8 +52,13 @@ jobs:
 
       - uses: ./.github/actions/runner-setup
 
-      - name: Install encryption support for the APK signing key in package checkpoints
-        run: sudo apt-get install -y --no-install-recommends python3-cryptography
+      - name: Install checkpoint encryption and EFI archive tools
+        run: sudo apt-get install -y --no-install-recommends python3-cryptography libarchive-tools mtools
+
+      - name: Prepare Intel early microcode from the latest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/intel-microcode.py prepare "$RUNNER_TEMP/intel-ucode"
 
       - name: Restore sources and compilers
         uses: ./.github/actions/restore-build
