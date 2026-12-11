@@ -1,6 +1,5 @@
 """Store verified Actions payloads in same-repository, private GitHub prereleases."""
 import argparse
-from contextlib import closing
 import hashlib
 import http.client
 import io
@@ -26,9 +25,13 @@ DIGEST = r"[0-9a-f]{64}"
 POSITIVE = r"[1-9][0-9]*"
 
 
+class ValidationError(ValueError):
+    """A diagnostic deliberately safe to write to the workflow log."""
+
+
 def require(ok, message):
     if not ok:
-        raise ValueError(message)
+        raise ValidationError(message)
 
 
 def canonical(value):
@@ -139,7 +142,7 @@ class GitHub:
             yield from items
             if len(items) < 100:
                 return
-        raise ValueError("Release listing limit exceeded.")
+        raise ValidationError("Release listing limit exceeded.")
 
     def optional(self, path):
         try:
@@ -177,8 +180,17 @@ def check_tag(api, src, published):
     if ref is None:
         require(not published, "Published release has no matching Git tag.")
     else:
-        require(ref.get("ref") == "refs/tags/" + src["tag"] and ref.get("object", {}).get("type") == "commit"
-                and ref["object"]["sha"] == src["sha"], "Release tag points to a different commit.")
+        require(ref.get("ref") == "refs/tags/" + src["tag"], "Unexpected Git ref.")
+        obj = ref.get("object", {})
+        for _ in range(8):
+            if obj.get("type") != "tag":
+                break
+            tag_sha = obj.get("sha", "")
+            require(re.fullmatch(SHA, tag_sha), "Invalid annotated tag object.")
+            annotated = api.api("/git/tags/" + tag_sha)
+            require(annotated.get("sha") == tag_sha, "Unexpected annotated Git tag.")
+            obj = annotated.get("object", {})
+        require(obj.get("type") == "commit" and obj.get("sha") == src["sha"], "Release tag points to a different commit.")
     return ref is not None
 
 
@@ -327,6 +339,10 @@ def upload(api, tag, path, name):
     received, _ = sealed(api, release, src)
     require(received == data, "Existing release was sealed with different payload bytes.")
     if release["draft"]:
+        release = api.api(f"/releases/{rid}")
+        check_release(release, src)
+        check_tag(api, src, not release["draft"])
+    if release["draft"]:
         try:
             release = api.api(f"/releases/{rid}", "PATCH", dict(draft=False, prerelease=True, make_latest="false"))
         except APIError as exc:
@@ -393,5 +409,5 @@ if __name__ == "__main__":
     except (ValueError, APIError, OSError, http.client.HTTPException, KeyError, TypeError):
         # Signed storage URLs and API response bodies must never be written to the Actions log.
         exc = sys.exc_info()[1]
-        print(str(exc) if type(exc) in (APIError, ValueError) else "Private release operation failed.", file=sys.stderr)
+        print(str(exc) if isinstance(exc, (APIError, ValidationError)) else "Private release operation failed.", file=sys.stderr)
         sys.exit(1)

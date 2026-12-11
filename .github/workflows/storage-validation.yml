@@ -1,4 +1,4 @@
-name: Verify private checkpoint storage
+name: Verify private firmware fallback storage
 on:
   push:
     branches: [codex/checkpoint-storage-validation]
@@ -6,60 +6,72 @@ permissions:
   contents: write
   actions: read
 jobs:
-  store:
+  verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    outputs:
-      ref: ${{ steps.save.outputs.ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Make a synthetic source fixture
+      - id: warm
+        if: ${{ false }}
+        run: echo 'date=' >> "$GITHUB_OUTPUT"
+      - id: delivery
         run: |
-          root="$GITHUB_WORKSPACE/.build/immortalwrt"
-          echo "SOURCE_DIR=$root" >> "$GITHUB_ENV"
-          mkdir -p "$root"
-          git -C "$root" init -q
-          git -C "$root" -c user.email=ci@example.invalid -c user.name=CI commit --allow-empty -qm fixture
-          echo "private-storage-validation-$GITHUB_RUN_ID" > "$root/.config"
-          echo stable > "$root/.terry-source-versions"
-          echo '{}' > "$root/.terry-package-inputs.json"
-          SOURCE_DIR="$root" CACHE_KEY=$(printf 'a%.0s' {1..64}) bash scripts/stage-state.sh pack source
-      - name: Save the fixture via the production action
-        id: save
-        uses: ./.github/actions/save-state
-        with:
-          stage: source
-          cache-key: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-  recover:
-    needs: store
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: echo "SOURCE_DIR=$GITHUB_WORKSPACE/.build/immortalwrt" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/restore-state
-        with:
-          stage: source
-          ref: ${{ needs.store.outputs.ref }}
-      - run: grep -Fxq "private-storage-validation-$GITHUB_RUN_ID" "$SOURCE_DIR/.config"
-  cleanup-fixture:
-    if: always()
-    needs: [store,recover]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Remove only this disposable fixture
+          mkdir -p "$RUNNER_TEMP/firmware-artifact"
+          echo "test-only-$GITHUB_RUN_ID" > "$RUNNER_TEMP/firmware-artifact/fixture.txt"
+          cd "$RUNNER_TEMP/firmware-artifact"
+          sha256sum fixture.txt > SHA256SUMS
+          echo "date=$(TZ=Asia/Shanghai date +%F)" >> "$GITHUB_OUTPUT"
+      - name: Name the verified firmware bundle
+        env:
+          BUILD_DATE: ${{ steps.warm.outcome == 'success' && steps.warm.outputs.date || steps.delivery.outputs.date }}
+        run: |
+          [[ "$BUILD_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          name="immortalwrt-x86-64-uefi-$BUILD_DATE-$GITHUB_RUN_NUMBER"
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then name="$name-attempt-$GITHUB_RUN_ATTEMPT"; fi
+          echo "FIRMWARE_NAME=$name" >> "$GITHUB_ENV"
+
+      - name: Simulate unavailable Actions artifact storage
+        id: artifact
+        continue-on-error: true
+        run: exit 1
+
+      - name: Save a private firmware release when artifact storage is unavailable
+        id: release
+        if: steps.artifact.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="terry-ci-checkpoint-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(printf 'a%.0s' {1..64})"
+          tag="terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          zipfile="$RUNNER_TEMP/$FIRMWARE_NAME.zip"
+          (cd "$RUNNER_TEMP/firmware-artifact" && zip -q -0 "$zipfile" ./*)
+          python3 scripts/release-payload.py upload "$tag" "$zipfile" --filename "$FIRMWARE_NAME.zip"
+
+      - name: Link the private firmware bundle
+        env:
+          DOWNLOAD_URL: ${{ steps.artifact.outcome == 'success' && steps.artifact.outputs.artifact-url || steps.release.outputs.release-url }}
+        run: |
+          [[ "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts/"* ||
+             "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
+          printf '[下载已验收的私有固件 %s](%s)（保留 7 天）。\n' "$FIRMWARE_NAME" "$DOWNLOAD_URL" >> "$GITHUB_STEP_SUMMARY"
+      - name: Download sealed ZIP and compare the fixture bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RID: ${{ steps.release.outputs.release-id }}
+        run: |
+          python3 scripts/release-payload.py download "$RID" "$RUNNER_TEMP/proof.zip"
+          mkdir "$RUNNER_TEMP/proof"
+          cd "$RUNNER_TEMP/proof"
+          unzip -q "$RUNNER_TEMP/proof.zip"
+          sha256sum -c SHA256SUMS
+          grep -Fxq "test-only-$GITHUB_RUN_ID" fixture.txt
+      - name: Remove only the verified synthetic release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           if item=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>/dev/null); then
             jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" '.tag_name==$tag and .target_commitish==$sha and .author.login=="github-actions[bot]"' <<< "$item" >/dev/null
             gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes

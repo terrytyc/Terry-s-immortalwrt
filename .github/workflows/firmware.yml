@@ -213,7 +213,7 @@ jobs:
 
       - name: Name the verified firmware bundle
         env:
-          BUILD_DATE: ${{ steps.warm.outputs.date || steps.delivery.outputs.date }}
+          BUILD_DATE: ${{ steps.warm.outcome == 'success' && steps.warm.outputs.date || steps.delivery.outputs.date }}
         run: |
           [[ "$BUILD_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
           name="immortalwrt-x86-64-uefi-$BUILD_DATE-$GITHUB_RUN_NUMBER"
