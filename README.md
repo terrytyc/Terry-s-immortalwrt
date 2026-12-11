@@ -18,6 +18,8 @@
 
 组装固件时优先采用官方稳定仓库和指定上游 Release 中兼容的 APK。流程校验官方签名索引、文件哈希、架构和实际依赖。定制的系统文件、与本机内核 ABI 绑定的模块、缺少兼容发布包的软件使用对应稳定源码构建。首次冷编会同时准备本地包，供依赖校验与回退使用。镜像验收会读取 ext4 分区里的 APK 安装数据库；归档中的 `apk-origins.json` 列出每个已安装包的版本、来源和 SHA-256。
 
+OpenAppFilter 随固件更新。组装镜像时，流程将 [destan19/OpenAppFilter](https://github.com/destan19/OpenAppFilter) 的 `appfilter`、`kmod-oaf`、`luci-app-oaf` 和中文翻译包按本次实际版本锁入 `/etc/apk/world`，避免日常 `apk upgrade` 用官方源中按日期编号的旧版覆盖。首次启动测试会逐一核对版本锁。
+
 ## 首次启动网络
 
 新安装时，`eth0` 为 PPPoE WAN。首次启动加载网卡驱动后，系统会把识别到的 `eth1`、`eth2` 及后续编号的网口加入 `br-lan`。管理地址为 `192.168.1.254`，WAN 和 LAN 默认禁用 IPv6。

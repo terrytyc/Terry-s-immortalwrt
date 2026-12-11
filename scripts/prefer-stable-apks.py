@@ -290,6 +290,28 @@ def apply(root, apk, work, local, candidates, requested):
     print(f"Selected {len(chosen)} published and {len(local) - len(chosen)} source-built APKs.")
 
 
+def pin_oaf(root):
+    # Apply after package/install, including when the APKs came from a checkpoint.
+    # The official date-versioned appfilter sorts above the incompatible upstream release.
+    world, = root.glob("build_dir/target-*/root-x86/etc/apk/world")
+    receipt = json.loads((root / ".terry-apk-origins.json").read_bytes())
+    rows = {p["name"]: p for p in receipt["packages"] if THIRD.get(p["name"]) == "oaf"}
+    content = world.read_text()
+    for name, project in THIRD.items():
+        if project != "oaf":
+            continue
+        row = rows.get(name)
+        require(row and row["kind"] in {"source", "third-party"}
+                and row["source"].startswith("https://github.com/destan19/OpenAppFilter/")
+                and PKG.fullmatch(row["version"]), "Missing or invalid OpenAppFilter provider: " + name)
+        version = row["version"]
+        require(name != "appfilter" or not re.match(r"\d{4}\.", version), "Unexpected date-versioned appfilter")
+        pattern = rf"^({re.escape(name)}(?:@[\w.+-]+)?)(?:[=<>~].*)?$"
+        content, count = re.subn(pattern, rf"\g<1>={version}", content, flags=re.M)
+        require(count == 1, "Expected one APK world entry for " + name)
+    world.write_text(content)
+
+
 def prefer(root):
     root = root.resolve(strict=True)
     apk = root / "staging_dir/host/bin/apk"
@@ -354,4 +376,6 @@ def prefer(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    prefer(parser.parse_args().source)
+    parser.add_argument("--pin-oaf", action="store_true", help="Lock the selected OAF group in the installed rootfs")
+    args = parser.parse_args()
+    (pin_oaf if args.pin_oaf else prefer)(args.source)

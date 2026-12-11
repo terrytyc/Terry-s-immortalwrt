@@ -50,6 +50,24 @@ official_feeds() {
         case "$url" in "https://downloads.immortalwrt.org/releases/$release/"*/packages.adb) ;; *) return 1 ;; esac
     done
 }
+oaf_pins() {
+    awk '
+        NR == FNR {
+            if (/^P:/) pkg = substr($0, 3)
+            if (/^V:/) version[pkg] = substr($0, 3)
+            next
+        }
+        {
+            pkg = $0
+            sub(/[@=<>~].*$/, "", pkg)
+            if (pkg !~ /^(appfilter|kmod-oaf|luci-app-oaf|luci-i18n-oaf-zh-cn)$/) next
+            sub(/@[A-Za-z0-9_.+-]+/, "")
+            if (++seen[pkg] != 1 || !version[pkg] || $0 != pkg "=" version[pkg]) exit 1
+            count++
+        }
+        END { if (count != 4) exit 1 }
+    ' /lib/apk/db/installed /etc/apk/world
+}
 luci_request() {
     curl --noproxy '*' --silent --show-error --insecure --connect-timeout 3 --max-time 15 "$@"
 }
@@ -71,6 +89,7 @@ done
 check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
 check official-stable-apk official_feeds
+check oaf-version-locks oaf_pins
 check initial-network-applied test ! -e /etc/.terry-network-pending
 lan_bridge=$(lan_bridge_section)
 check lan-bridge test -n "$lan_bridge"

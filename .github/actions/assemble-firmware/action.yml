@@ -48,9 +48,9 @@ runs:
           exit 1
         fi
         # Build the image and its manifest. profiles.json is for a firmware selector.
-        for goal in package/install target/install; do
-          make -C "$SOURCE_DIR" -j"$(nproc)" "$goal" V=s
-        done
+        make -C "$SOURCE_DIR" -j"$(nproc)" package/install V=s
+        python3 scripts/prefer-stable-apks.py --pin-oaf "$SOURCE_DIR"
+        make -C "$SOURCE_DIR" -j"$(nproc)" target/install V=s
 
     - name: Validate and collect the firmware
       id: delivery

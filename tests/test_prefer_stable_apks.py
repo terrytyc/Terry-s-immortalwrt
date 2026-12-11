@@ -26,6 +26,34 @@ def payload(*entries):
 
 
 class Policy(unittest.TestCase):
+    def test_oaf_world_tracks_the_selected_release_and_rejects_other_providers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            world = root / "build_dir/target-x86_64_musl/root-x86/etc/apk/world"
+            world.parent.mkdir(parents=True)
+            versions = {"appfilter": "7.1.4-r2", "kmod-oaf": "6.12.104-r1",
+                        "luci-app-oaf": "7.1-r2", "luci-i18n-oaf-zh-cn": "26.300.25837~f75e9ff"}
+            rows = [{"name": name, "version": version, "kind": "source",
+                     "source": "https://github.com/destan19/OpenAppFilter/tree/abc"} for name, version in versions.items()]
+            rows[2].update(kind="third-party", source="https://github.com/destan19/OpenAppFilter/releases/download/v7.1.4/luci.apk")
+            receipt = root / ".terry-apk-origins.json"
+            receipt.write_text(json.dumps({"packages": rows}))
+            other = "libc=1\nluci-app-adguardhome@terrytyc\nappfilter-extra\n"
+            original = other + "appfilter@oaf=7.0.2-r1\nkmod-oaf\nluci-app-oaf\nluci-i18n-oaf-zh-cn\n"
+            world.write_text(original)
+            stable.pin_oaf(root)
+            stable.pin_oaf(root)
+            self.assertEqual(world.read_text(), other + "".join(
+                name + ("@oaf" if name == "appfilter" else "") + "=" + version + "\n"
+                for name, version in versions.items()))
+            for change in ({"kind": "official"}, {"version": "2026.04.20~569f93bf-r1"},
+                           {"source": "https://github.com/not-the-selected-provider/"}):
+                world.write_text(original)
+                receipt.write_text(json.dumps({"packages": [dict(rows[0], **change), *rows[1:]]}))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    stable.pin_oaf(root)
+                self.assertEqual(world.read_text(), original)
+
     def test_image_kernel_and_designated_sources(self):
         for name in ("base-files", "kernel", "libc", "kmod-oaf", "kmod-nft-fullcone", "default-settings-chn"):
             self.assertTrue(stable.protected(pkg(name)))
