@@ -81,6 +81,11 @@ oaf_rates() {
     done
     return 1
 }
+luci_repairs() {
+    test -x /lib/apk/commit_hooks.d/95-terry-luci &&
+        test -s /usr/share/terry-oaf/luci-fixes.json &&
+        lua /usr/libexec/terry-luci-fixes --check
+}
 oaf_traffic() {
     # Simulated samples exercise production logic without touching live state or requiring a peer.
     lua - <<'LUA'
@@ -217,6 +222,7 @@ check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
 check official-stable-apk official_feeds
 check oaf-version-locks oaf_pins
+check luci-apk-repairs luci_repairs
 check oaf-live-rates oaf_rates
 check oaf-wan-accounting oaf_traffic
 check oaf-device-names oaf_names

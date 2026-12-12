@@ -1,0 +1,159 @@
+-- Only operate on these package-owned files. Never source a package script.
+local nx = require "nixio"
+local fs = nx.fs
+local check = arg[1] == "--check"
+local verified = true
+local function report(s) if check then print(s) end end
+local function read(path)
+	local f = assert(io.open(path, "rb"))
+	local text = f:read("*a")
+	f:close()
+	return assert(text)
+end
+
+local rules = assert(require("luci.jsonc").parse(read("/usr/share/terry-oaf/luci-fixes.json")))
+local function hash(path)
+	-- All paths are constants below, not supplied by APK or the repair plan.
+	local p = assert(io.popen("/usr/bin/sha256sum " .. path))
+	local line = p:read("*l")
+	p:close()
+	return assert(line and line:match("^([a-f0-9]+) "))
+end
+
+local function replace(text, old, new, optional)
+	local a, b = text:find(old, 1, true)
+	if not a and optional then return text end
+	assert(a and not text:find(old, b+1, true), "unexpected or ambiguous patch context")
+	return text:sub(1,a-1) .. new .. text:sub(b+1)
+end
+
+local function oaf(path, spec)
+	local old = hash(path)
+	local expected = spec.hashes[old]
+	if not expected then
+		for _, fixed in pairs(spec.hashes) do
+			if fixed == old then return end
+		end
+		error("unrecognized OAF file, keeping installed version: " .. path)
+	end
+	local text = read(path)
+	for _, edit in ipairs(spec.optional) do text = replace(text, edit[1], edit[2], true) end
+	for _, edit in ipairs(spec.edits) do text = replace(text, edit[1], edit[2]) end
+	return text, expected
+end
+
+local function probe(path)
+	local p = assert(io.popen("/usr/bin/ucode /usr/share/terry-oaf/bark-check.uc " .. path))
+	local status = p:read("*a")
+	p:close()
+	return status
+end
+
+local function bark(path, spec)
+	local text = read(path)
+	local pos = text:find(spec.bad, 1, true)
+	local result = probe(path)
+	if result == "ok" then report("PushBot Bark URL tests passed"); return end
+	assert(pos and result == "broken", "unverified Bark validator, left unchanged")
+	local guard = text:find(spec.guard, 1, true)
+	assert(guard and guard < pos and not text:find(spec.guard, guard+1, true), "unknown Bark validator")
+	return replace(text, spec.bad, spec.good)
+end
+
+local function stage(file)
+	local fd = assert(nx.open(file.tmp, nx.open_flags("creat","excl","wronly"), 420))
+	file.created = true
+	local n = fd:write(file.text)
+	assert(fd:close() and n == #file.text, "short write")
+	assert(fs.chmod(file.tmp, 420))
+	if file.expected then
+		assert(hash(file.tmp) == file.expected, "unexpected patched hash")
+	else
+		assert(probe(file.tmp) == "ok", "patched Bark URL test failed")
+	end
+end
+
+local function has(text, ...)
+	for _, key in ipairs({...}) do if not text:find(key, 1, true) then return false end end
+	return true
+end
+
+-- Recognise the actual integration points, including an upstream implementation
+-- with its own namespace. Never infer that an arbitrary new layout is fixed.
+local function integrated(paths)
+	local d, u, view, users = read(paths[1]), read(paths[2]), read(paths[3]), read(paths[4])
+	local features = {
+		rates = has(d, ".dashboard(resp_obj.data)", ".active(resp_obj.data, limit)")
+			and has(view, 'id="line-wan"', "function fetchActiveUsers()"),
+		history = has(d, ".hourly(resp_obj.data)", ".history(resp_obj.data)")
+			and has(view, "flow.wan_bytes", "function renderWanTraffic("),
+		names = has(d, ".names(resp_obj.data.users)") and has(u, ".names({resp_obj.data})"),
+		clients = has(u, ".users(resp_obj.data.list)") and has(users, "getAllUsersData(cur_page)", "2000")
+	}
+	local complete = true
+	for name, found in pairs(features) do
+		report("OAF " .. name .. (found and " code detected" or " not confirmed"))
+		if not found then complete = false end
+	end
+	if complete then
+		local dir = "/usr/lib/lua/luci/"
+		local prefix = has(d, "luci.model.oaf.rates") and "model/oaf/" or "terry_oaf_"
+		return fs.stat(dir .. prefix .. "rates.lua") and fs.stat(dir .. prefix .. "traffic.lua")
+	end
+end
+
+local function apply(label, paths, transform)
+	local pending = {}
+	local ok, err = pcall(function()
+		for _, path in ipairs(paths) do
+			local st = fs.lstat(path)
+			if not st then
+				if check then verified = false; report(label .. " file missing: " .. path) end
+				return
+			end
+			assert(st.type == "reg" and st.uid == 0 and st.gid == 0, "unexpected owner or file type")
+		end
+		if transform == oaf and integrated(paths) then return end
+		for _, path in ipairs(paths) do
+			local text, expected = transform(path, assert(rules[path:match("[^/]+$")]))
+			if text then
+				table.insert(pending, {path=path, text=text, expected=expected,
+					tmp=path..".terry-new", backup=path..".terry-before"})
+			end
+		end
+		if check then
+			if #pending > 0 or transform == oaf then verified = false end
+			report(label .. " pending files: " .. #pending)
+			return
+		end
+		-- Validate every output before touching a single installed file.
+		for _, file in ipairs(pending) do stage(file) end
+		for _, file in ipairs(pending) do
+			assert(fs.link(file.path, file.backup))
+			file.linked = true
+		end
+		for _, file in ipairs(pending) do
+			assert(fs.rename(file.tmp, file.path))
+			file.done = true
+		end
+		if #pending > 0 then print(label .. " applied (" .. #pending .. " files)") end
+	end)
+	for _, file in ipairs(pending) do
+		if not ok and file.done then
+			if not fs.rename(file.backup, file.path) then print("rollback needed: "..file.backup) end
+		elseif file.linked then
+			fs.unlink(file.backup)
+		end
+		if file.created and not file.done then fs.unlink(file.tmp) end
+	end
+	if not ok then verified = false; print(label .. " skipped: " .. tostring(err)) end
+end
+
+apply("PushBot Bark", {"/usr/share/ucode/luci/controller/pushbot.uc"}, bark)
+apply("OAF", {
+	"/usr/lib/lua/luci/controller/oaf_dashboard.lua",
+	"/usr/lib/lua/luci/controller/oaf_user.lua",
+	"/usr/lib/lua/luci/view/oaf/dashboard.htm",
+	"/usr/lib/lua/luci/view/oaf/user_status.htm"
+}, oaf)
+if check and not verified then os.exit(1) end

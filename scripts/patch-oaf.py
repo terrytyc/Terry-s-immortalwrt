@@ -41,7 +41,9 @@ def patch_dashboard(text):
     text = change(text, "            <!--\n" + title, title)
     history = '            <div class="card full" id="history-traffic-card">'
     text = change(text, "            -->\n" + history, history)
-    text = change(text, "return displayName + '<br/>' +", "return escapeHtml(displayName) + '<br/>' +")
+    # Newer upstream builds already render this name as a text node.
+    if ".addClass('traffic-rank-name').attr('title', rawName).text(rawName)" not in text:
+        text = change(text, "return displayName + '<br/>' +", "return escapeHtml(displayName) + '<br/>' +")
     # Keep reports on the original cadence. Active clients must update even
     # when the application/host animation blocks the historical charts.
     start = """        new XHR().get('<%=url("admin/services/oaf/api/dashboard/get_active_users")%>?count=8'"""
@@ -172,12 +174,18 @@ def hook(text, name, call, module=MARK):
     return text[:start] + body + text[end:]
 
 
-def patch(root):
+def patch(root, install_hook=False):
     dashboard = root / (VIEWS + "dashboard.htm")
     users = root / (VIEWS + "user_status.htm")
     ctrl = root / (CONTROLLERS + "oaf_dashboard.lua")
     user = root / (CONTROLLERS + "oaf_user.lua")
     data = {path: path.read_text(encoding="utf-8") for path in (dashboard, users, ctrl, user)}
+    original = data.copy()
+    if install_hook:
+        from luci_fixes import prepare, upstream_ready
+        if upstream_ready(root, data[ctrl], data[user], data[dashboard], data[users]):
+            prepare(root, {}, {})
+            return
     markers = [MARK in data[ctrl], MARK in data[user], "function fetchActiveUsers()" in data[dashboard],
                "toFixed(2) + ' KB/s'" in data[users]]
     base = all(markers) and data[ctrl].count(MARK) == 3 and data[user].count(MARK) == 2
@@ -196,6 +204,8 @@ def patch(root):
     data[dashboard] = patch_traffic(data[dashboard])
     data[ctrl] = hook(data[ctrl], "get_global_traffic_stats", "hourly(resp_obj.data)", TRAFFIC)
     data[ctrl] = hook(data[ctrl], "get_history_traffic_stats", "history(resp_obj.data)", TRAFFIC)
+    if install_hook:
+        prepare(root, original, data)
     for path, payload in data.items():
         path.write_text(payload, encoding="utf-8", newline="\n")
 
@@ -203,4 +213,6 @@ def patch(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    patch(parser.parse_args().root)
+    parser.add_argument("--install-hook", action="store_true")
+    args = parser.parse_args()
+    patch(args.root, args.install_hook)

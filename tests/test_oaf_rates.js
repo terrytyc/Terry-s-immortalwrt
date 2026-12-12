@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const root = process.argv[2];
-assert.ok(root, 'Usage: node test_oaf_traffic.js <root>');
+assert.ok(root, 'Usage: node test_oaf_rates.js <root>');
 const read = file => fs.readFileSync(path.join(root, 'usr/lib/lua/luci', file), 'utf8');
 const dashboard = read('view/oaf/dashboard.htm');
 const users = read('view/oaf/user_status.htm');
@@ -27,7 +27,7 @@ for (const page of [dashboard, users]) {
 	assert.deepEqual(Array.from(rates), ['2.90 MB/s', '1.25 KB/s', '0 B/s']);
 }
 for (const name of ['oaf_dashboard', 'oaf_user'])
-	assert.match(read('controller/' + name + '.lua'), /require\s*\(?\s*['"]luci\.terry_oaf_rates['"]/);
+	assert.match(read('controller/' + name + '.lua'), /require\s*\(?\s*['"]luci\.(?:terry_oaf_rates|model\.oaf\.rates)['"]/);
 assert.match(read('controller/oaf_user.lua'), /\.names\(\{resp_obj\.data\}\)/);
 assert.match(read('controller/oaf_dashboard.lua'), /\.names\(resp_obj\.data\.users\)/);
 assert.match(users, /list_display_name = nickname \|\| hostname/);
@@ -57,6 +57,9 @@ assert.match(source(dashboard, 'updateDashboardData'), /\bupdateTodayTraffic\(/)
 // Keep exact byte values visible at the formatting boundary, before UI rounding.
 const text = {};
 const ui = {
+	wanFlow: null, nativeHistoryRequested: false, trafficHistory: null,
+	currentTrafficStatsType: 'today', renderWanTraffic() {}, fetchHistoryTrafficData() {},
+	_Today: 'Today',
 	$: id => ({ text(value) { text[id] = value; return this; } }),
 	formatTraffic: bytes => bytes + ' B', _TodayTraffic: 'Today', _Upstream: 'Up', _Downstream: 'Down', _Total: 'Total',
 	userTrafficUpColor: '', userTrafficDownColor: '', axisLabelColor: '', splitLineDashedColor: '',

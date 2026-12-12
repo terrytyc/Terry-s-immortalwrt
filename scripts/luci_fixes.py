@@ -1,0 +1,106 @@
+"""Build the offline APK repair plan from the exact LuCI files being shipped."""
+
+import difflib
+import hashlib
+import json
+from pathlib import Path
+
+
+PUSHBOT = "usr/share/ucode/luci/controller/pushbot.uc"
+RULES = "usr/share/terry-oaf/luci-fixes.json"
+HOOK = "lib/apk/commit_hooks.d/95-terry-luci"
+HELPER = "usr/libexec/terry-luci-fixes"
+BAD = r"let parsed = type(server) == 'string' && match(server, /^(https?):\/\/([^\/@%\s?#]+)(\/[^?#]*)?$/);"
+GOOD = BAD.replace(r"\s", "[:space:]")
+GUARD = "function validate_bark_settings(data, previous, secrets) {"
+
+# The two OAF releases share controllers. Only these HTML templates differ.
+# Full input AND output hashes keep a compatible upgrade's unrelated edits.
+# v7.0.2 (LuCI r2) and master 282ea05 (LuCI r3).
+VIEWS = {
+    "dashboard.htm": {
+        "53c6e595f6b020c50a91d7b769c55ea53ef20056eae3364a1a2742650f1fad4f":
+            "ff7401cb7e49a096f0f09d8efad59b16d33f1a9341747ad0e418b619eac25e79",
+        "e533704bbd0cef7597c5bab9c4d76822e33b44ddcbbca7fdaec7709da9d5f557":
+            "06e4707967319498086c0284e159dc3a182833944734b5e993c7bcb7b21925d5",
+    },
+    "user_status.htm": {
+        "42b1754eb97ff4ae6d8252a83ff8b5783560f0024b2888bf9ba8366559a191d0":
+            "a938f0247928f21ce214224ffc42faf7b8bc0e24ed6d5013c235254b4e8f195e",
+        "268bbe2bb9d21d93b3d69580b6113b9b31c15108c67ddc311b15d72e9898bf43":
+            "9503441f21d805c236fb6f1c0f6522b95295894f9e2e6fedf5b2b9980ca17e25",
+    },
+}
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def edits(before, after):
+    # Five lines of context disambiguate the otherwise identical chart series.
+    src, dst = before.splitlines(True), after.splitlines(True)
+    matcher = difflib.SequenceMatcher(None, src, dst, autojunk=False)
+    result = []
+    for group in matcher.get_grouped_opcodes(5):
+        old = "".join(src[group[0][1]:group[-1][2]])
+        new = "".join(dst[group[0][3]:group[-1][4]])
+        if not old or before.count(old) != 1:
+            raise ValueError("Ambiguous LuCI patch context")
+        result.append([old, new])
+        before = before.replace(old, new)
+    if before != after:
+        raise ValueError("Incomplete LuCI repair plan")
+    return result
+
+
+def plan(name, before, after):
+    hashes = {**VIEWS.get(name, {}), digest(before): digest(after)}
+    # Upstream r3 replaced this tooltip with a jQuery text node. Keep the r2
+    # escape as a separate, optional step in either direction.
+    optional = []
+    if name == "dashboard.htm":
+        a = "return displayName + '<br/>' +"
+        b = "return escapeHtml(displayName) + '<br/>' +"
+        optional = [[a, b]]
+        before = before.replace(a, b)
+    return {"hashes": hashes, "optional": optional, "edits": edits(before, after)}
+
+
+def fix_bark(text):
+    if BAD not in text:
+        return text
+    if text.count(BAD) != 1 or text.count(GUARD) != 1 or text.index(GUARD) > text.index(BAD):
+        raise ValueError("Unexpected PushBot Bark validator")
+    return text.replace(BAD, GOOD)
+
+
+def upstream_ready(root, dashboard, clients, view, users):
+    """Recognise a native implementation by its code, never by package version."""
+    modules = root / "usr/lib/lua/luci/model/oaf"
+    return (all((modules / name).is_file() for name in ("rates.lua", "traffic.lua"))
+            and all(s in dashboard for s in ("luci.model.oaf.rates", ".dashboard(resp_obj.data)",
+                    ".active(resp_obj.data, limit)", ".names(resp_obj.data.users)",
+                    ".hourly(resp_obj.data)", ".history(resp_obj.data)"))
+            and all(s in clients for s in (".names({resp_obj.data})", ".users(resp_obj.data.list)"))
+            and all(s in view for s in ("flow.wan_bytes", "function renderWanTraffic(", "function fetchActiveUsers()"))
+            and "getAllUsersData(cur_page)" in users and "2000" in users)
+
+
+def prepare(root, originals, patched):
+    specs = {p.name: plan(p.name, text, patched[p]) for p, text in originals.items()}
+    bot = root / PUSHBOT
+    old = bot.read_text(encoding="utf-8")
+    fixed = fix_bark(old)
+    if fixed != old:
+        bot.write_text(fixed, encoding="utf-8", newline="\n")
+    specs["pushbot.uc"] = {"guard": GUARD, "bad": BAD, "good": GOOD}
+    path = root / RULES
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(specs, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8", newline="\n")
+    # Install after package/install, including builds that reused package archives.
+    for name, mode in ((HELPER, 0o644), ("usr/share/terry-oaf/bark-check.uc", 0o644), (HOOK, 0o755)):
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((Path(__file__).resolve().parents[1] / "files" / name).read_bytes())
+        target.chmod(mode)

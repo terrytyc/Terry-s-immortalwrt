@@ -70,6 +70,7 @@ loop=$(sudo losetup --read-only --find --show --offset "$offset" --sizelimit "$l
 sudo e2fsck -fn "$loop"
 # Check the delivered files even when compiled packages came from a checkpoint.
 for file in www/luci-static/resources/view/status/terry-onliner.js \
+    lib/apk/commit_hooks.d/95-terry-luci usr/libexec/terry-luci-fixes usr/share/terry-oaf/bark-check.uc \
     etc/init.d/terry_oaf_rates usr/libexec/terry-oaf-rates \
     usr/lib/lua/luci/terry_oaf_rates.lua usr/lib/lua/luci/terry_oaf_traffic.lua \
     usr/share/terry-oaf/rates.nft; do
