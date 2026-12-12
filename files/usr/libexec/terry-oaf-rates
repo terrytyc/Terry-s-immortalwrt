@@ -1,0 +1,118 @@
+-- 2-second totals for the two LuCI views. No packet verdicts, flash writes or UCI changes.
+local json = require "luci.jsonc"
+local nixio = require "nixio"
+local bus = assert(require("ubus").connect())
+-- libubus installs a uloop signal handler. This sampler sleeps outside uloop.
+nixio.signal(nixio.const.SIGTERM, "default")
+local path = "/var/run/terry-oaf-rates"
+local history, previous = {}, {}
+local gateway, generation
+
+local function read(file)
+	local f = io.open(file)
+	if not f then return nil end
+	local value = f:read("*l")
+	f:close()
+	return value
+end
+
+local function uptime()
+	return tonumber(read("/proc/uptime"):match("^[%d.]+"))
+end
+
+local function lan_counters()
+	local mac = read("/sys/class/net/br-lan/address")
+	if not mac or #mac ~= 17 or not mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") then return end
+	if mac ~= gateway then
+		-- Replace only our dedicated counter table in one netlink transaction.
+		if os.execute("/usr/sbin/nft -D gateway=" .. mac .. " -f /usr/share/terry-oaf/rates.nft") ~= 0 then
+			return
+		end
+		gateway = mac
+	end
+	local p = io.popen("/usr/sbin/nft -j list table bridge terry_oaf 2>/dev/null")
+	if not p then return end
+	local raw = p:read("*a")
+	p:close()
+	local obj = json.parse(raw)
+	if not obj or not obj.nftables then gateway = nil; return end
+	local counts, handle, found = {}, nil, 0
+	for _, entry in ipairs(obj.nftables) do
+		if entry.table then handle = entry.table.handle end
+		local s = entry.set
+		if s and (s.name == "upload" or s.name == "download") then
+			found = found + 1
+			for _, e in ipairs(s.elem or {}) do
+				local elem = e.elem
+				if elem and elem.counter and elem.val then
+					local id = elem.val:lower()
+					local pair = counts[id] or {}
+					pair[s.name] = elem.counter.bytes
+					counts[id] = pair
+				end
+			end
+		end
+	end
+	if found ~= 2 or not handle then gateway = nil; return end
+	return counts, handle
+end
+
+local function wan_counters()
+	local status = bus:call("network.interface.wan", "status", {}) or {}
+	local name = status.l3_device
+	if not status.up or not name or not name:match("^[%w._-]+$") then return end
+	local prefix = "/sys/class/net/" .. name .. "/"
+	local idx = read(prefix .. "ifindex")
+	local tx = tonumber(read(prefix .. "statistics/tx_bytes"))
+	local rx = tonumber(read(prefix .. "statistics/rx_bytes"))
+	if idx and tx and rx then return {name=name, idx=idx, upload=tx, download=rx} end
+end
+
+local function rate(cur, prev, elapsed)
+	return math.max(0, math.floor(((cur or 0) - (prev or 0)) / elapsed + 0.5))
+end
+
+local function measure()
+	local now = uptime()
+	local wan = wan_counters()
+	local lan, handle = lan_counters()
+	local dt = now - (previous.time or now)
+	local valid = dt > 0 and dt < 6
+	local sample = {time=now}
+	if valid and wan and previous.wan and previous.wan.idx == wan.idx then
+		history[#history+1] = {
+			up=rate(wan.upload, previous.wan.upload, dt),
+			down=rate(wan.download, previous.wan.download, dt)
+		}
+		if #history > 60 then table.remove(history, 1) end
+		sample.interface_traffic = {interface=wan.name, traffic=history}
+	else
+		history = {}
+	end
+	if valid and lan and previous.lan and handle == generation then
+		local users = {}
+		for id, cur in pairs(lan) do
+			local old = previous.lan[id] or {}
+			users[id] = {
+				up=rate(cur.upload, old.upload, dt),
+				down=rate(cur.download, old.download, dt)
+			}
+		end
+		sample.users = users
+	end
+	generation = handle
+	previous = {time=now, lan=lan, wan=wan}
+	local out = assert(io.open(path .. ".new", "w"))
+	assert(out:write(json.stringify(sample)))
+	assert(out:close())
+	assert(os.rename(path .. ".new", path .. ".json"))
+end
+
+nixio.umask("077")
+while true do
+	local start = uptime()
+	measure()
+	local delay = math.max(0.1, 2 - (uptime() - start))
+	local sec = math.floor(delay)
+	nixio.nanosleep(sec, math.floor((delay - sec) * 1e9))
+end

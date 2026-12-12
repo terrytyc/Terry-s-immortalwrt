@@ -68,6 +68,39 @@ oaf_pins() {
         END { if (count != 4) exit 1 }
     ' /lib/apk/db/installed /etc/apk/world
 }
+oaf_rates() {
+    # The isolated guest has no PPPoE peer. Only require LAN counters and a fresh sample.
+    /etc/init.d/terry_oaf_rates enabled || return 1
+    local i
+    for i in $(seq 1 15); do
+        if nft list table bridge terry_oaf >/dev/null 2>&1 &&
+            lua -e 'assert(require("luci.terry_oaf_rates").users({}))' 2>/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+oaf_names() {
+    lua - <<'LUA'
+local rates = require "luci.terry_oaf_rates"
+local util = require "luci.util"
+function util.ubus(object)
+    if object == "uci" then
+        return {values={{mac={"02:00:00:00:00:01", "02-00-00-00-00-02"},name="NAS"}}}
+    end
+    return {dhcp_leases={
+        {macaddr="02:00:00:00:00:03",hostname="active",expires=5},
+        {macaddr="02:00:00:00:00:04",hostname="expired",expires=0}
+    }}
+end
+local users = {{mac="02:00:00:00:00:01",nickname="Home"}, {mac="02:00:00:00:00:02"},
+               {mac="02:00:00:00:00:03",hostname="*"}, {mac="02:00:00:00:00:04"}}
+rates.names(users)
+assert(users[1].nickname=="Home" and users[1].hostname=="NAS" and users[2].hostname=="NAS")
+assert(users[3].hostname=="active" and users[4].hostname=="未命名 · 000004")
+LUA
+}
 wireguard_idle() {
     local interfaces network rules
     interfaces=$(wg show interfaces) || return 1
@@ -129,7 +162,13 @@ luci_empty_login() {
     [ "$code" = 200 ] || return 1
     code=$(luci_request -b "$jar" -o /tmp/terry-onliner-view -w '%{http_code}' \
         "${url%/admin/status/overview}/admin/status/onliner") || return 1
-    [ "$code" = 200 ] && grep -Fq 'terry-onliner' /tmp/terry-onliner-view
+    [ "$code" = 200 ] && grep -Fq 'terry-onliner' /tmp/terry-onliner-view || return 1
+    code=$(luci_request -b "$jar" -o /tmp/terry-oaf-view -w '%{http_code}' \
+        "${url%/admin/status/overview}/admin/services/oaf/dashboard") || return 1
+    [ "$code" = 200 ] && grep -Fq 'function fetchActiveUsers()' /tmp/terry-oaf-view || return 1
+    code=$(luci_request -b "$jar" -o /tmp/terry-oaf-view -w '%{http_code}' \
+        "${url%/admin/status/overview}/admin/services/oaf/users/list") || return 1
+    [ "$code" = 200 ] && grep -Fq "toFixed(2) + ' MB/s'" /tmp/terry-oaf-view
 }
 # netifd, the firewall and dnsmasq start asynchronously after UCI defaults have run.
 printf '\nTERRY_CHECK service-startup\n'
@@ -141,6 +180,8 @@ check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
 check official-stable-apk official_feeds
 check oaf-version-locks oaf_pins
+check oaf-live-rates oaf_rates
+check oaf-device-names oaf_names
 check onliner-view test -s /www/luci-static/resources/view/status/terry-onliner.js
 check onliner-reservations test -s /www/luci-static/resources/tools/terryhosts.js
 check onliner-acl test -s /usr/share/rpcd/acl.d/terry-onliner.json
@@ -229,7 +270,7 @@ if ! luci_empty_login >/dev/null 2>&1; then
     sleep 2
     check luci-empty-login luci_empty_login
 fi
-rm -f /tmp/terry-luci-cookies /tmp/terry-onliner-view
+rm -f /tmp/terry-luci-cookies /tmp/terry-onliner-view /tmp/terry-oaf-view
 check tmpfs awk '$2=="/tmp" && $3=="tmpfs" {found=1} END {exit !found}' /proc/mounts
 printf '\nTERRY_DONE %s\n' "$failed"
 exit "$failed"
