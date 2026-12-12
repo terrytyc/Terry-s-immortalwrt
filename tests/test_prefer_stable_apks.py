@@ -133,7 +133,7 @@ class Policy(unittest.TestCase):
 class PassWall(unittest.TestCase):
     def test_signed_release_is_scoped_to_selected_packages_and_uses_both_version_floors(self):
         self.assertEqual(set(stable.PASSWALL), {"luci-app-passwall", "dns2socks", "ipt2socks", "simple-obfs-client",
-                         "shadowsocks-rust-sslocal", "shadowsocks-rust-ssserver", "sing-box", "v2ray-plugin"})
+                         "shadowsocks-rust-sslocal", "sing-box", "v2ray-plugin"})
         name = "ipt2socks"
         old = pkg(name, "1.1.4-r2")
         new = dict(old, version="1.1.4-r10", origin="feeds/passwall_packages/" + name, depends=["libc", "libpthread"])
@@ -173,6 +173,18 @@ class PassWall(unittest.TestCase):
             verify.side_effect = subprocess.CalledProcessError(1, "apk verify")
             with self.assertRaises(subprocess.CalledProcessError):
                 select()
+
+    def test_passwall_fallback_cannot_restore_disabled_helpers(self):
+        local = pkg("luci-app-passwall", "1", "noarch", depends=["libc", "shadowsocks-rust-sslocal"])
+        selected = set(local["depends"]) | {"dnsmasq-full"}
+        allowed = dict(local, depends=local["depends"] + ["dnsmasq-full"])
+        self.assertEqual(stable.compatible(local, allowed, selected), "")
+        for helper in ("haproxy", "smartdns", "shadowsocks-rust-ssserver"):
+            candidate = dict(local, depends=local["depends"] + [helper])
+            with self.subTest(helper=helper):
+                self.assertIn("unselected", stable.compatible(local, candidate, selected))
+                with self.assertRaisesRegex(ValueError, "dependencies"):
+                    stable.check_passwall(local, {"info": candidate}, selected)
 
     def test_only_selected_dependency_changes_and_matching_recipes_and_entry_points(self):
         old = pkg("luci-app-passwall", "1", "noarch", depends=["libc", "smartdns"])

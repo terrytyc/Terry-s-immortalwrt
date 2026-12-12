@@ -23,7 +23,6 @@ PASSWALL = {
     "dns2socks": ("dns2socks", "usr/bin/dns2socks"),
     "ipt2socks": ("ipt2socks", "usr/bin/ipt2socks"),
     "shadowsocks-rust-sslocal": ("shadowsocks-rust", "usr/bin/sslocal"),
-    "shadowsocks-rust-ssserver": ("shadowsocks-rust", "usr/bin/ssserver"),
     "simple-obfs-client": ("simple-obfs", "usr/bin/obfs-local"),
     "sing-box": ("sing-box", "usr/bin/sing-box"),
     "v2ray-plugin": ("v2ray-plugin", "usr/bin/v2ray-plugin"),
@@ -193,6 +192,9 @@ def compatible(local, candidate, selected, standalone=False):
     if local["version"] != candidate["version"] and not (ui or standalone):
         return "different native or system package version"
     previous, proposed = set(local.get("depends", ())), set(candidate.get("depends", ()))
+    # The distribution's prebuilt UI can add helpers disabled in the local PassWall recipe.
+    if name == "luci-app-passwall" and not (proposed - previous).issubset(selected):
+        return "PassWall would add unselected dependencies"
     # Removed simple dependencies must still be selected by the image. Added constraints are checked by apk's solver.
     if previous != proposed and (not ui or not (previous - proposed).issubset(selected)):
         return "different runtime dependencies or ABI"

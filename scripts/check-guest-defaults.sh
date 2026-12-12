@@ -148,6 +148,10 @@ check onliner-no-legacy-controller test ! -e /usr/lib/lua/luci/controller/online
 check nlbwmon-aliases grep -Fq 'terryhosts.reservations()' /www/luci-static/resources/view/nlbw/display.js
 check package-manager-call test -x /usr/libexec/package-manager-call
 check package-manager-plan grep -Fq 'list-upgradable)' /usr/libexec/package-manager-call
+for tool in ethtool ss tcpdump drill htop fstrim sslocal; do
+    check "tool-$tool" command -v "$tool"
+done
+check ethtool-driver ethtool -i eth0
 check gpt-once test ! -e /etc/uci-defaults/98-terry-gpt
 if [ "$ports" = 4 ]; then
     check gpt-expanded test -e /root/gpt-before-first-boot/verified

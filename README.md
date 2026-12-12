@@ -20,7 +20,11 @@
 
 OpenAppFilter 随固件更新。组装镜像时，流程将 [destan19/OpenAppFilter](https://github.com/destan19/OpenAppFilter) 的 `appfilter`、`kmod-oaf`、`luci-app-oaf` 和中文翻译包按本次实际版本锁入 `/etc/apk/world`，避免日常 `apk upgrade` 用官方源中按日期编号的旧版覆盖。首次启动测试会逐一核对版本锁。
 
-每次组装镜像时，流程按固件主次版本和 x86_64 架构读取 [PassWall 稳定发布源](https://sourceforge.net/projects/openwrt-passwall-build/files/releases/)，即使复用编译缓存也会重新比对。优先使用项目发布的 `luci-app-passwall`、`sing-box`、`v2ray-plugin`、`shadowsocks-rust-sslocal`、`shadowsocks-rust-ssserver`、`simple-obfs-client`、`ipt2socks` 和 `dns2socks`。项目版本低于现有候选时保留较新版本。校验签名索引、包内容、接口和依赖失败会中止组装。
+每次组装镜像时，流程按固件主次版本和 x86_64 架构读取 [PassWall 稳定发布源](https://sourceforge.net/projects/openwrt-passwall-build/files/releases/)，即使复用编译缓存也会重新比对。优先使用项目发布的 `luci-app-passwall`、`sing-box`、`v2ray-plugin`、`shadowsocks-rust-sslocal`、`simple-obfs-client`、`ipt2socks` 和 `dns2socks`。项目版本低于现有候选时保留较新版本。校验签名索引、包内容、接口和依赖失败会中止组装。
+
+PassWall 默认保留 Shadowsocks 客户端，关闭 SmartDNS、HAProxy 和 Shadowsocks 服务端的编译选项。构建时同时检查最终镜像的包清单，避免预编译包通过依赖重新引入这些组件。
+
+网络诊断使用 `ethtool-full`、`ss`、`tcpdump` 和 `drill`。可用 `htop` 查看进程和 CPU 负载。固件提供 `fstrim` 命令，默认不自动执行 TRIM，也不添加定时任务。
 
 ## LuCI 页面
 

@@ -104,6 +104,7 @@ runs:
           cat "$RUNNER_TEMP/intel-ucode/version.txt"
           printf '\nSelected package versions:\n'
           awk '$1 ~ /^(apk-openssl|dnsmasq-full|adguardhome|luci-app-adguardhome|luci-app-passwall|luci-app-oaf|luci-app-pushbot|sing-box|xray-core|kmod-wireguard|wireguard-tools|luci-proto-wireguard)$/ ||
+               $1 ~ /^(ethtool-full|ss|tcpdump|drill|htop|fstrim|shadowsocks-rust-sslocal)$/ ||
                $1 ~ /^(i915-firmware-(guc|huc)|kmod-(i2c-i801|itco-wdt|tcp-bbr|sched|sched-cake|ifb))$/ { print }' "${manifests[0]}"
           printf '```\n'
         } >> "$GITHUB_STEP_SUMMARY"

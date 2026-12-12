@@ -27,9 +27,13 @@ from pathlib import Path
 
 disk, manifest, config = map(Path, sys.argv[1:])
 installed = {line.split(" - ", 1)[0] for line in manifest.read_text().splitlines() if " - " in line}
-selected = set(re.findall(r"^CONFIG_PACKAGE_(.+)=y$", config.read_text(), re.M))
+seed = config.read_text()
+selected = set(re.findall(r"^CONFIG_PACKAGE_(.+)=y$", seed, re.M))
+excluded = set(re.findall(r"^# CONFIG_PACKAGE_(.+) is not set$", seed, re.M))
 if not selected or selected - installed:
     sys.exit("Missing selected packages: " + ", ".join(sorted(selected - installed)))
+if excluded & installed:
+    sys.exit("Excluded packages found in the image: " + ", ".join(sorted(excluded & installed)))
 with disk.open("rb") as f:
     f.seek(512)
     header = bytearray(f.read(512))
