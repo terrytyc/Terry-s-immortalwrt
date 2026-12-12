@@ -10,6 +10,40 @@ const lower = upper.toLowerCase();
 const other = 'cc:dd:ee:12:34:56';
 const fixed = '12:34:56:aa:bb:cc';
 
+function testNeighborStatus(merge) {
+	const lastSeen = new Map();
+	const snapshot = (now, ...states) => merge(states.map((state, i) => ({
+		lladdr: i ? lower : upper, dev: 'br-lan', dst: '192.168.1.' + (6 + i), state: [state]
+	})), new Map(), [], lastSeen, now).map(row => row.status);
+
+	for (const state of ['STALE', 'DELAY', 'PERMANENT'])
+		assert.deepEqual(snapshot(0, state), ['空闲']);
+	assert.deepEqual(snapshot(0, 'PROBE'), ['探测中']);
+	for (const states of [['PROBE', 'STALE'], ['STALE', 'PROBE']])
+		assert.deepEqual(snapshot(0, ...states), ['探测中']);
+
+	assert.deepEqual(snapshot(0, 'PROBE', 'REACHABLE'), ['在线']);
+	assert.equal(lastSeen.get(lower), 0);
+	assert.deepEqual(snapshot(60000, 'STALE'), ['在线']);
+	assert.deepEqual(snapshot(120000, 'PROBE'), ['在线']);
+	assert.deepEqual(snapshot(120001, 'PROBE'), ['探测中']);
+	assert.deepEqual(snapshot(120002, 'DELAY'), ['空闲']);
+
+	assert.deepEqual(snapshot(130000, 'REACHABLE'), ['在线']);
+	assert.equal(lastSeen.get(lower), 130000);
+	assert.deepEqual(snapshot(240000, 'REACHABLE', 'PROBE'), ['在线']);
+	assert.deepEqual(snapshot(360000, 'DELAY'), ['在线']);
+	assert.deepEqual(snapshot(360001, 'STALE'), ['空闲']);
+
+	let now = 370000;
+	for (const invalid of [[], ['FAILED'], ['INCOMPLETE']]) {
+		assert.deepEqual(snapshot(now++, 'REACHABLE'), ['在线']);
+		assert.deepEqual(snapshot(now++, ...invalid), []);
+		assert.equal(lastSeen.size, 0);
+		assert.deepEqual(snapshot(now++, 'STALE'), ['空闲']);
+	}
+}
+
 async function run() {
 	const fixture = process.argv.includes('--live') ? JSON.parse(fs.readFileSync(0, 'utf8')) : {
 		hosts: {
@@ -51,9 +85,9 @@ async function run() {
 		assert.equal(leaseText({ leased: true, expires: false }), '永久');
 		assert.equal(leaseText({ leased: true, expires: 86401 }), '1 天 00:00:01');
 		assert.equal(leaseText({ leased: false }), '—');
-		assert.equal(rows[0].status, '待确认');
+		assert.deepEqual(rows.map(r => r.status), ['空闲', '在线', '空闲']);
 		assert.equal(rows[1].mismatch, true);
-		assert.equal(rows[1].status, '可达');
+		testNeighborStatus(merge);
 		assert.deepEqual(rows[1].ips, ['192.168.1.6', '192.168.1.7']);
 		assert.equal(merge([], aliases, fixture.leases).length, 0);
 		assert.equal(aliases.get(fixed).ip, '192.168.1.4');

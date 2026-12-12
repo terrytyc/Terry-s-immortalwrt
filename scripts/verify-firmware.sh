@@ -68,6 +68,9 @@ python3 "$project/scripts/intel-microcode.py" verify "$microcode" "$work"
 loop=$(sudo losetup --read-only --find --show --offset "$offset" --sizelimit "$length" "$work/disk.img")
 [[ $(sudo blkid -s TYPE -o value "$loop") == ext4 ]]
 sudo e2fsck -fn "$loop"
+# Check the delivered view even when compiled packages came from a checkpoint.
+onliner=www/luci-static/resources/view/status/terry-onliner.js
+sudo debugfs -R "cat /$onliner" "$loop" | cmp - "$project/files/$onliner"
 if [[ -n ${RUNNER_TEMP:-} ]]; then
     # The runner owns the proof file. Only reading the loop device requires sudo.
     # shellcheck disable=SC2024
