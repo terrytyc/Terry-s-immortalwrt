@@ -24,18 +24,18 @@ function testNeighborStatus(merge) {
 
 	assert.deepEqual(snapshot(0, 'PROBE', 'REACHABLE'), ['在线']);
 	assert.equal(lastSeen.get(lower), 0);
-	assert.deepEqual(snapshot(60000, 'STALE'), ['在线']);
-	assert.deepEqual(snapshot(120000, 'PROBE'), ['在线']);
-	assert.deepEqual(snapshot(120001, 'PROBE'), ['探测中']);
-	assert.deepEqual(snapshot(120002, 'DELAY'), ['空闲']);
+	assert.deepEqual(snapshot(125000, 'STALE'), ['在线']);
+	assert.deepEqual(snapshot(300000, 'PROBE'), ['在线']);
+	assert.deepEqual(snapshot(300001, 'PROBE'), ['探测中']);
+	assert.deepEqual(snapshot(300002, 'DELAY'), ['空闲']);
 
-	assert.deepEqual(snapshot(130000, 'REACHABLE'), ['在线']);
-	assert.equal(lastSeen.get(lower), 130000);
-	assert.deepEqual(snapshot(240000, 'REACHABLE', 'PROBE'), ['在线']);
-	assert.deepEqual(snapshot(360000, 'DELAY'), ['在线']);
-	assert.deepEqual(snapshot(360001, 'STALE'), ['空闲']);
+	assert.deepEqual(snapshot(310000, 'REACHABLE'), ['在线']);
+	assert.deepEqual(snapshot(605000, 'REACHABLE', 'PROBE'), ['在线']);
+	assert.equal(lastSeen.get(lower), 605000);
+	assert.deepEqual(snapshot(905000, 'DELAY'), ['在线']);
+	assert.deepEqual(snapshot(905001, 'STALE'), ['空闲']);
 
-	let now = 370000;
+	let now = 910000;
 	for (const invalid of [[], ['FAILED'], ['INCOMPLETE']]) {
 		assert.deepEqual(snapshot(now++, 'REACHABLE'), ['在线']);
 		assert.deepEqual(snapshot(now++, ...invalid), []);

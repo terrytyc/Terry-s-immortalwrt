@@ -9,7 +9,8 @@ const getLeases = rpc.declare({
 	object: 'luci-rpc', method: 'getDHCPLeases', params: [ 'family' ], expect: { dhcp_leases: [] }
 });
 
-const onlineWindowMs = 120 * 1000;
+const onlineMinutes = 5;
+const onlineWindowMs = onlineMinutes * 60 * 1000;
 const statusColors = {
 	'在线': '#16834a',
 	'空闲': '#89919d',
@@ -144,7 +145,7 @@ return view.extend({
 			E('div', { 'class': 'cbi-section' }, [
 				E('p', {}, [query]), table,
 				E('p', { 'class': 'cbi-section-descr' },
-					_('本页最近 120 秒内确认可达的设备显示为「在线」。其余设备在路由器探测时显示为「探测中」，其他时间显示为「空闲」。刷新页面后重新计时。')),
+					_('本页最近 %d 分钟内确认可达的设备显示为「在线」。其余设备在路由器探测时显示为「探测中」，其他时间显示为「空闲」。刷新页面后重新计时。').format(onlineMinutes)),
 				E('p', { 'class': 'cbi-section-descr' },
 					_('名称优先使用 DHCP 静态绑定。永久表示无限租期或永久绑定，横线表示没有租约。'))
 			])
