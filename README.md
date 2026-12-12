@@ -20,6 +20,20 @@
 
 OpenAppFilter 随固件更新。组装镜像时，流程将 [destan19/OpenAppFilter](https://github.com/destan19/OpenAppFilter) 的 `appfilter`、`kmod-oaf`、`luci-app-oaf` 和中文翻译包按本次实际版本锁入 `/etc/apk/world`，避免日常 `apk upgrade` 用官方源中按日期编号的旧版覆盖。首次启动测试会逐一核对版本锁。
 
+每次组装镜像时，流程按固件主次版本和 x86_64 架构读取 [PassWall 稳定发布源](https://sourceforge.net/projects/openwrt-passwall-build/files/releases/)，即使复用编译缓存也会重新比对。优先使用项目发布的 `luci-app-passwall`、`sing-box`、`v2ray-plugin`、`shadowsocks-rust-sslocal`、`shadowsocks-rust-ssserver`、`simple-obfs-client`、`ipt2socks` 和 `dns2socks`。项目版本低于现有候选时保留较新版本。校验签名索引、包内容、接口和依赖失败会中止组装。
+
+## LuCI 页面
+
+- 「状态 → 在线设备」由固件直接提供。每 5 秒读取 `br-lan` 的 IPv4 邻居表，按 MAC 优先使用 DHCP 静态绑定名称，缺少别名时使用租约主机名。列表显示观测到的 IP、绑定地址和剩余租约。永久绑定没有活动租约时也标明「永久」。地址不一致只作提示，页面没有写入权限。
+- 「服务 → 带宽监控」按同一套规则识别静态绑定名称，厂商表在后台加载。读取失败时仍可查看流量。
+- 「系统 → 软件包」的更新列表使用 APK 模拟升级计划，遵守版本锁和仓库标签。构建时同步校验后端执行权限、只读授权和页面逻辑。
+
+## 首次启动磁盘检查
+
+发布前校验保护性 MBR、主 GPT 和分区表校验值，补齐镜像末尾缺失的备用 GPT。写入更大的硬盘后，`98-terry-gpt` 在首次启动时检查系统盘，只处理这套 x86 固件的 500 MiB 启动分区和 8192 MiB 根分区，要求 512 字节逻辑扇区和不超过 2 TiB 的磁盘。
+
+脚本先在稀疏副本上试修，再将原始元数据备份到 `/root/gpt-before-first-boot/` 并核实校验值。仅在分区边界、启动代码及 GUID 保持不变时迁移备用 GPT。发现异常分区或无法识别的盘尾数据会跳过。可用 `logread -e terry-gpt` 查看结果。剩余空间保留未分配。
+
 ## 首次启动网络
 
 新安装时，`eth0` 为 PPPoE WAN。首次启动加载网卡驱动后，系统会把识别到的 `eth1`、`eth2` 及后续编号的网口加入 `br-lan`。管理地址为 `192.168.1.254`，WAN 和 LAN 默认禁用 IPv6。

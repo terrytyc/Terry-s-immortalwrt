@@ -1,0 +1,163 @@
+#!/bin/sh
+# Runs once through uci_apply_defaults, including on an image written to a larger SSD.
+# Never grow partitions or filesystems. Only the known x86 EFI layout is supported.
+say() { logger -t terry-gpt "$*"; }
+die() { logger -p user.err -t terry-gpt "$*"; exit 1; }
+
+repair_image_gpt() (
+    export LC_ALL=C
+    umask 077
+    . /etc/openwrt_release
+    skip_gpt() { say "GPT unchanged: $*"; exit 0; }
+    [ "${DISTRIB_TARGET:-}" = x86/64 ] || skip_gpt "not x86/64."
+    for tool in parted fdisk hexdump readlink cmp sha256sum dd flock gzip tail; do
+        command -v "$tool" >/dev/null 2>&1 || skip_gpt "missing $tool."
+    done
+    mount_device() {
+        awk -v m="$1" '$5==m { if (id && id!=$3) bad=1; id=$3 }
+            END { if (!bad && id) print id }' /proc/self/mountinfo
+    }
+    awk '$5=="/" && / - ext4 / { root++ }
+         $5=="/boot" && / - vfat / { boot++ }
+         END { exit !(root==1 && boot) }' /proc/self/mountinfo || skip_gpt "expected ext4 and vfat mounts."
+    root_id=$(mount_device /)
+    boot_id=$(mount_device /boot)
+    [ -n "$root_id" ] && [ -n "$boot_id" ] || skip_gpt "ambiguous root or boot mount."
+    root=$(readlink -f "/sys/dev/block/$root_id") || skip_gpt "cannot identify root."
+    boot=$(readlink -f "/sys/dev/block/$boot_id") || skip_gpt "cannot identify boot."
+    disk=${root%/*}
+    dev="/dev/${disk##*/}"
+    case "${disk##*/}" in
+        sd[a-z]*|vd[a-z]*|nvme[0-9]*n[0-9]*|mmcblk[0-9]*) ;;
+        *) skip_gpt "unsupported system disk." ;;
+    esac
+    [ "${boot%/*}" = "$disk" ] && [ -b "$dev" ] && [ ! -L "$dev" ] &&
+        [ "$(cat "$root/partition")" = 2 ] && [ "$(cat "$boot/partition")" = 1 ] &&
+        [ "$(cat "$disk/queue/logical_block_size")" = 512 ] && [ "$(cat "$disk/ro")" = 0 ] ||
+        skip_gpt "unsupported disk or partition layout."
+    [ "$(cat "$boot/start")" = 512 ] && [ "$(cat "$boot/size")" = 1024000 ] &&
+        [ "$(cat "$root/start")" = 1024512 ] && [ "$(cat "$root/size")" = 16777216 ] ||
+        skip_gpt "unexpected boot or root bounds."
+    exec 9>/var/lock/terry-gpt.lock
+    flock -n 9 || skip_gpt "another repair is running."
+    sectors=$(cat "$disk/size") || skip_gpt "cannot read disk size."
+    last=$((sectors - 1))
+    start=$(cat "$root/start")
+    length=$(cat "$root/size")
+    old=$((start + length + 32))
+    [ "$old" != "$last" ] || skip_gpt "image already fills the disk."
+    [ "$last" -ge $((old + 33)) ] && [ "$last" -le 4294967295 ] ||
+        skip_gpt "unsupported geometry."
+    work=$(mktemp -d /tmp/terry-gpt.XXXXXX) || skip_gpt "no scratch space."
+    trap 'rm -f "$work"/*; rmdir "$work"' EXIT
+    # Only a single unused-space warning is eligible. Corruption is not a resize.
+    parted -sm "$dev" unit s print >"$work/map" 2>"$work/warn" || skip_gpt "unreadable partition table."
+    if [ ! -s "$work/warn" ]; then skip_gpt "no misplaced GPT reported."; fi
+    [ "$(wc -l < "$work/warn")" = 1 ] && grep -q '^Warning: Not all of the space available to ' "$work/warn" &&
+        awk -F: -v count="$sectors" -v first="$start" -v len="$length" '
+            NR==2 { gpt=($2==count "s" && $6=="gpt") }
+            NR>2 && NF>1 {
+                n++
+                if ($1==128 && $2=="34s" && $3=="511s" && /bios_grub/) bios++
+                if ($1==1 && $2=="512s" && $3==(first-1) "s") boot++
+                if ($1==2 && $2==first "s" && $4==len "s") root++
+            }
+            END { exit !(gpt && n==3 && bios==1 && boot==1 && root==1) }
+        ' "$work/map" || skip_gpt "unexpected GPT warnings or layout."
+    read_sectors() {
+        dd if="$1" of="$2" bs=512 skip="$3" count="$4" 2>/dev/null &&
+            [ "$(wc -c < "$2")" -eq $(($4 * 512)) ]
+    }
+    # Validate both original GPT copies and a pure protective MBR before any write.
+    read_sectors "$dev" "$work/head" 0 512 &&
+        read_sectors "$dev" "$work/old" "$((old-32))" 33 &&
+        read_sectors "$dev" "$work/tail" "$((last-32))" 33 || skip_gpt "short metadata read."
+    number() { hexdump -v -s "$2" -n 4 -e '1/4 "%u"' "$1"; }
+    hex() { hexdump -v -s "$2" -n "$3" -e '1/1 "%02x"' "$1"; }
+    # The last eight bytes of a gzip stream are the IEEE CRC32 (LE) and length.
+    crc() { gzip -c < "$1" | tail -c 8 | hexdump -n 4 -e '1/1 "%02x"'; }
+    valid_gpt() {
+        # Validate the header and its partition array independently of parted.
+        read_sectors "$1" "$work/header" "$2" 1 &&
+            [ "$(hex "$work/header" 0 16)" = 4546492050415254000001005c000000 ] &&
+            [ "$(number "$work/header" 24)" = "$3" ] && [ "$(number "$work/header" 28)" = 0 ] &&
+            [ "$(number "$work/header" 32)" = "$4" ] && [ "$(number "$work/header" 36)" = 0 ] &&
+            [ "$(number "$work/header" 40)" = 34 ] && [ "$(number "$work/header" 44)" = 0 ] &&
+            [ "$(number "$work/header" 48)" = "$5" ] && [ "$(number "$work/header" 52)" = 0 ] &&
+            [ "$(number "$work/header" 72)" = "$6" ] && [ "$(number "$work/header" 76)" = 0 ] &&
+            [ "$(number "$work/header" 80)" = 128 ] && [ "$(number "$work/header" 84)" = 128 ] &&
+            [ "$(hex "$work/header" 88 4)" = "$(crc "$7")" ] &&
+            dd if="$work/header" of="$work/crc" bs=1 count=92 2>/dev/null &&
+            dd if=/dev/zero of="$work/crc" bs=1 seek=16 count=4 conv=notrunc 2>/dev/null &&
+            [ "$(hex "$work/header" 16 4)" = "$(crc "$work/crc")" ]
+    }
+    [ "$(hex "$work/head" 510 2)" = 55aa ] && [ "$(number "$work/head" 454)" = 1 ] &&
+        [ -z "$(hex "$work/head" 462 48 | tr -d 0)" ] &&
+        [ "$(number "$work/head" 544)" = "$old" ] && [ "$(number "$work/head" 548)" = 0 ] &&
+        [ "$(number "$work/head" 458)" = "$old" ] &&
+        [ "$(hexdump -v -s 450 -n 1 -e '1/1 "%02x"' "$work/head")" = ee ] &&
+        [ "$(number "$work/head" 592)" = 128 ] && [ "$(number "$work/head" 596)" = 128 ] &&
+        read_sectors "$work/head" "$work/entries" 2 32 && read_sectors "$work/old" "$work/oldentries" 0 32 &&
+        cmp -s "$work/entries" "$work/oldentries" &&
+        valid_gpt "$work/head" 1 1 "$old" "$((old-33))" 2 "$work/entries" &&
+        valid_gpt "$work/old" 32 "$old" 1 "$((old-33))" "$((old-32))" "$work/oldentries" &&
+        [ "$(hex "$work/head" 568 16)" = "$(hex "$work/old" 16440 16)" ] || skip_gpt "unexpected PMBR or backup GPT."
+    fdisk -l "$dev" >"$work/layout" 2>"$work/diagnostics" || skip_gpt "fdisk could not validate GPT."
+    if grep -Ev '^(GPT PMBR size mismatch |The backup GPT table is not on the end of the device\.|Partition 128 does not start on physical sector boundary\.)' "$work/diagnostics" | grep -q .; then
+        skip_gpt "additional disk warnings."
+    fi
+    # A previous image may already have left a stale backup at the physical end.
+    dd if=/dev/zero of="$work/zero" bs=512 count=33 2>/dev/null
+    if ! cmp -s "$work/tail" "$work/zero"; then
+        read_sectors "$work/tail" "$work/prior" 0 32 &&
+            valid_gpt "$work/tail" 32 "$last" 1 "$((last-33))" "$((last-32))" "$work/prior" ||
+            skip_gpt "unrecognized data at the end of the disk."
+        # Accept only a previous copy of this exact partition layout. Unique GUIDs may differ.
+        cmp -l "$work/entries" "$work/prior" >"$work/changes" || [ "$?" = 1 ] || skip_gpt "comparison failed."
+        awk '!(($1>=17 && $1<=32) || ($1>=145 && $1<=160) || ($1>=16273 && $1<=16288)) { exit 1 }' \
+            "$work/changes" || skip_gpt "different disk layout in previous backup."
+    fi
+    # Test this device's parted on a sparse copy. It may change only PMBR geometry,
+    # the primary header CRC, AlternateLBA and LastUsableLBA in the first 512 sectors.
+    trial="$work/trial"
+    cp "$work/head" "$trial" &&
+        dd if="$work/old" of="$trial" bs=512 seek=$((old-32)) conv=notrunc 2>/dev/null &&
+        dd if="$work/tail" of="$trial" bs=512 seek=$((last-32)) conv=notrunc 2>/dev/null &&
+        parted -s -f "$trial" print >/dev/null 2>"$work/trial-log" &&
+        read_sectors "$trial" "$work/newhead" 0 512 &&
+        read_sectors "$trial" "$work/newtail" "$((last-32))" 33 || skip_gpt "trial repair failed."
+    cmp -l "$work/head" "$work/newhead" >"$work/diff" || [ "$?" = 1 ] || skip_gpt "comparison failed."
+    awk '!(($1>=452 && $1<=454) || ($1>=459 && $1<=462) || ($1>=529 && $1<=532) ||
+          ($1>=545 && $1<=552) || ($1>=561 && $1<=568)) { exit 1 }' "$work/diff" &&
+        [ "$(number "$work/newhead" 458)" = "$last" ] && [ "$(number "$work/newhead" 544)" = "$last" ] &&
+        [ "$(number "$work/newtail" 16408)" = "$last" ] &&
+        read_sectors "$work/newtail" "$work/check" 0 32 && cmp -s "$work/check" "$work/entries" &&
+        valid_gpt "$work/newhead" 1 1 "$last" "$((last-33))" 2 "$work/entries" &&
+        valid_gpt "$work/newtail" 32 "$last" 1 "$((last-33))" "$((last-32))" "$work/check" &&
+        [ "$(hex "$work/newhead" 568 16)" = "$(hex "$work/newtail" 16440 16)" ] ||
+        skip_gpt "trial would change boot code or partition entries."
+    check_range() { read_sectors "$dev" "$work/check" "$1" "$2" && cmp -s "$work/check" "$work/$3"; }
+    check_range 0 512 head && check_range "$((old-32))" 33 old && check_range "$((last-32))" 33 tail ||
+        skip_gpt "disk changed during inspection."
+    # A persistent marker prevents a second write after a power loss.
+    backup=/root/gpt-before-first-boot
+    mkdir "$backup" || skip_gpt "backup already exists or cannot be created."
+    cp "$work/head" "$work/old" "$work/tail" "$work/layout" "$backup/" || skip_gpt "backup failed."
+    printf 'Device %s, 512-byte sectors. head=0 old=%s tail=%s\n' "$dev" "$((old-32))" "$((last-32))" >"$backup/offsets"
+    (cd "$work" && sha256sum head old tail) >"$backup/SHA256SUMS" &&
+        (cd "$backup" && sha256sum -c SHA256SUMS >/dev/null) ||
+        skip_gpt "backup checksum failed."
+    sync
+    say "Relocating the backup GPT on $dev. Backup: $backup"
+    parted -s -f "$dev" print >"$backup/result" 2>&1 || die "GPT repair failed. Check $backup before rebooting."
+    sync
+    check_range 0 512 newhead && check_range "$((last-32))" 33 newtail &&
+        parted -sm "$dev" unit s print >"$work/after" 2>"$work/warn" && [ ! -s "$work/warn" ] &&
+        cmp -s "$work/map" "$work/after" || die "GPT verification failed. Check $backup before rebooting."
+    touch "$backup/verified"
+    say "Backup GPT moved to the end of $dev. Boot code, GUIDs and partition sizes verified."
+)
+
+# Never retry an uncertain write on a later boot. The backup and syslog record failures.
+repair_image_gpt || logger -p user.err -t terry-gpt "Automatic GPT check failed. Inspect the disk before retrying."
+exit 0

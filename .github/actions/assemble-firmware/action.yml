@@ -20,7 +20,7 @@ runs:
     - name: Prepare sparse firmware image assembly
       shell: bash
       run: |
-        sudo apt-get install -y --no-install-recommends e2fsprogs qemu-system-x86 ovmf python3-pexpect
+        sudo apt-get install -y --no-install-recommends e2fsprogs qemu-system-x86 qemu-utils ovmf python3-pexpect
         bash scripts/prepare-image-space.sh "$SOURCE_DIR"
 
     - name: Select and verify published stable APKs
@@ -50,6 +50,12 @@ runs:
         # Build the image and its manifest. profiles.json is for a firmware selector.
         make -C "$SOURCE_DIR" -j"$(nproc)" package/install V=s
         python3 scripts/prefer-stable-apks.py --pin-oaf "$SOURCE_DIR"
+        roots=("$SOURCE_DIR"/build_dir/target-*/root-x86)
+        [[ ${#roots[@]} -eq 1 && -d "${roots[0]}" ]]
+        python3 scripts/patch-nlbwmon.py "${roots[0]}/www/luci-static/resources/view/nlbw/display.js"
+        python3 scripts/patch-package-manager.py "${roots[0]}"
+        node tests/test_onliner.js
+        node tests/test_package_manager.js "${roots[0]}"
         # Reinstall after any package checkpoint, including a partial restore.
         shopt -s nullglob
         targets=("$SOURCE_DIR"/staging_dir/target-*)
@@ -80,6 +86,7 @@ runs:
           exit 1
         fi
         image=${images[0]}
+        python3 "$GITHUB_WORKSPACE/scripts/normalize-image-gpt.py" "$image"
         release=$(sed -n 's/^CONFIG_VERSION_NUMBER="\([0-9.]*\)"$/\1/p' "$SOURCE_DIR/.config")
         bash "$GITHUB_WORKSPACE/scripts/verify-firmware.sh" "$image" "${manifests[0]}" "$release" "$RUNNER_TEMP/intel-ucode"
         artifact="$RUNNER_TEMP/firmware-artifact"
@@ -96,7 +103,7 @@ runs:
           cat "$artifact/SHA256SUMS"
           cat "$RUNNER_TEMP/intel-ucode/version.txt"
           printf '\nSelected package versions:\n'
-          awk '$1 ~ /^(apk-openssl|dnsmasq-full|adguardhome|luci-app-adguardhome|luci-app-passwall|luci-app-oaf|luci-app-onliner|luci-app-pushbot|sing-box|xray-core|kmod-wireguard|wireguard-tools|luci-proto-wireguard)$/ ||
+          awk '$1 ~ /^(apk-openssl|dnsmasq-full|adguardhome|luci-app-adguardhome|luci-app-passwall|luci-app-oaf|luci-app-pushbot|sing-box|xray-core|kmod-wireguard|wireguard-tools|luci-proto-wireguard)$/ ||
                $1 ~ /^(i915-firmware-(guc|huc)|kmod-(i2c-i801|itco-wdt|tcp-bbr|sched|sched-cake|ifb))$/ { print }' "${manifests[0]}"
           printf '```\n'
         } >> "$GITHUB_STEP_SUMMARY"

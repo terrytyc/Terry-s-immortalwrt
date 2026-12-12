@@ -260,10 +260,6 @@ def plain_luci(root, source, names):
     if not all(n == name or n.startswith("luci-i18n-" + name[9:] + "-") for n in names):
         return False
     recipe = (root / source / "Makefile").read_text(errors="replace")
-    # Standard data-only LuCI applications, plus the audited Onliner postinst.
-    if (source == "package/terry/luci-app-onliner" and
-            hashlib.sha256(recipe.encode()).hexdigest() == "687da06d6e332ebe292b4e55f499a2bcf9cad063aa666c9163d3ad8a6246a386"):
-        return True
     lines = [l.strip() for l in recipe.splitlines() if l.strip() and not l.lstrip().startswith("#")]
     if not lines or lines[0] != "include $(TOPDIR)/rules.mk" or lines[-1] not in (
         "include ../../luci.mk", "include $(TOPDIR)/feeds/luci/luci.mk"

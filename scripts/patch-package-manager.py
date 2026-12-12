@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Align LuCI's update list with APK's upgrade plan in an assembled rootfs."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import tempfile
+
+
+HELPER = "usr/libexec/package-manager-call"
+ACL = "usr/share/rpcd/acl.d/luci-app-package-manager.json"
+VIEW = "www/luci-static/resources/view/package-manager.js"
+
+PLAN = r"""	list-upgradable)
+		if [ $ipkg_bin = "apk" ]; then
+			# Reuse the upgrade solver. A newer repository version can be pinned out.
+			LC_ALL=C ucode - <<'PLAN'
+import { popen } from 'fs';
+
+function run(cmd) {
+	let p = popen(cmd, 'r');
+	if (!p) return null;
+	let data = p.read('all');
+	return p.close() == 0 ? data : null;
+}
+
+function upgrades() {
+	let plan = run('apk --simulate --no-progress upgrade 2>&1');
+	if (plan == null) return null;
+	let changes = {}, complete = false;
+	for (let line in split(plan, '\n')) {
+		if (match(line, /^OK:/)) { complete = true; continue; }
+		if (match(line, /^(WARNING|ERROR):/)) return null;
+		if (!match(line, /Upgrading/)) continue;
+		let m = match(line, /^[[:space:]]*\([[:space:]]*[0-9]+\/[0-9]+\) Upgrading ([a-zA-Z0-9_+.][a-zA-Z0-9_.+-]*)(@[^[:space:]]+)? \(([^[:space:]]+) -> ([^[:space:]]+)\)$/);
+		if (!m || m[1] in changes) return null;
+		changes[m[1]] = { name: m[1], tag: m[2] || '', from: m[3], version: m[4] };
+	}
+	if (!complete) return null;
+	let names = keys(changes);
+	if (!length(names)) return [];
+
+	// Only names from the strict pattern above are passed to the shell.
+	let raw = run('apk query --all-matches --from repositories --available --format json --fields name,version,description,file-size,installed-size,depends,provides,origin,url,repositories ' + join(' ', names) + ' 2>/dev/null');
+	if (raw == null) return null;
+	let candidates = json(raw);
+	if (type(candidates) != 'array') return null;
+	for (let pkg in candidates) {
+		let change = changes[pkg.name];
+		if (!change || change.version != pkg.version) continue;
+		// If there are multiple builds of the same version, don't guess the source.
+		change.info = ('info' in change) ? null : pkg;
+	}
+	return values(changes);
+}
+
+try { print(sprintf('%J\n', upgrades())); }
+catch (err) { print('null\n'); }
+PLAN
+		else
+			$ipkg_bin list-upgradable
+		fi
+	;;
+"""
+
+PARSE_PLAN = """let apkPlanError = false;
+
+function parseApkUpgradable(rows)
+{
+	const changes = Object.create(null);
+	apkPlanError = !Array.isArray(rows);
+	if (!apkPlanError) {
+		for (const row of rows) {
+			const inst = row && packages.installed.pkgs[row.name];
+			if (!isPkgInstalled(inst) || inst.version !== row.from || !row.version ||
+			    (row.info && (row.info.name !== row.name || row.info.version !== row.version))) {
+				apkPlanError = true;
+				break;
+			}
+			const info = row.info || {};
+			changes[row.name] = {
+				...info, name: row.name, version: row.version, tag: row.tag,
+				size: info['file-size'], installsize: info['installed-size']
+			};
+		}
+	}
+	packages.upgradable = apkPlanError ? Object.create(null) : changes;
+	if (apkPlanError)
+		ui.addNotification(null, E('p', {}, _('无法确认 APK 升级计划，请刷新软件包列表后重试。')), 'warning');
+}
+
+"""
+
+
+def replace_once(text, old, new):
+    """Reject missing or ambiguous upstream anchors, including partial duplicate patches."""
+    if text.count(new) == 1 and old not in text.replace(new, ""):
+        return text
+    if new in text or text.count(old) != 1:
+        raise ValueError(f"Unexpected LuCI package-manager input near {old[:65]!r}")
+    return text.replace(old, new)
+
+
+def patch_helper(text):
+    anchor = "\tinstall|update|upgrade|remove)\n"
+    if "\tlist-upgradable)" in text and PLAN not in text:
+        raise ValueError("Unexpected existing list-upgradable implementation")
+    text = replace_once(text, anchor, PLAN + anchor)
+    return replace_once(text, "list-installed|list-available|update", "list-installed|list-available|list-upgradable|update")
+
+
+def patch_acl(text):
+    # Authorize just the additional read action. Leave the write ACL untouched.
+    expected = json.loads(text)
+    files = expected["luci-app-package-manager"]["read"]["file"]
+    cmd = "/" + HELPER + " list-upgradable"
+    if files.setdefault(cmd, ["exec"]) != ["exec"]:
+        raise ValueError("Unexpected list-upgradable ACL")
+    anchor = '\t\t\t\t"/usr/libexec/package-manager-call list-available": [ "exec" ],\n'
+    result = replace_once(text, anchor, anchor + anchor.replace("list-available", "list-upgradable"))
+    if json.loads(result) != expected:
+        raise ValueError("Unexpected change to package-manager permissions")
+    return result
+
+
+def patch_view(text):
+    # The installed view is minified. Keep upstream updates outside these exact expressions.
+    anchor = "function display(pattern)\n"
+    if "function parseApkUpgradable(" in text and PARSE_PLAN not in text:
+        raise ValueError("Unexpected existing upgrade parser")
+    edits = [
+        ("installed:{providers:{},pkgs:{}}", "installed:{providers:{},pkgs:{}},upgradable:{}"),
+        (anchor, PARSE_PLAN + anchor),
+        ("const pkg=src.pkgs[name];let desc=pkg.description||'';let altsize=null;if(!pkg.size&&packages.available.pkgs[name])\n"
+         "altsize=packages.available.pkgs[name].size;if(!desc&&packages.available.pkgs[name])\n"
+         "desc=packages.available.pkgs[name].description||'';",
+         "const candidate=L.hasSystemFeature('apk')&&currentDisplayMode!=='installed'?packages.upgradable[name]:null;"
+         "const pkg=candidate||src.pkgs[name];const fallback=candidate||packages.available.pkgs[name]||{};"
+         "let desc=pkg.description||fallback.description||'';const altsize=!pkg.size&&fallback.size;"),
+        ("const avail=packages.available.pkgs[name];",
+         "const avail=L.hasSystemFeature('apk')?packages.upgradable[name]:packages.available.pkgs[name];"),
+        ("!avail||compareVersion(avail.version,pkg.version)<=0",
+         "!avail||(!L.hasSystemFeature('apk')&&compareVersion(avail.version,inst.version)<=0)"),
+        ("truncateVersion(pkg.version||'-'),truncateVersion(avail.version||'-'))",
+         "truncateVersion(inst.version||'-'),truncateVersion(avail.version||'-'))+(avail.tag?' '+('%h'.format(avail.tag)):'')"),
+        ("const inst=packages.installed.pkgs[name];ver=",
+         "const inst=packages.installed.pkgs[name];const upgrade=L.hasSystemFeature('apk')?!!candidate:"
+         "isPkgInstalled(inst)&&inst.version!==pkg.version;ver="),
+        ("else if(isPkgInstalled(inst)&&inst.version!==pkg.version)", "else if(upgrade)"),
+        ("let placeholder=_('No information available');",
+         "let placeholder=apkPlanError&&currentDisplayMode==='updates'?_('无法确认 APK 升级计划'):_('No information available');"),
+        ("const pkg=packages.available.pkgs[name];const depcache={};",
+         "const pkg=(installcmd==='upgrade'&&packages.upgradable[name])||packages.available.pkgs[name];const depcache={};"),
+        ("['list-installed'])]);", "['list-installed']),L.hasSystemFeature('apk')?"
+         "fs.exec_direct('/usr/libexec/package-manager-call',['list-upgradable'],'json').catch(()=>null):null]);"),
+        ("packages.installed={providers:{},pkgs:{}};", "packages.installed={providers:{},pkgs:{}};packages.upgradable={};"),
+        ("parsePackageData(data[2],packages.installed);",
+         "parsePackageData(data[2],packages.installed);if(L.hasSystemFeature('apk'))parseApkUpgradable(data[3]);"),
+    ]
+    for old, new in edits:
+        text = replace_once(text, old, new)
+    # Both installation and removal have version fields. Only change the installation dialog.
+    anchor = "Details for package <em>%h</em>').format(pkg.name),[E('ul',{},[E('li','<strong>%s:</strong> %h'.format(_('Version'),pkg.version"
+    text = replace_once(text, anchor, anchor + "+(pkg.tag?' '+pkg.tag:'')")
+    return text if text.endswith("\n") else text + "\n"
+
+
+def patch_root(root):
+    root = root.resolve(strict=True)
+    if root == root.parent:
+        raise ValueError("Expected an assembled rootfs directory")
+    pending = []
+    for rel, mode, transform in ((HELPER, 0o755, patch_helper), (ACL, 0o644, patch_acl), (VIEW, 0o644, patch_view)):
+        path = root / rel
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError(f"Unsafe package-manager path: {rel}")
+        original = path.read_bytes()
+        result = transform(original.decode("utf-8")).encode("utf-8")
+        if result != original or path.stat().st_mode & 0o7777 != mode:
+            pending.append((path, mode, result))
+    # Check all three upstream files before replacing any, including on checkpoint reuse.
+    for path, mode, result in pending:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+            tmp = Path(temp.name)
+            try:
+                temp.write(result)
+                temp.close()
+                tmp.chmod(mode)
+                os.replace(tmp, path)
+            finally:
+                temp.close()
+                tmp.unlink(missing_ok=True)
+    print("Verified LuCI APK upgrade plan, read ACL and view.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    patch_root(parser.parse_args().root)

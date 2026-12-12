@@ -2,6 +2,7 @@
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -15,13 +16,20 @@ def boot(disk, release, ports, temp, expected):
     nvram = temp / f"vars-{ports}.fd"
     shutil.copyfile(ovmf / "OVMF_VARS_4M.fd", nvram)
     accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
+    drive = f"format=raw,snapshot=on,file={disk}"
+    if ports == 4:
+        # Exercise a full flash onto a larger disk. All writes stay in the disposable overlay.
+        expanded = temp / "larger.qcow2"
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b",
+                        disk, expanded, str(disk.stat().st_size + 128 * 1024**2)], check=True)
+        drive = f"format=qcow2,file={expanded}"
     args = [
         "-machine", f"q35,accel={accel}", "-m", "1024", "-smp", "2",
         "-cpu", "host" if accel == "kvm" else "max",
         "-nodefaults", "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={ovmf}/OVMF_CODE_4M.fd",
         "-drive", f"if=pflash,format=raw,unit=1,file={nvram}",
-        "-drive", f"if=virtio,format=raw,snapshot=on,file={disk}",
+        "-drive", f"if=virtio,{drive}",
         "-drive", f"if=virtio,format=raw,readonly=on,file={temp}/checks.raw",
     ]
     for port in range(ports):

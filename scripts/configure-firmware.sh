@@ -45,8 +45,7 @@ rm -f -- package/feeds/packages/open-app-filter \
     package/feeds/luci/luci-app-adguardhome
 for recipe in \
     adguardhome/luci-app-adguardhome \
-    oaf/luci-app-oaf oaf/oaf oaf/open-app-filter \
-    onliner/luci-app-onliner; do
+    oaf/luci-app-oaf oaf/oaf oaf/open-app-filter; do
     test -f "$scratch/$recipe/Makefile"
     cp -a -- "$scratch/$recipe" "$custom_packages/"
 done
@@ -55,10 +54,14 @@ git -C "$scratch/pushbot" archive FETCH_HEAD | tar -xf - -C "$custom_packages/lu
 
 install -D -m 0644 "$project/files/etc/board.d/98-terry-network" files/etc/board.d/98-terry-network
 install -D -m 0644 "$project/files/lib/preinit/81-terry-network" files/lib/preinit/81-terry-network
+install -D -m 0644 "$project/files/etc/uci-defaults/98-terry-gpt" files/etc/uci-defaults/98-terry-gpt
 install -D -m 0644 "$project/files/etc/uci-defaults/zz-terry-network-defaults" files/etc/uci-defaults/zz-terry-network-defaults
 
-# Copy only the public performance controls, never the local PPPoE provisioning file.
+# Copy only the public controls and views, never the local PPPoE provisioning file.
 for path in etc/config/terry_performance usr/libexec/terry-net-shape \
+    usr/share/luci/menu.d/terry-onliner.json usr/share/rpcd/acl.d/terry-onliner.json \
+    www/luci-static/resources/tools/terryhosts.js \
+    www/luci-static/resources/view/status/terry-onliner.js \
     usr/share/luci/menu.d/luci-app-terry-performance.json \
     usr/share/rpcd/acl.d/luci-app-terry-performance.json \
     www/luci-static/resources/view/network/terry-performance.js; do

@@ -58,7 +58,7 @@ class Policy(unittest.TestCase):
         for name in ("base-files", "kernel", "libc", "kmod-oaf", "kmod-nft-fullcone", "default-settings-chn"):
             self.assertTrue(stable.protected(pkg(name)))
         self.assertFalse(stable.protected(pkg("adguardhome")))
-        self.assertIn("luci-app-onliner", stable.THIRD)
+        self.assertNotIn("luci-app-onliner", stable.THIRD)
 
     def test_ahead_of_published_command_favors_release_only_with_same_entrypoints_and_abi(self):
         old_files = payload(("usr/bin", "xray", 0o755), ("lib/apk/packages", "xray-core.list", 0o644))
@@ -128,6 +128,104 @@ class Policy(unittest.TestCase):
             self.assertEqual(set(requested), {"libdemo7", "libx2-7", "kmod-test", "mycmd",
                                              "kernel=82-r1", "libc=82-r1", "base-files=82-r1"})
             self.assertIn("libdemo", selected)
+
+
+class PassWall(unittest.TestCase):
+    def test_signed_release_is_scoped_to_selected_packages_and_uses_both_version_floors(self):
+        self.assertEqual(set(stable.PASSWALL), {"luci-app-passwall", "dns2socks", "ipt2socks", "simple-obfs-client",
+                         "shadowsocks-rust-sslocal", "shadowsocks-rust-ssserver", "sing-box", "v2ray-plugin"})
+        name = "ipt2socks"
+        old = pkg(name, "1.1.4-r2")
+        new = dict(old, version="1.1.4-r10", origin="feeds/passwall_packages/" + name, depends=["libc", "libpthread"])
+        row = dict(new, hashes="a" * 64, **{"file-size": 3})
+        local = {name: stable.Package(old, Path("local.apk"), "source", "", "")}
+        catalog = {("packages/x86_64", "packages", name):
+                   stable.Package(dict(old, version="1.1.4-r4"), Path("official.apk"), "official", "", "")}
+        selected = {name, "libpthread", "xray-core"}
+
+        def read(args):
+            if args[1:3] == ["version", "-t"]:
+                return "<" if args[-1].endswith("r11") else ">"
+            if args[-1].suffix == ".adb":
+                return json.dumps({"packages": [pkg("xray-core"), pkg("sing-box"), row]})
+            return json.dumps(dict(payload(("usr/bin", name, 0o755)), info=new))
+
+        def select():
+            with tempfile.TemporaryDirectory() as directory:
+                return stable.passwall_candidates("apk", Path(directory), "26.03.1", local, catalog, selected)
+
+        with patch.object(stable, "download", lambda url, dest: dest.write_bytes(b"apk")), \
+             patch.object(stable, "run", read), patch.object(subprocess, "run") as verify:
+            result = select()
+            self.assertEqual(set(result), {name})
+            self.assertTrue(result[name].source.endswith("/releases/packages-26.03/x86_64/passwall_packages/ipt2socks-1.1.4-r10.apk"))
+            self.assertEqual(result[name].identity, row["hashes"])
+            index, archive = [c.args[0] for c in verify.call_args_list]
+            self.assertEqual(index[1], "--keys-dir")
+            self.assertNotIn("--allow-untrusted", index)
+            self.assertEqual(index[-1].name, "packages.adb")
+            self.assertEqual(archive[1:3], ["--allow-untrusted", "verify"])
+            for floor in (old, next(iter(catalog.values())).meta):
+                with patch.dict(floor, version="1.1.4-r11"):
+                    self.assertFalse(select())
+            with patch.dict(row, {"file-size": 4}), self.assertRaisesRegex(ValueError, "size mismatch"):
+                select()
+            verify.side_effect = subprocess.CalledProcessError(1, "apk verify")
+            with self.assertRaises(subprocess.CalledProcessError):
+                select()
+
+    def test_only_selected_dependency_changes_and_matching_recipes_and_entry_points(self):
+        old = pkg("luci-app-passwall", "1", "noarch", depends=["libc", "smartdns"])
+        new = dict(old, version="2", depends=["libc", "dnsmasq-full"])
+        ui = dict(payload(("usr/lib/lua/luci/controller", "passwall.lua", 0o644)), info=new)
+        selected = {"dnsmasq-full", "smartdns"}
+        stable.check_passwall(old, ui, selected)
+        for missing in selected:
+            with self.assertRaisesRegex(ValueError, "dependencies"):
+                stable.check_passwall(old, ui, selected - {missing})
+        with self.assertRaisesRegex(ValueError, "LuCI entry"):
+            stable.check_passwall(old, dict(ui, paths=[]), selected)
+        old = pkg("simple-obfs-client", "1", origin="net/simple-obfs", provides=["simple-obfs=1"])
+        new = dict(old, version="2", provides=["simple-obfs=2"])
+        archive = dict(payload(("usr/bin", "obfs-local", 0o755)), info=new)
+        stable.check_passwall(old, archive, selected)
+        for change in ({"provides": ["simple-obfs=3"]}, {"arch": "arm"}, {"origin": "wrong"},
+                       {"tags": ["openwrt:abiversion=3"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                stable.check_passwall(old, dict(archive, info=dict(new, **change)), selected)
+        with self.assertRaisesRegex(ValueError, "commands"):
+            stable.check_passwall(old, dict(archive, **payload(("usr/bin", "other", 0o755))), selected)
+
+    def test_only_sing_box_any_can_omit_priority_100(self):
+        for name in ("sing-box", "ipt2socks"):
+            new = pkg(name, provides=[name + "-any"])
+            old = {**new, "provider-priority": 100}
+            archive = dict(payload(("usr/bin", name, 0o755)), info=new)
+            if name == "sing-box":
+                stable.check_passwall(old, archive, set())
+                for previous, candidate in (({**old, "provider-priority": 99}, new),
+                                            (old, {**new, "provider-priority": 0}),
+                                            (new, old),
+                                            (dict(old, provides=["other"]), dict(new, provides=["other"]))):
+                    with self.assertRaisesRegex(ValueError, "ABI"):
+                        stable.check_passwall(previous, dict(archive, info=candidate), set())
+            else:
+                with self.assertRaisesRegex(ValueError, "ABI"):
+                    stable.check_passwall(old, archive, set())
+
+    def test_rejects_solver_fallback_and_mismatched_signed_identity(self):
+        name = "sing-box"
+        old, new = pkg(name, "1"), pkg(name, "2")
+        local = {name: stable.Package(old, Path("local.apk"), "source", "", "")}
+        candidate = stable.Package(new, Path("passwall.apk"), "third-party", "", "", identity="a" * 64)
+        for conflict in (True, False):
+            def solve(apk, work, packages, requested):
+                return subprocess.CompletedProcess("", int(conflict and packages[name] is candidate), stderr="conflict")
+            mismatched = json.dumps({"packages": [dict(new, hashes="b" * 64)]})
+            with tempfile.TemporaryDirectory() as directory, patch.object(stable, "solve", solve), \
+                 patch.object(stable, "run", return_value=mismatched), \
+                 self.assertRaisesRegex(ValueError, "Unsatisfied PassWall" if conflict else "identity mismatch"):
+                stable.apply(Path(directory), "apk", Path(directory), local, {name: candidate}, [name])
 
 
 @unittest.skipUnless(os.environ.get("TERRY_TEST_APK") or shutil.which("apk"), "requires apk-tools v3")

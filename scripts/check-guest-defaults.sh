@@ -126,7 +126,10 @@ luci_empty_login() {
     [ "$code" = 200 ] || return 1
     code=$(luci_request -b "$jar" -o /dev/null -w '%{http_code}' \
         "${url%/admin/status/overview}/admin/network/terry-performance") || return 1
-    [ "$code" = 200 ]
+    [ "$code" = 200 ] || return 1
+    code=$(luci_request -b "$jar" -o /tmp/terry-onliner-view -w '%{http_code}' \
+        "${url%/admin/status/overview}/admin/status/onliner") || return 1
+    [ "$code" = 200 ] && grep -Fq 'terry-onliner' /tmp/terry-onliner-view
 }
 # netifd, the firewall and dnsmasq start asynchronously after UCI defaults have run.
 printf '\nTERRY_CHECK service-startup\n'
@@ -138,6 +141,19 @@ check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
 check official-stable-apk official_feeds
 check oaf-version-locks oaf_pins
+check onliner-view test -s /www/luci-static/resources/view/status/terry-onliner.js
+check onliner-reservations test -s /www/luci-static/resources/tools/terryhosts.js
+check onliner-acl test -s /usr/share/rpcd/acl.d/terry-onliner.json
+check onliner-no-legacy-controller test ! -e /usr/lib/lua/luci/controller/onliner.lua
+check nlbwmon-aliases grep -Fq 'terryhosts.reservations()' /www/luci-static/resources/view/nlbw/display.js
+check package-manager-call test -x /usr/libexec/package-manager-call
+check package-manager-plan grep -Fq 'list-upgradable)' /usr/libexec/package-manager-call
+check gpt-once test ! -e /etc/uci-defaults/98-terry-gpt
+if [ "$ports" = 4 ]; then
+    check gpt-expanded test -e /root/gpt-before-first-boot/verified
+else
+    check gpt-unchanged test ! -e /root/gpt-before-first-boot
+fi
 check wireguard-idle wireguard_idle
 check i915-guc-firmware test -s /lib/firmware/i915/tgl_guc_70.bin
 check i915-huc-firmware test -s /lib/firmware/i915/tgl_huc.bin
@@ -209,7 +225,7 @@ if ! luci_empty_login >/dev/null 2>&1; then
     sleep 2
     check luci-empty-login luci_empty_login
 fi
-rm -f /tmp/terry-luci-cookies
+rm -f /tmp/terry-luci-cookies /tmp/terry-onliner-view
 check tmpfs awk '$2=="/tmp" && $3=="tmpfs" {found=1} END {exit !found}' /proc/mounts
 printf '\nTERRY_DONE %s\n' "$failed"
 exit "$failed"

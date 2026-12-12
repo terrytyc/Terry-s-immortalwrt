@@ -16,10 +16,21 @@ from urllib.parse import quote
 
 OFFICIAL = "https://downloads.immortalwrt.org/releases"
 FEEDS = ("base", "luci", "packages", "routing", "telephony")
+PASSWALL_RELEASES = "https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases"
+# Explicitly select only these recipes and entry points from the two PassWall feeds.
+PASSWALL = {
+    "luci-app-passwall": ("luci-app-passwall", "usr/lib/lua/luci/controller/passwall.lua"),
+    "dns2socks": ("dns2socks", "usr/bin/dns2socks"),
+    "ipt2socks": ("ipt2socks", "usr/bin/ipt2socks"),
+    "shadowsocks-rust-sslocal": ("shadowsocks-rust", "usr/bin/sslocal"),
+    "shadowsocks-rust-ssserver": ("shadowsocks-rust", "usr/bin/ssserver"),
+    "simple-obfs-client": ("simple-obfs", "usr/bin/obfs-local"),
+    "sing-box": ("sing-box", "usr/bin/sing-box"),
+    "v2ray-plugin": ("v2ray-plugin", "usr/bin/v2ray-plugin"),
+}
 THIRD = {
     "luci-app-adguardhome": "adguardhome", "luci-i18n-adguardhome-zh-cn": "adguardhome",
     "luci-app-oaf": "oaf", "luci-i18n-oaf-zh-cn": "oaf", "appfilter": "oaf", "kmod-oaf": "oaf",
-    "luci-app-onliner": "onliner", "luci-i18n-onliner-zh-cn": "onliner",
     "luci-app-pushbot": "pushbot", "luci-i18n-pushbot-zh-cn": "pushbot",
 }
 PROTECTED = {"kernel", "base-files", "libc", "openwrt-keyring"}
@@ -188,6 +199,92 @@ def compatible(local, candidate, selected, standalone=False):
     return ""
 
 
+def older(apk, version, floor):
+    result = run([apk, "version", "-t", version, floor]).strip()
+    require(result in ("<", "=", ">"), "Unexpected APK version comparison")
+    return result == "<"
+
+
+def check_passwall(local, archive, selected):
+    name = local["name"]
+    recipe, entry = PASSWALL[name]
+    meta = archive["info"]
+    ui = name == "luci-app-passwall"
+    require(meta["name"] == name and meta["arch"] == local["arch"] == ("noarch" if ui else "x86_64"),
+            "Wrong PassWall package or architecture: " + name)
+    for record in (local, meta):
+        require(record["origin"].split("/")[-1] == recipe, "Wrong PassWall recipe: " + name)
+
+    def relation(record, key):
+        value = abi_field(record, key)
+        # The PassWall build omits ImmortalWrt's priority for this exact provider.
+        if (name == "sing-box" and key == "provider-priority" and record is local and value == 100
+                and key not in meta and local.get("provides") == meta.get("provides") == ["sing-box-any"]):
+            return None
+        if name == "simple-obfs-client" and key == "provides":
+            # Only the version carried by this exact self-alias follows the release.
+            return ["simple-obfs=@self" if v == "simple-obfs=" + record["version"] else v for v in value or []]
+        return value
+
+    require(all(relation(local, k) == relation(meta, k) for k in RELATIONS), "Changed PassWall ABI: " + name)
+    changed = set(local.get("depends", ())) ^ set(meta.get("depends", ()))
+    require(changed <= selected, "Changed PassWall dependencies outside the image: " + name)
+    if ui:
+        require(any(d.get("name", "") + "/" + f["name"] == entry and not f.get("target")
+                    for d in archive["paths"] for f in d.get("files", ())), "Missing PassWall LuCI entry")
+    else:
+        require(command_files(archive) == {entry}, "Unexpected PassWall commands: " + name)
+
+
+def passwall_candidates(apk, work, release, local, catalog, selected):
+    wanted = PASSWALL.keys() & selected
+    if not wanted:
+        return {}
+    require(wanted <= local.keys(), "Missing local PassWall package")
+    require(re.fullmatch(r"\d+\.\d+\.\d+", release), "PassWall requires a stable release")
+    keys = work / "passwall-keys"
+    keys.mkdir()
+    key = Path(__file__).with_name("openwrt-passwall-build.pub")
+    (keys / "openwrt-passwall-build.pem").write_bytes(key.read_bytes())
+    series = release.rsplit(".", 1)[0]
+    result = {}
+    for feed in ("luci", "packages"):
+        names = {n for n in wanted if (n == "luci-app-passwall") == (feed == "luci")}
+        if not names:
+            continue
+        base = f"{PASSWALL_RELEASES}/packages-{series}/x86_64/passwall_{feed}"
+        folder = work / ("passwall_" + feed)
+        folder.mkdir()
+        index = folder / "packages.adb"
+        download(base + "/packages.adb", index)
+        subprocess.run([apk, "--keys-dir", keys, "verify", index], check=True)
+        entries = json.loads(run([apk, "adbdump", "--format", "json", index]))["packages"]
+        for name in sorted(names):
+            matches = [row for row in entries if row["name"] == name]
+            require(len(matches) == 1, "Missing or ambiguous PassWall package: " + name)
+            row = matches[0]
+            path = folder / filename(row)
+            require(HEX.fullmatch(row["hashes"]) and row["file-size"] > 0, "Invalid PassWall index: " + name)
+            official = catalog.get(("packages/x86_64", feed, name))
+            if any(p and older(apk, row["version"], p.meta["version"]) for p in (local[name], official)):
+                print(f"::warning::Skipping older PassWall release {path.name}")
+                continue
+            url = base + "/" + quote(path.name)
+            download(url, path)
+            require(path.stat().st_size == row["file-size"], "PassWall archive size mismatch: " + name)
+            # The project signs the index. Check unsigned archive payloads here and bind
+            # their mkndx identities to the signed hashes in apply() before installation.
+            subprocess.run([apk, "--allow-untrusted", "verify", path], check=True)
+            archive = json.loads(run([apk, "adbdump", "--format", "json", path]))
+            meta = archive["info"]
+            require(all(meta[k] == row[k] for k in ("name", "version", "arch", "origin")),
+                    "PassWall archive disagrees with its index: " + name)
+            check_passwall(local[name].meta, archive, selected)
+            result[name] = Package(meta, path, "third-party", url, "signed PassWall release index",
+                                   digest(path), row["hashes"])
+    return result
+
+
 def world(root):
     target, = root.glob("staging_dir/target-*")
     pkginfo = target / "pkginfo"
@@ -253,6 +350,8 @@ def apply(root, apk, work, local, candidates, requested):
         file.parent.mkdir(parents=True)
         file.touch()
     chosen = select_solvable(local, candidates, lambda packages: solve(apk, work, packages, requested))
+    required = {n for n, p in candidates.items() if n in PASSWALL and p.kind == "third-party"}
+    require(required <= chosen.keys(), "Unsatisfied PassWall packages: " + ", ".join(sorted(required - chosen.keys())))
     final = local | chosen
     # Read identities from the same population consumed by the offline solver and the image installer.
     final_check = solve(apk, work, final, requested)
@@ -325,9 +424,12 @@ def prefer(root):
     with tempfile.TemporaryDirectory(dir=root, prefix=".terry-apks-") as scratch:
         work = Path(scratch)
         catalog = official_catalog(root, apk, work, version[1])
+        passwall = passwall_candidates(apk, work, version[1], local, catalog, selected)
 
         def lookup(pkg):
             name = pkg.meta["name"]
+            if name in passwall:
+                return passwall[name]
             if protected(pkg.meta):
                 pkg.reason = "source-built image customization, toolchain or kernel ABI"
                 return None
@@ -350,6 +452,9 @@ def prefer(root):
                 area = "targets/x86/64" if pkg.path.is_relative_to(root / "bin/targets") else "packages/x86_64"
                 candidate = catalog.get((area, pkg.path.parent.name, name))
                 if not candidate:
+                    return None
+                if name in PASSWALL and name in selected and older(apk, candidate.meta["version"], pkg.meta["version"]):
+                    pkg.reason = "local package is newer than both stable releases"
                     return None
             standalone = False
             if (pkg.meta["arch"] == "x86_64" and pkg.meta["version"] != candidate.meta["version"]

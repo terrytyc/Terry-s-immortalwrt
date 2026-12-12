@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pin the four configured upstreams to stable releases and authenticate their public APK bytes."""
+"""Pin configured upstreams to stable releases and authenticate their public APK bytes."""
 
 import argparse
 import hashlib
@@ -18,7 +18,6 @@ RECEIPT = ".terry-third-party-releases.json"
 PROJECTS = {
     "adguardhome": ("terrytyc/luci-app-adguardhome", r"v\d+(?:\.\d+)+(?:-r\d+)?"),
     "oaf": ("destan19/OpenAppFilter", r"v\d+(?:\.\d+)+(?:-r\d+)?"),
-    "onliner": ("danchexiaoyang/luci-app-onliner", r"(?:luci-app-onliner-)?v?\d+(?:\.\d+)*(?:-r\d+)?"),
     "pushbot": ("zzsj0928/luci-app-pushbot", r"luci-app-pushbot-v\d+(?:\.\d+)+(?:-r\d+)?"),
 }
 API = "https://api.github.com/repos/"
@@ -53,17 +52,8 @@ def apk_name(package, name):
     return match(re.escape(package) + r"(?:[-_]\d[A-Za-z0-9.+~_-]*)?\.apk", name)
 
 
-def onliner_witness(name):
-    return apk_name("luci-app-onliner", name) or match(r"luci-app-onliner_[0-9][A-Za-z0-9.+~-]*_all\.ipk", name)
-
-
-def belongs(key, tag, witness):
-    if not safe_tag(tag):
-        return False
-    if key == "onliner":
-        # This mixed-product repository once attached the Onliner IPK to a Kodexplore tag.
-        return bool(onliner_witness(witness) or (tag.startswith("luci-app-onliner-") and match(PROJECTS[key][1], tag)))
-    return bool(match(PROJECTS[key][1], tag))
+def belongs(key, tag):
+    return bool(safe_tag(tag) and match(PROJECTS[key][1], tag))
 
 
 def public_url(repo, tag, name):
@@ -116,14 +106,10 @@ def release_source(key, release):
         return None
     repo = PROJECTS[key][0]
     tag = release["tag_name"]
-    names = [a["name"] for a in release["assets"] if a.get("state") == "uploaded"]
-    witness = next((n for n in names if onliner_witness(n)), "") if key == "onliner" else ""
-    if not belongs(key, tag, witness):
+    if not belongs(key, tag):
         return None
     require(positive(release["id"]), "Invalid release ID")
     found = {"repo": repo, "release_id": release["id"], "tag": tag, "assets": {}}
-    if witness:
-        found["witness"] = witness
     for package in packages(key):
         candidates = [a for a in release["assets"] if a.get("state") == "uploaded" and apk_name(package, a["name"])]
         if len(candidates) != 1:
@@ -170,7 +156,7 @@ def validate(receipt):
     for key, (repo, _) in PROJECTS.items():
         record = receipt["sources"][key]
         tag = record["tag"]
-        require(record["repo"] == repo and belongs(key, tag, record.get("witness", ""))
+        require(record["repo"] == repo and belongs(key, tag)
                 and positive(record["release_id"]) and match(SHA, record["commit"]),
                 f"Invalid {key} release receipt")
         require(isinstance(record["assets"], dict), "Invalid APK list")

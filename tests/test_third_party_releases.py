@@ -27,25 +27,25 @@ def release(key, tag, *names):
 
 def receipt():
     sources = {}
-    for key, tag in {"adguardhome": "v3.3.0-r3", "oaf": "v7.0.2", "pushbot": "luci-app-pushbot-v6.01-r26",
-                     "onliner": "luci-app-kodexplore"}.items():
-        name = "luci-app-onliner_1_all.ipk" if key == "onliner" else f"luci-app-{key}-1-r1.apk"
+    for key, tag in {"adguardhome": "v3.3.0-r3", "oaf": "v7.0.2", "pushbot": "luci-app-pushbot-v6.01-r26"}.items():
+        name = f"luci-app-{key}-1-r1.apk"
         sources[key] = dict(releases.release_source(key, release(key, tag, name)), commit=SHA)
     return {"schema": 1, "sources": sources}
 
 
 class ThirdPartyReleases(unittest.TestCase):
-    def test_onliner_uses_attachment_from_matching_release_never_head_or_ipk(self):
-        wrong = release("onliner", "luci-app-misc", "luci-app-misc_1_all.ipk")
-        actual = release("onliner", "luci-app-kodexplore", "luci-app-onliner_1_all.ipk")
+    def test_resolves_annotated_stable_tag_never_head_or_ipk(self):
+        tag = "luci-app-pushbot-v6.01-r26"
+        wrong = release("pushbot", "luci-app-misc", "luci-app-pushbot-6.01-r26.apk")
+        actual = release("pushbot", tag, "luci-app-pushbot_6.01-r26_all.ipk")
         refs = {"releases/latest": wrong,
                 "releases?per_page=100&page=1": [dict(actual, prerelease=True), dict(actual, draft=True), wrong, actual],
-                "git/ref/tags/luci-app-kodexplore": {"object": {"type": "tag", "sha": "a" * 40}},
+                "git/ref/tags/" + tag: {"object": {"type": "tag", "sha": "a" * 40}},
                 "git/tags/" + "a" * 40: {"object": {"type": "commit", "sha": SHA}}}
-        source = releases.resolve_project("onliner", lambda repo, path: refs[path])
-        self.assertEqual((source["tag"], source["commit"], source["witness"], source["assets"]),
-                         ("luci-app-kodexplore", SHA, "luci-app-onliner_1_all.ipk", {}))
-        self.assertIsNone(releases.release_source("onliner", dict(wrong, tag_name="../foo")))
+        source = releases.resolve_project("pushbot", lambda repo, path: refs[path])
+        self.assertEqual((source["tag"], source["commit"], source["assets"]), (tag, SHA, {}))
+        self.assertIsNone(releases.release_source("pushbot", dict(wrong, tag_name="../foo")))
+        self.assertIsNone(releases.release_source("pushbot", dict(actual, prerelease=True)))
 
     def test_release_candidates_require_project_stable_metadata_and_one_verified_apk(self):
         names = ("luci-app-oaf-7.0-r2.apk", "luci-i18n-oaf-zh-cn.apk", "kmod-oaf-6.12.1-r1.apk",
@@ -69,11 +69,13 @@ class ThirdPartyReleases(unittest.TestCase):
                 data["sources"]["pushbot"]["assets"]["luci-app-pushbot"].update(change)
                 with self.assertRaises(ValueError):
                     releases.validate(data)
-        original["sources"]["onliner"]["witness"] = "luci-app-kodexplore_1_all.ipk"
-        with self.assertRaises(ValueError):
-            releases.validate(original)
-        original = receipt()
-        original["sources"]["onliner"]["repo"] = "untrusted/luci-app-onliner"
+        for change in ({"tag": "luci-app-misc"}, {"repo": "untrusted/luci-app-pushbot"}):
+            with self.subTest(change=change):
+                data = copy.deepcopy(original)
+                data["sources"]["pushbot"].update(change, assets={})
+                with self.assertRaises(ValueError):
+                    releases.validate(data)
+        original["sources"]["extra"] = original["sources"]["pushbot"]
         with self.assertRaises(ValueError):
             releases.validate(original)
 
@@ -90,7 +92,7 @@ class ThirdPartyReleases(unittest.TestCase):
             releases.download(data, "luci-app-pushbot", dest, lambda url: io.BytesIO(DATA))
             self.assertEqual(dest.read_bytes(), DATA)
             with self.assertRaises(ValueError):
-                releases.download(data, "luci-app-onliner", dest)
+                releases.download(data, "luci-i18n-pushbot-zh-cn", dest)
 
     def test_redirect_strips_credentials_and_rejects_other_hosts(self):
         req = Request("https://api.github.com/repos/owner/repo/", headers={"Authorization": "Bearer fixture"})

@@ -1,0 +1,14 @@
+{
+	"terry-onliner": {
+		"description": "Read LAN neighbors, DHCP reservations and leases",
+		"read": {
+			"file": { "/sbin/ip -4 -j neigh show": [ "exec" ] },
+			"uci": [ "dhcp" ],
+			"ubus": {
+				"file": [ "exec" ],
+				"uci": [ "get" ],
+				"luci-rpc": [ "getDHCPLeases" ]
+			}
+		}
+	}
+}
