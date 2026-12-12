@@ -7,10 +7,9 @@ versions=${3:?Expected the source versions}
 artifact=${4:?Expected a new artifact directory}
 build_date=${5:?Expected the Beijing packaging date}
 [[ $build_date =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
-name=${image##*/}
-suffix=-ext4-combined-efi.img.gz
-[[ $name == immortalwrt-*"$suffix" && -s $image && -s $manifest && -s $versions ]]
-dated_name="${name%"$suffix"}-$build_date$suffix"
+[[ -s $image && -s $manifest && -s $versions ]]
+[[ ${image##*/} =~ ^immortalwrt-([0-9]+\.[0-9]+\.[0-9]+)-x86-64-generic-ext4-combined-efi\.img\.gz$ ]]
+dated_name="terry-immortalwrt-${BASH_REMATCH[1]}-x86_64_ext4_efi-${build_date//-/}.img.gz"
 
 mkdir -m 700 -- "$artifact"
 cp -- "$image" "$artifact/$dated_name"

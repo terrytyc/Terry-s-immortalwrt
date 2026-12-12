@@ -225,20 +225,24 @@ jobs:
         run: echo "$REUSE。来源运行 $SOURCE_RUN，本次镜像已通过单口、双口和四口验收。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Name the verified firmware bundle
-        env:
-          BUILD_DATE: ${{ steps.warm.outcome == 'success' && steps.warm.outputs.date || steps.delivery.outputs.date }}
         run: |
-          [[ "$BUILD_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
-          name="immortalwrt-x86-64-uefi-$BUILD_DATE-$GITHUB_RUN_NUMBER"
-          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then name="$name-attempt-$GITHUB_RUN_ATTEMPT"; fi
+          shopt -s nullglob
+          images=("$RUNNER_TEMP/firmware-artifact/"*.img.gz)
+          (( ${#images[@]} == 1 ))
+          name=${images[0]##*/}
+          name=${name%.img.gz}
+          [[ $name =~ ^terry-immortalwrt-[0-9]+\.[0-9]+\.[0-9]+-x86_64_ext4_efi-[0-9]{8}$ ]]
           echo "FIRMWARE_NAME=$name" >> "$GITHUB_ENV"
+          # Releases are isolated by attempt tag. Actions retries share the same run.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then name="$name-attempt-$GITHUB_RUN_ATTEMPT"; fi
+          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
 
       - name: Save the firmware artifact
         id: artifact
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ env.FIRMWARE_NAME }}
+          name: ${{ env.ARTIFACT_NAME }}
           path: ${{ runner.temp }}/firmware-artifact/
           if-no-files-found: error
           retention-days: 7

@@ -15,7 +15,12 @@ TAG = re.compile(rf"terry-ci-(?:(?:checkpoint-(source|toolchain|llvm|rust|packag
                  rf"([1-9][0-9]*)-([1-9][0-9]*)(?:-({HEX}))?(?:-({HEX}))?")
 DAYS = {"source": 1, "toolchain": 30, "llvm": 30, "rust": 30, "packages": 30, "firmware": 7}
 BUILD_PATHS = {".github/workflows/build-router.yml", ".github/workflows/build.yml"}
-FIRMWARE = re.compile(r"immortalwrt-x86-64-uefi-[0-9]{4}-[0-9]{2}-[0-9]{2}-([1-9][0-9]*)(?:-attempt-([1-9][0-9]*))?")
+BEIJING = timezone(timedelta(hours=8))
+FIRMWARE = re.compile(
+    r"(?:immortalwrt-x86-64-uefi-[0-9]{4}-[0-9]{2}-[0-9]{2}-(?P<number>[1-9][0-9]*)"
+    r"|terry-immortalwrt-[0-9]+\.[0-9]+\.[0-9]+-x86_64_ext4_efi-(?P<date>[0-9]{8}))"
+    r"(?:-attempt-(?P<attempt>[1-9][0-9]*))?"
+)
 
 
 def api(path="", *, method="GET", missing_ok=False):
@@ -113,9 +118,24 @@ def firmware_rotation(releases, artifacts, repo_id, now):
             return run
         return None
 
-    def matches_name(name, run):
+    def matches_name(name, run, stamp, *, release=False):
         m = FIRMWARE.fullmatch(name)
-        return m and int(m[1]) == run.get("run_number") and int(m[2] or 1) == run["run_attempt"]
+        if not m:
+            return False
+        if m["number"]:
+            return int(m["number"]) == run.get("run_number") and int(m["attempt"] or 1) == run["run_attempt"]
+        # New release ZIPs carry the attempt only in the verified tag.
+        if release:
+            if m["attempt"]:
+                return False
+        elif int(m["attempt"] or 1) != run["run_attempt"]:
+            return False
+        try:
+            date = datetime.strptime(m["date"], "%Y%m%d").date()
+        except ValueError:
+            return False
+        return (utc(run["run_started_at"]).astimezone(BEIJING).date() <= date
+                <= utc(stamp).astimezone(BEIJING).date())
 
     for r in releases:
         if not (r.get("tag_name") or "").startswith("terry-ci-firmware-") or r.get("draft"):
@@ -129,7 +149,8 @@ def firmware_rotation(releases, artifacts, repo_id, now):
             continue
         assets = r.get("assets", [])
         if (len(assets) != 2 or not any(a.get("name") == "manifest.json" for a in assets)
-                or not any(a.get("name", "").endswith(".zip") and matches_name(a["name"][:-4], run) for a in assets)
+                or not any(a.get("name", "").endswith(".zip")
+                           and matches_name(a["name"][:-4], run, r["published_at"], release=True) for a in assets)
                 or not all(a.get("state") == "uploaded" and a.get("size", 0) > 0
                            and (a.get("uploader") or {}).get("id") == 41898282
                            and re.fullmatch("sha256:" + HEX, a.get("digest") or "") for a in assets)):
@@ -150,9 +171,9 @@ def firmware_rotation(releases, artifacts, repo_id, now):
                 or origin.get("repository_id") != repo_id or origin.get("head_repository_id") != repo_id
                 or origin.get("head_branch") != "main"):
             continue
-        key = (str(origin["id"]), match[2] or "1")
+        key = (str(origin["id"]), match["attempt"] or "1")
         run = verified(*key, origin.get("head_sha"), a["created_at"])
-        if not run or not matches_name(a["name"], run):
+        if not run or not matches_name(a["name"], run, a["created_at"]):
             continue
         versions.setdefault(key, utc(a["created_at"]))
         copies["artifact", a["id"]] = key

@@ -116,7 +116,9 @@ cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 
 各编译阶段优先将检查点保存到 Release。若创建或上传失败，工作流会在同一台 Runner 上改用 Actions 产物，保留相同的来源、校验和过期规则。源码快照保留 1 天，其他检查点保留 30 天。
 
-固件名为 `immortalwrt-x86-64-uefi-<YYYY-MM-DD>-<运行编号>`，日期按北京时间计算。包内 `SHA256SUMS` 可用于校验。重跑生成的产物名会追加 `-attempt-<尝试编号>`。
+固件统一命名为 `terry-immortalwrt-<版本>-x86_64_ext4_efi-<YYYYMMDD>.img.gz`，例如 `terry-immortalwrt-25.12.2-x86_64_ext4_efi-20261212.img.gz`。版本取自本次编译的稳定版，日期按打包时的北京时间计算。Release 下载包使用相同的主文件名和 `.zip` 扩展名。包内 `SHA256SUMS` 对应实际镜像文件名。
+
+同一天编译同一版本时，镜像文件名相同，可通过 GitHub 运行记录和校验值区分。重试同一次运行时，仅 Actions 产物名追加 `-attempt-<尝试编号>`。
 
 Actions 产物最多保留 7 天。编译成功后和每日定时清理时，按构建和尝试编号合并两个下载渠道，保留当前固件和上一版成功固件。Release 恢复副本不受 Actions 到期时间影响。若连续发布恢复副本失败，额外保留最后一份有效 Release。清理任务会避开正在运行的正式编译，跳过来源不明或已被改动的包。
 

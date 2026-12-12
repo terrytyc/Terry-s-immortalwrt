@@ -10,10 +10,6 @@ inputs:
   pppoe-provisioning-script:
     description: Saved provisioning script for manual dispatch
     required: false
-outputs:
-  date:
-    description: Beijing packaging date
-    value: ${{ steps.delivery.outputs.date }}
 runs:
   using: composite
   steps:
@@ -97,7 +93,6 @@ runs:
         cp "$RUNNER_TEMP/intel-ucode"/intel-ucode.{license,tsv} "$artifact/"
         python3 "$GITHUB_WORKSPACE/scripts/verify-apk-origins.py" \
           "$SOURCE_DIR" "${manifests[0]}" "$RUNNER_TEMP/terry-apk-installed" "$artifact/apk-origins.json"
-        echo "date=$build_date" >> "$GITHUB_OUTPUT"
         {
           printf '### Firmware verified\n\n```text\n'
           cat "$artifact/SHA256SUMS"

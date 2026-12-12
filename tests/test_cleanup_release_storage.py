@@ -154,6 +154,36 @@ class CleanupTest(unittest.TestCase):
             storage.cleanup([old[0], previous[0]], 123, NOW)
             unused.assert_not_called()
 
+    def test_new_names_rotate_by_run_even_on_the_same_day(self):
+        builds = [self.firmware(i, days) for i, days in [(1, 8), (2, 1), (3, 0.9), (4, 0.8)]]
+        first = builds[1]
+        name = "terry-immortalwrt-25.12.2-x86_64_ext4_efi-20261210"
+        for r, a, run in builds[1:]:
+            r["assets"][1]["name"] = name + ".zip"
+            a["name"] = name + "-attempt-2"
+
+        def api(path, **kwargs):
+            if path.startswith("/git/ref/"):
+                return {"object": {"type": "commit", "sha": SHA}}
+            run = builds[int(path.split("/")[3]) - 1][2]
+            return run if path.endswith("/" + str(run["run_attempt"])) else None
+
+        def rotation():
+            return storage.firmware_rotation([b[0] for b in builds], [b[1] for b in builds], 123, NOW)
+
+        with patch.object(storage, "api", side_effect=api):
+            self.assertEqual(rotation(), {("release", 101), ("artifact", 201),
+                                          ("release", 102), ("artifact", 202)})
+            first[0]["assets"][1]["name"] = name + "-attempt-2.zip"
+            first[1]["name"] = name + "-attempt-3"
+            self.assertEqual(rotation(), {("release", 101), ("artifact", 201)})
+            first[2]["run_attempt"] = 1
+            first[1]["name"] = name
+            self.assertEqual(rotation(), {("release", 101), ("artifact", 201), ("artifact", 202)})
+            for bad in ("20261209", "20261211", "20260230", "2026-12-10"):
+                first[1]["name"] = name.replace("20261210", bad)
+                self.assertEqual(rotation(), {("release", 101), ("artifact", 201)})
+
     def test_only_unchanged_old_artifacts_are_removed(self):
         repo = {"id": 123, "full_name": storage.REPO}
         env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
