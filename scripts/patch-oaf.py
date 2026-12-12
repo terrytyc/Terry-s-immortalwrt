@@ -8,6 +8,7 @@ from pathlib import Path
 VIEWS = "usr/lib/lua/luci/view/oaf/"
 CONTROLLERS = "usr/lib/lua/luci/controller/"
 MARK = "luci.terry_oaf_rates"
+TRAFFIC = "luci.terry_oaf_traffic"
 RATE = """function formatRate(bytesPerSec) {
     var value = Math.max(0, Number(bytesPerSec) || 0);
     if (value >= 1024 * 1024) return (value / (1024 * 1024)).toFixed(2) + ' MB/s';
@@ -59,7 +60,104 @@ def patch_list(text):
     return format_rate(text)
 
 
-def hook(text, name, call):
+def patch_traffic(text):
+    text = change(text, '<span class="stat-label"><%:Today Traffic%></span>',
+                  '<span class="stat-label" id="mini-traffic-label"><%:Today Traffic%></span>')
+    title = '                <div id="history-traffic-chart" class="chart-container"></div>'
+    text = change(text, title, '                <div id="traffic-source" style="font-size:12px;opacity:.8;margin-bottom:6px"></div>\n' + title)
+    text = change(text, """        if(sys.flow) {
+            var todayUp = parseInt(sys.flow.today_up) || 0; // KB
+            var todayDown = parseInt(sys.flow.today_down) || 0; // KB
+            var totalFlowKB = todayUp + todayDown;
+            $('#mini-traffic').text(formatTraffic(totalFlowKB * 1024));
+        }""", """        if (sys.flow) {
+            updateTodayTraffic(sys.flow);
+            wanFlow = typeof sys.flow.wan_bytes === 'number' ? sys.flow : null;
+            if (wanFlow) renderWanTraffic();
+        }""")
+    marker = "    function fetchHistoryTrafficData(type){"
+    text = change(text, marker, """    var wanFlow = null, trafficHistory = null;
+
+    function renderWanTraffic(fromRequest) {
+        if (currentTrafficStatsType === 'today') {
+            updateHistoryTrafficChart(wanFlow, 'today');
+        } else if (trafficHistory && trafficHistory.list && trafficHistory.list.length) {
+            var list = trafficHistory.list;
+            if (list[list.length - 1].date_str !== wanFlow.date_str) {
+                if (!fromRequest) {
+                    trafficHistory = null;
+                    fetchHistoryTrafficData('days30');
+                }
+                return;
+            }
+            list[list.length - 1] = wanFlow;
+            trafficHistory.wan_start = wanFlow.wan_start;
+            trafficHistory.wan_paused = wanFlow.wan_paused;
+            updateHistoryTrafficChart(trafficHistory, 'days30');
+        }
+    }
+
+    function updateTodayTraffic(flow) {
+        var wan = typeof flow.wan_bytes === 'number';
+        var bytes = wan ? flow.wan_bytes : ((Number(flow.today_up) || 0) + (Number(flow.today_down) || 0)) * 1024;
+        $('#mini-traffic-label').text(_TodayTraffic + (wan ? ' · WAN' : ' · OAF'));
+        $('#mini-traffic').text(formatTraffic(bytes, wan));
+    }
+
+""" + marker)
+    # Use a single WAN snapshot for both values. The 30-day archive is only
+    # requested on selection or date change. Keep native polling as fallback.
+    text = change(text, "                    updateHistoryTrafficChart(json, type);",
+                  """                    if (type !== currentTrafficStatsType) return;
+                    if (type === 'days30') trafficHistory = json;
+                    if (wanFlow) renderWanTraffic(true);
+                    else updateHistoryTrafficChart(json, type);""")
+    text = change(text, "    fetchDashboardData();\n    fetchHistoryTrafficData(currentTrafficStatsType);",
+                  "    fetchDashboardData();")
+    text = change(text, "            if (currentTrafficStatsType === 'today') {",
+                  "            if (!wanFlow && currentTrafficStatsType === 'today') {")
+    text = change(text, """        currentTrafficStatsType = $(this).val() || 'today';
+        fetchHistoryTrafficData(currentTrafficStatsType);""",
+                  """        currentTrafficStatsType = $(this).val() || 'today';
+        if (wanFlow && currentTrafficStatsType === 'today') renderWanTraffic();
+        else fetchHistoryTrafficData(currentTrafficStatsType);""")
+    text = change(text, "        var labelInterval = 0;\n\n        if (type === 'days30') {",
+                  """        var labelInterval = 0;
+        var start = data && data.wan_start;
+        var source = start ? 'WAN · ' + start + ' 起' : 'OAF';
+        if (data && data.wan_paused) source += ' · 采样暂停';
+        $('#traffic-source').text(type === 'days30' ? '今日 ' + source + ' · 各日来源见图表提示' : source);
+
+        if (type === 'days30') {""")
+    text = change(text, """                upData.push(upBytes);
+                downData.push(downBytes);
+                list.push({
+                    date_str: hourLabel,""", """                var missing = start && (!hourMap[hour] || hour < parseInt(start, 10));
+                upData.push(missing ? null : upBytes);
+                downData.push(missing ? null : downBytes);
+                list.push({
+                    missing: missing,
+                    date_str: hourLabel,""")
+    text = change(text, """                    return label + '<br/>' +
+                           _Upstream + ': ' + formatTraffic(up) + '<br/>' +""",
+                  """                    var origin = type === 'days30' ? (item.wan_start ? 'WAN · ' + item.wan_start + ' 起' : 'OAF') : source;
+                    if (item.missing) return label + ' · WAN · 未采样';
+                    return label + ' · ' + origin + '<br/>' +
+                           _Upstream + ': ' + formatTraffic(up) + '<br/>' +""")
+    # Avoid lines extending to fictitious zeros before sampling or in future hours.
+    symbol = "showSymbol: type === 'days30',"
+    if text.count(symbol) != 2:
+        raise ValueError("Unexpected OAF traffic chart")
+    text = text.replace(symbol, "showSymbol: type === 'days30' || !!start,")
+    text = change(text, "function formatTraffic(bytes) {", "function formatTraffic(bytes, precise) {")
+    text = change(text, "        if (val >= 100) {",
+                  "        if (precise) return val.toFixed(2) + unit;\n        if (val >= 100) {")
+    for expr in ("up", "down", "item.total_bytes || (up + down)"):
+        text = change(text, f"formatTraffic({expr})", f"formatTraffic({expr}, true)")
+    return text
+
+
+def hook(text, name, call, module=MARK):
     start = text.index("function " + name + "(")
     end = text.index("\nend", start)
     body = text[start:end]
@@ -70,7 +168,7 @@ def hook(text, name, call):
                       '\treq_obj.data.count = 100\n\t' + marker)
     payload = "{data = resp_obj.data}" if name == "get_all_users" else "resp_obj.data"
     marker = f"\t\tluci.http.write_json({payload})"
-    body = change(body, marker, f'\t\trequire("{MARK}").{call}\n' + marker)
+    body = change(body, marker, f'\t\trequire("{module}").{call}\n' + marker)
     return text[:start] + body + text[end:]
 
 
@@ -82,17 +180,22 @@ def patch(root):
     data = {path: path.read_text(encoding="utf-8") for path in (dashboard, users, ctrl, user)}
     markers = [MARK in data[ctrl], MARK in data[user], "function fetchActiveUsers()" in data[dashboard],
                "toFixed(2) + ' KB/s'" in data[users]]
-    if all(markers) and data[ctrl].count(MARK) == 3 and data[user].count(MARK) == 2:
+    base = all(markers) and data[ctrl].count(MARK) == 3 and data[user].count(MARK) == 2
+    if base and data[ctrl].count(TRAFFIC) == 2 and 'id="traffic-source"' in data[dashboard]:
         return
-    if any(markers):
+    if (any(markers) and not base) or TRAFFIC in data[ctrl] or 'id="traffic-source"' in data[dashboard]:
         raise ValueError("Partially patched OAF installation")
-    data[dashboard] = patch_dashboard(data[dashboard])
-    data[users] = patch_list(data[users])
-    data[ctrl] = hook(data[ctrl], "get_dashboard_common", "dashboard(resp_obj.data)")
-    data[ctrl] = hook(data[ctrl], "get_active_users", "active(resp_obj.data, limit)")
-    data[ctrl] = hook(data[ctrl], "get_daily_top_users", "names(resp_obj.data.users)")
-    data[user] = hook(data[user], "get_user_basic_info", "names({resp_obj.data})")
-    data[user] = hook(data[user], "get_all_users", "users(resp_obj.data.list)")
+    if not base:
+        data[dashboard] = patch_dashboard(data[dashboard])
+        data[users] = patch_list(data[users])
+        data[ctrl] = hook(data[ctrl], "get_dashboard_common", "dashboard(resp_obj.data)")
+        data[ctrl] = hook(data[ctrl], "get_active_users", "active(resp_obj.data, limit)")
+        data[ctrl] = hook(data[ctrl], "get_daily_top_users", "names(resp_obj.data.users)")
+        data[user] = hook(data[user], "get_user_basic_info", "names({resp_obj.data})")
+        data[user] = hook(data[user], "get_all_users", "users(resp_obj.data.list)")
+    data[dashboard] = patch_traffic(data[dashboard])
+    data[ctrl] = hook(data[ctrl], "get_global_traffic_stats", "hourly(resp_obj.data)", TRAFFIC)
+    data[ctrl] = hook(data[ctrl], "get_history_traffic_stats", "history(resp_obj.data)", TRAFFIC)
     for path, payload in data.items():
         path.write_text(payload, encoding="utf-8", newline="\n")
 

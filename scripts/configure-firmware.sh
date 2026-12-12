@@ -59,7 +59,8 @@ install -D -m 0644 "$project/files/etc/uci-defaults/zz-terry-network-defaults" f
 
 # Copy only the public controls and views, never the local PPPoE provisioning file.
 for path in etc/config/terry_performance usr/libexec/terry-net-shape \
-    usr/lib/lua/luci/terry_oaf_rates.lua usr/libexec/terry-oaf-rates usr/share/terry-oaf/rates.nft \
+    usr/lib/lua/luci/terry_oaf_rates.lua usr/lib/lua/luci/terry_oaf_traffic.lua \
+    usr/libexec/terry-oaf-rates usr/share/terry-oaf/rates.nft \
     usr/share/luci/menu.d/terry-onliner.json usr/share/rpcd/acl.d/terry-onliner.json \
     www/luci-static/resources/tools/terryhosts.js \
     www/luci-static/resources/view/status/terry-onliner.js \

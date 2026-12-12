@@ -1,4 +1,4 @@
--- Overlay only live rate fields. Leave application classification, totals and leases to OAF.
+-- Live rates and WAN totals for the dashboard. Leave application classification and leases to OAF.
 local json = require "luci.jsonc"
 local M = {}
 
@@ -16,6 +16,7 @@ local function sample()
 end
 
 function M.dashboard(data)
+	require("luci.terry_oaf_traffic").dashboard(data)
 	local v = sample()
 	if v and v.interface_traffic then data.interface_traffic = v.interface_traffic end
 end

@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const root = process.argv[2];
-assert.ok(root, 'Usage: node test_oaf_rates.js <root>');
+assert.ok(root, 'Usage: node test_oaf_traffic.js <root>');
 const read = file => fs.readFileSync(path.join(root, 'usr/lib/lua/luci', file), 'utf8');
 const dashboard = read('view/oaf/dashboard.htm');
 const users = read('view/oaf/user_status.htm');
@@ -33,7 +33,7 @@ assert.match(read('controller/oaf_dashboard.lua'), /\.names\(resp_obj\.data\.use
 assert.match(users, /list_display_name = nickname \|\| hostname/);
 
 const markup = dashboard.replace(/<!--[\s\S]*?-->/g, '');
-for (const id of ['line-wan', 'wan-up-rate', 'wan-down-rate'])
+for (const id of ['line-wan', 'wan-up-rate', 'wan-down-rate', 'mini-traffic', 'mini-traffic-label'])
 	assert.ok(markup.includes('id="' + id + '"'), 'Missing visible WAN element ' + id);
 assert.match(source(dashboard, 'updateInterfaceTraffic'), /updateWanRealtimeRate\(lastUp, lastDown\)/);
 assert.match(source(dashboard, 'fetchDashboardCommon'), /\/dashboard\/get_dashboard_common/);
@@ -46,4 +46,66 @@ const pages = [];
 vm.runInNewContext(source(users, 'goToPage') + '\ngoToPage(2); goToPage(2); goToPage(4);',
 	{ cur_page: 1, total_page: 3, getAllUsersData: page => pages.push(page) }, { timeout: 1000 });
 assert.deepEqual(pages, [2]);
-console.log('OAF rate formatting, two-second polling, pagination and Lua integration passed');
+
+const controller = read('controller/oaf_dashboard.lua');
+for (const [api, hook] of [['global', 'hourly'], ['history', 'history']]) {
+	const body = controller.match(new RegExp('^function get_' + api + '_traffic_stats\\(\\)[\\s\\S]*?^end', 'm'));
+	assert.ok(body && body[0].includes('.' + hook + '(resp_obj.data)'), 'Missing OAF ' + api + ' traffic hook');
+}
+assert.match(source(dashboard, 'updateDashboardData'), /\bupdateTodayTraffic\(/);
+
+// Keep exact byte values visible at the formatting boundary, before UI rounding.
+const text = {};
+const ui = {
+	$: id => ({ text(value) { text[id] = value; return this; } }),
+	formatTraffic: bytes => bytes + ' B', _TodayTraffic: 'Today', _Upstream: 'Up', _Downstream: 'Down', _Total: 'Total',
+	userTrafficUpColor: '', userTrafficDownColor: '', axisLabelColor: '', splitLineDashedColor: '',
+	tooltipBg: '', tooltipText: '', axis: {}, calculateYAxisInterval: () => 1024, resizeDashboardCharts() {},
+	historyTraffic: { setOption(option) { ui.chart = option; } }
+};
+vm.runInNewContext(source(dashboard, 'updateTodayTraffic') + '\n' +
+	source(dashboard, 'updateHistoryTrafficChart'), ui, { timeout: 1000 });
+
+const legacy = { today_up: '2', today_down: '3' };
+for (const [flow, bytes, origin] of [[legacy, 5120, 'OAF'], [{ ...legacy, wan_bytes: 1027 }, 1027, 'WAN'],
+	[{ ...legacy, wan_bytes: 0 }, 0, 'WAN']]) {
+	ui.updateTodayTraffic(flow);
+	assert.equal(text['#mini-traffic'], bytes + ' B');
+	assert.ok(text['#mini-traffic-label'].includes(origin), 'Wrong daily total source');
+}
+
+const tip = index => ui.chart.tooltip.formatter([{ dataIndex: index }]);
+const day = { date_str: '2026-01-01', up_bytes: 11, down_bytes: 23 };
+ui.updateHistoryTrafficChart({ list: [day, { ...day, date_str: '2026-01-02', wan_start: '01:05:12' }] }, 'days30');
+assert.match(tip(0), /OAF/);
+assert.match(tip(1), /WAN/);
+assert.match(tip(1), /34 B/);
+for (const [meta, origin] of [[{}, 'OAF'], [{ wan_start: '01:05:12' }, 'WAN']]) {
+	ui.updateHistoryTrafficChart({ ...meta, hourly_traffic: [{ hour: 7, traffic: { up_bytes: 17, down_bytes: 29 } }] }, 'today');
+	assert.equal(ui.chart.series[0].data.length, 24);
+	assert.deepEqual(Array.from(ui.chart.series, s => s.data[7]), [17, 29]);
+	assert.ok(tip(7).includes(origin), 'Wrong hourly traffic source');
+	assert.match(tip(7), /46 B/);
+	if (meta.wan_start) {
+		assert.equal(ui.chart.series[0].data[0], null);
+		assert.equal(ui.chart.series[1].data[8], null);
+		assert.ok(ui.chart.series[0].showSymbol);
+	}
+}
+const flow = { date_str: '2026-01-02', wan_bytes: 46, wan_start: '01:05:12', up_bytes: 17, down_bytes: 29 };
+const requests = [];
+Object.assign(ui, {
+	wanFlow: flow, currentTrafficStatsType: 'days30', fetchHistoryTrafficData: type => requests.push(type),
+	trafficHistory: { list: [day, { date_str: flow.date_str, up_bytes: 0, down_bytes: 0 }] }
+});
+vm.runInNewContext(source(dashboard, 'renderWanTraffic'), ui, { timeout: 1000 });
+ui.renderWanTraffic();
+assert.deepEqual(Array.from(ui.chart.series, s => s.data[1]), [17, 29]);
+assert.match(tip(1), /WAN/);
+ui.wanFlow = { ...flow, date_str: '2026-01-03' };
+ui.renderWanTraffic();
+assert.deepEqual(requests, ['days30']);
+assert.equal(ui.trafficHistory, null);
+const format = vm.runInNewContext(source(dashboard, 'formatTraffic') + '\nformatTraffic', {}, { timeout: 1000 });
+assert.equal(format(123.75 * 1024 ** 3, true), '123.75 GB');
+console.log('OAF rates, polling, pagination, Lua integration, daily totals and chart sources passed');

@@ -1,4 +1,5 @@
--- 2-second totals for the two LuCI views. No packet verdicts, flash writes or UCI changes.
+-- Share the same WAN counter read between live rates and accounting.
+local traffic = require "luci.terry_oaf_traffic"
 local json = require "luci.jsonc"
 local nixio = require "nixio"
 local bus = assert(require("ubus").connect())
@@ -72,9 +73,13 @@ local function rate(cur, prev, elapsed)
 	return math.max(0, math.floor(((cur or 0) - (prev or 0)) / elapsed + 0.5))
 end
 
+local boot = read("/proc/sys/kernel/random/boot_id")
+local totals = traffic.load()
+
 local function measure()
 	local now = uptime()
 	local wan = wan_counters()
+	traffic.record(totals, wan, os.time(), boot, now)
 	local lan, handle = lan_counters()
 	local dt = now - (previous.time or now)
 	local valid = dt > 0 and dt < 6

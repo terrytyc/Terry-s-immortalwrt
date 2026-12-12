@@ -71,7 +71,8 @@ sudo e2fsck -fn "$loop"
 # Check the delivered files even when compiled packages came from a checkpoint.
 for file in www/luci-static/resources/view/status/terry-onliner.js \
     etc/init.d/terry_oaf_rates usr/libexec/terry-oaf-rates \
-    usr/lib/lua/luci/terry_oaf_rates.lua usr/share/terry-oaf/rates.nft; do
+    usr/lib/lua/luci/terry_oaf_rates.lua usr/lib/lua/luci/terry_oaf_traffic.lua \
+    usr/share/terry-oaf/rates.nft; do
     sudo debugfs -R "cat /$file" "$loop" | cmp - "$project/files/$file"
 done
 if [[ -n ${RUNNER_TEMP:-} ]]; then

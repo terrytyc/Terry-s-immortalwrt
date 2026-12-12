@@ -81,6 +81,42 @@ oaf_rates() {
     done
     return 1
 }
+oaf_traffic() {
+    # Simulated samples exercise production logic without touching live state or requiring a peer.
+    lua - <<'LUA'
+local m = require "luci.terry_oaf_traffic"
+local j = require "luci.jsonc"
+local s = {version=1, days={}}
+local t = os.time({year=2026, month=7, day=8, hour=23, min=59, sec=59})
+local function take(dt, idx, up, down, boot)
+    m.update(s, {name="pppoe-wan", idx=idx, upload=up, download=down}, t+dt, boot or "A")
+    s = j.parse(j.stringify(s))
+end
+local a, b = "2026-07-08", "2026-07-09"
+take(-3600, "8", 5000000000, 9000000000)
+assert(s.days[a].up_bytes == 0 and s.days[a].down_bytes == 0)
+take(-3598, "8", 5000000007, 9000000031)
+assert(s.days[a].hours["22"].down_bytes == 15 and s.days[a].hours["23"].down_bytes == 16)
+take(0, "8", 5000000010, 9000000040)
+take(2, "8", 5000000021, 9000000071)
+assert(s.days[a].up_bytes == 15 and s.days[a].down_bytes == 55)
+assert(s.days[b].start == "00:00:00" and s.days[b].up_bytes == 6 and s.days[b].down_bytes == 16)
+take(4, "9", 100, 200)
+take(6, "9", 1, 0)
+take(8, "9", 3, 4)
+take(10, "9", 1000000, 2000000, "B")
+assert(s.days[b].up_bytes == 108 and s.days[b].down_bytes == 220)
+m.load = function() return s end
+local hours = {date=t+1}
+m.hourly(hours)
+assert(#hours.hourly_traffic == 24 and hours.hourly_traffic[1].traffic.down_bytes == 220)
+local history = {list={{date_str="2026-07-07",up_bytes=7,down_bytes=8},{date_str=a},{date_str=b,is_today=1}}}
+m.history(history)
+assert(not history.list[1].wan_start and history.total_bytes == 413 and history.wan_bytes == 328)
+take(30*86400, "10", 0, 0, "B")
+assert(not s.days[a] and s.days[b])
+LUA
+}
 oaf_names() {
     lua - <<'LUA'
 local rates = require "luci.terry_oaf_rates"
@@ -166,6 +202,7 @@ luci_empty_login() {
     code=$(luci_request -b "$jar" -o /tmp/terry-oaf-view -w '%{http_code}' \
         "${url%/admin/status/overview}/admin/services/oaf/dashboard") || return 1
     [ "$code" = 200 ] && grep -Fq 'function fetchActiveUsers()' /tmp/terry-oaf-view || return 1
+    grep -Fq 'function renderWanTraffic(' /tmp/terry-oaf-view || return 1
     code=$(luci_request -b "$jar" -o /tmp/terry-oaf-view -w '%{http_code}' \
         "${url%/admin/status/overview}/admin/services/oaf/users/list") || return 1
     [ "$code" = 200 ] && grep -Fq "toFixed(2) + ' MB/s'" /tmp/terry-oaf-view
@@ -181,6 +218,7 @@ check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os
 check official-stable-apk official_feeds
 check oaf-version-locks oaf_pins
 check oaf-live-rates oaf_rates
+check oaf-wan-accounting oaf_traffic
 check oaf-device-names oaf_names
 check onliner-view test -s /www/luci-static/resources/view/status/terry-onliner.js
 check onliner-reservations test -s /www/luci-static/resources/tools/terryhosts.js

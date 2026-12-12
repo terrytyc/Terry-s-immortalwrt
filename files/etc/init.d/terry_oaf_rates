@@ -12,6 +12,7 @@ start_service() {
 }
 
 service_stopped() {
+	(umask 077; lua -e 'require("luci.terry_oaf_traffic").flush()')
 	nft delete table bridge terry_oaf 2>/dev/null || :
 	rm -f /var/run/terry-oaf-rates.json /var/run/terry-oaf-rates.new
 }
