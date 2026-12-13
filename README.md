@@ -8,9 +8,9 @@
 
 ## 一键更新源码并编译
 
-有仓库写入权限的用户可打开 [GitHub 一键编译](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build-router.yml)，选择 **Run workflow**，在 `main` 下填写 **PPPoE 账号** 和 **PPPoE 密码**，点击运行。验收成功后从运行摘要下载固件。默认提供 Actions 产物和 GitHub Release 恢复副本，任一渠道上传成功即可交付。
+有仓库写入权限的用户可打开 [GitHub 一键编译](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build-router.yml)，选择 **Run workflow**，在 `main` 下填写 **PPPoE 账号** 和 **PPPoE 密码**，点击运行。验收成功后从运行摘要下载固件。成品优先发布到 GitHub Release，发布失败时才上传 Actions 产物。
 
-**固件和恢复副本公开下载，镜像内含本次填写的 PPPoE 账号和密码。** 两项均为普通工作流输入，随运行记录保存。每次编译独立使用当次输入。
+**固件公开下载，镜像内含本次填写的 PPPoE 账号和密码。** 两项均为普通工作流输入，随运行记录保存。每次编译独立使用当次输入。
 
 在本机也可以双击 [Start-Build.cmd](Start-Build.cmd)。窗口调用同一个工作流，提交后可打开本次运行链接。Windows 入口可复用已登录的 GitHub CLI 或 Git 凭据管理器。在新电脑上使用此窗口，需先安装 GitHub CLI 并登录有权运行该工作流的账户。
 
@@ -133,13 +133,13 @@ cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 
 编译成功后及每日定时清理时，流程会核对实际生成检查点的作业、保存步骤和文件信息。只有整轮成功且该阶段确实保存了新产物，才会替换该阶段的旧检查点。仅复用工具链时会继续保留原来的工具链。失败的构建不会挤掉上一份有效检查点。旧检查点清理后，回退旧源码可能需要重新编译。
 
-在 Actions 的「各阶段保留最新检查点，固件保留两版」中手动运行时，可勾选「仅预览清理清单」查看计划。预览不会删除 Release、标签或 Actions 产物。
+手动运行 [各阶段保留最新检查点，成品只保留一份](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/cleanup-storage.yml) 时，可勾选「仅预览清理清单」查看计划。预览不会删除 Release、标签或 Actions 产物。
 
 固件统一命名为 `terry-immortalwrt-<版本>-x86_64_ext4_efi-<YYYYMMDD>.img.gz`，例如 `terry-immortalwrt-25.12.2-x86_64_ext4_efi-20261212.img.gz`。版本取自本次编译的稳定版，日期按打包时的北京时间计算。Release 下载包使用相同的主文件名和 `.zip` 扩展名。包内 `SHA256SUMS` 对应实际镜像文件名。
 
 同一天编译同一版本时，镜像文件名相同，可通过 GitHub 运行记录和校验值区分。重试同一次运行时，仅 Actions 产物名追加 `-attempt-<尝试编号>`。
 
-Actions 的成品固件最多保留 7 天。编译成功后和每日定时清理时，按构建和尝试编号合并两个下载渠道，保留当前固件和上一版成功固件。Release 恢复副本不受 Actions 到期时间影响。若连续发布恢复副本失败，额外保留最后一份有效 Release。清理任务会避开正在运行的正式编译，跳过来源不明或已被改动的包。
+项目只保留**最新成功构建的一份成品固件**。编译成功后和每日清理时，按实际发布时间选择最新的成功构建和尝试，同一次尝试有两份时优先保留 Release。清理前会再次核对保留的成品。构建失败时不会替换上一份成功固件。若新固件仅上传到了 Actions，它也会取代旧版，且最多保留 7 天，请及时下载。清理任务会避开正在运行的正式编译，跳过来源不明或已被改动的包。
 
 GitHub 托管 Runner 在编译前不足 25 GiB 或制镜前不足 2 GiB 时，会额外清理未使用的预装工具并重新检查空间。若仍不足，流程会停止并报告失败。
 

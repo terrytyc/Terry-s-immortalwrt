@@ -237,20 +237,9 @@ jobs:
           if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then name="$name-attempt-$GITHUB_RUN_ATTEMPT"; fi
           echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
 
-      - name: Save the firmware artifact
-        id: artifact
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ env.ARTIFACT_NAME }}
-          path: ${{ runner.temp }}/firmware-artifact/
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-
-      - name: Keep a recovery release independently of the Actions storage quota
+      - name: Publish the verified firmware to GitHub Releases
         id: release
-        continue-on-error: ${{ steps.artifact.outcome == 'success' }}
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -259,17 +248,27 @@ jobs:
           (cd "$RUNNER_TEMP/firmware-artifact" && zip -q -0 "$zipfile" ./*)
           python3 scripts/release-payload.py upload "$tag" "$zipfile" --filename "$FIRMWARE_NAME.zip"
 
+      - name: Save a temporary Actions artifact if publication failed
+        id: artifact
+        if: steps.release.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/firmware-artifact/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
       - name: Link the firmware bundle
         env:
-          DOWNLOAD_URL: ${{ steps.artifact.outcome == 'success' && steps.artifact.outputs.artifact-url || steps.release.outputs.release-url }}
-          RECOVERY_URL: ${{ steps.release.outputs.release-url }}
+          DOWNLOAD_URL: ${{ steps.release.outcome == 'success' && steps.release.outputs.release-url || steps.artifact.outputs.artifact-url }}
         run: |
           [[ "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts/"* ||
              "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
           printf '[下载已验收的固件 %s](%s)（含本次 PPPoE 配置）。\n' "$FIRMWARE_NAME" "$DOWNLOAD_URL" >> "$GITHUB_STEP_SUMMARY"
-          if [[ -n "$RECOVERY_URL" ]]; then
-            printf '[恢复副本](%s)随成功构建轮换，保留当前版和上一版。\n' "$RECOVERY_URL" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$DOWNLOAD_URL" == */releases/tag/* ]]; then
+            echo 'GitHub Release 只保留最新一份验收成功的固件。' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo '::warning::Recovery release unavailable. The Actions artifact expires in 7 days.'
-            echo '恢复副本上传失败，请在 7 天内下载 Actions 产物。' >> "$GITHUB_STEP_SUMMARY"
+            echo '::warning::Release unavailable. The only firmware archive expires in 7 days.'
+            echo 'Release 发布失败，请在 7 天内下载唯一的 Actions 成品。' >> "$GITHUB_STEP_SUMMARY"
           fi

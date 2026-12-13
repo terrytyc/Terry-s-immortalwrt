@@ -118,71 +118,118 @@ class CleanupTest(unittest.TestCase):
                 storage.main()
             api.assert_called_once_with()
 
-    def firmware(self, number, days):
+    def firmware(self, number, days, *, attempt=2):
         r = release(days=days)
-        tag = f"terry-ci-firmware-{number}-2"
-        r.update(id=100 + number, name=tag, tag_name=tag,
-                 body=r["body"].replace("run=17 ", f"run={number} ").replace("terry-ci-firmware-17-2", tag))
-        name = f"immortalwrt-x86-64-uefi-2026-12-10-{number}-attempt-2"
+        tag = f"terry-ci-firmware-{number}-{attempt}"
+        identity = f"repo={storage.REPO} run={number} attempt={attempt} sha={SHA} tag={tag}"
+        r.update(id=100 + number, name=tag, tag_name=tag, body="terry-ci-payload-v1 " + identity)
+        name = f"immortalwrt-x86-64-uefi-2026-12-10-{number}" + (f"-attempt-{attempt}" if attempt > 1 else "")
         r["assets"] = [{"name": n, "uploader": {"id": 41898282}, "state": "uploaded",
                         "size": 123, "digest": "sha256:" + "a" * 64} for n in ("manifest.json", name + ".zip")]
         a = {"id": 200 + number, "expired": False, "digest": "sha256:" + "b" * 64, "size_in_bytes": 456,
              "name": name, "created_at": r["created_at"], "workflow_run": {
                  "id": number, "head_sha": SHA, "head_branch": "main", "repository_id": 123, "head_repository_id": 123}}
-        run = dict(origin(r), id=number, run_number=number, conclusion="success", path=".github/workflows/build-router.yml")
+        run = dict(origin(r), id=number, run_number=number, run_attempt=attempt,
+                   conclusion="success", path=".github/workflows/build-router.yml")
         return r, a, run
 
-    def test_new_and_rollback_versions_survive_across_backends(self):
-        old, previous, new, other = [self.firmware(i, days) for i, days in [(1, 84), (2, 37), (3, 10), (4, 1)]]
+    def firmware_api(self, builds, overrides=None):
         def api(path, **kwargs):
-            if path.startswith("/git/ref/"):
-                return {"object": {"type": "commit", "sha": SHA}}
-            return (old, previous, new, other)[int(path.split("/")[3]) - 1][2]
-        with patch.object(storage, "api", side_effect=api):
+            if overrides and path in overrides:
+                return overrides[path]
+            for r, a, run in builds:
+                if path == "/git/ref/tags/" + r["tag_name"]:
+                    return {"ref": "refs/tags/" + r["tag_name"], "object": {"type": "commit", "sha": SHA}}
+                if path == f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}":
+                    return run
+                if path == f"/releases/{r['id']}":
+                    return r
+                if path == f"/actions/artifacts/{a['id']}":
+                    return a
+            if path.startswith("/actions/runs/") and kwargs.get("missing_ok"):
+                return None
+            self.fail(path)
+        return patch.object(storage, "api", side_effect=api)
+
+    def test_latest_verified_version_survives_across_backends(self):
+        builds = [self.firmware(i, days) for i, days in [(1, 6), (2, 5), (3, 2), (4, 1)]]
+        old, previous, new, other = builds
+        with self.firmware_api(builds):
             r, a, run = other
             run["conclusion"] = "failure"
-            # Newest has two copies. The old release and artifact belong to just one superseded build.
+            # The newest success has two copies. Only its durable release survives.
             self.assertEqual(storage.firmware_rotation([new[0], r, old[0], previous[0]], [a, new[1], old[1]], 123, NOW),
-                             {("release", 101), ("artifact", 201)})
-            # Expiring artifacts alone must not displace the last durable copy.
-            self.assertFalse(storage.firmware_rotation([old[0]], [previous[1], new[1]], 123, NOW))
+                             {("release", 101), ("artifact", 201), ("release", 102), ("artifact", 203)})
             run["conclusion"] = "success"
             r["assets"].pop()
             a["workflow_run"]["head_repository_id"] = 42
-            self.assertFalse(storage.firmware_rotation([old[0], previous[0], r], [a], 123, NOW))
+            self.assertEqual(storage.firmware_rotation([old[0], previous[0], r], [a], 123, NOW), {("release", 101)})
         with patch.object(storage, "api") as unused:
             storage.cleanup([old[0], previous[0]], 123, NOW)
             unused.assert_not_called()
 
+    def test_latest_artifact_only_build_replaces_last_release(self):
+        builds = [self.firmware(i, days) for i, days in [(1, 84), (2, 5), (3, 2)]]
+        old, previous, new = builds
+        artifacts = [previous[1], new[1]]
+        with self.firmware_api(builds):
+            self.assertEqual(storage.firmware_rotation([old[0]], artifacts, 123, NOW),
+                             {("artifact", 202), ("release", 101)})
+            self.assertEqual(storage.firmware_rotation([old[0], new[0]], artifacts, 123, NOW),
+                             {("artifact", 202), ("artifact", 203), ("release", 101)})
+            self.assertFalse(storage.firmware_rotation([old[0]], [], 123, NOW))
+            self.assertFalse(storage.firmware_rotation([], [new[1]], 123, NOW))
+            for fields in ({"expired": True}, {"expires_at": NOW.isoformat()}, {"expires_at": "invalid"}):
+                with self.subTest(fields=fields), patch.dict(new[1], fields):
+                    self.assertFalse(storage.firmware_rotation([old[0]], [new[1]], 123, NOW))
+
+    def test_changed_or_missing_winner_prevents_firmware_rotation(self):
+        old, new = self.firmware(1, 4), self.firmware(2, 1)
+        for path, releases, replacement in [
+                ("/releases/102", [old[0], new[0]], dict(new[0], assets=[])),
+                ("/actions/artifacts/202", [old[0]], dict(new[1], digest="sha256:" + "f" * 64))]:
+            for current in (None, replacement):
+                with self.subTest(path=path, missing=current is None), self.firmware_api([old, new], {path: current}):
+                    self.assertFalse(storage.firmware_rotation(releases, [new[1]], 123, NOW))
+
+    def test_retry_supersedes_only_a_previous_successful_attempt(self):
+        first = self.firmware(8, 1, attempt=1)
+        retry = self.firmware(8, 0.8, attempt=2)
+        retry[0]["id"], retry[1]["id"] = 118, 218
+        name = "terry-immortalwrt-25.12.2-x86_64_ext4_efi-20261210"
+        for r, a, run in (first, retry):
+            r["assets"][1]["name"] = name + ".zip"
+            a["name"] = name if run["run_attempt"] == 1 else name + "-attempt-2"
+        releases, artifacts = [retry[0], first[0]], [first[1], retry[1]]
+        with self.firmware_api([first, retry]):
+            with patch.dict(retry[2], conclusion="failure"):
+                self.assertEqual(storage.firmware_rotation(releases, artifacts, 123, NOW), {("artifact", 208)})
+            self.assertEqual(storage.firmware_rotation(releases, artifacts, 123, NOW),
+                             {("release", 108), ("artifact", 208), ("artifact", 218)})
+
     def test_new_names_rotate_by_run_even_on_the_same_day(self):
-        builds = [self.firmware(i, days) for i, days in [(1, 8), (2, 1), (3, 0.9), (4, 0.8)]]
+        builds = [self.firmware(i, days) for i, days in [(1, 6), (2, 1), (3, 0.9), (4, 0.8)]]
         first = builds[1]
         name = "terry-immortalwrt-25.12.2-x86_64_ext4_efi-20261210"
         for r, a, run in builds[1:]:
             r["assets"][1]["name"] = name + ".zip"
             a["name"] = name + "-attempt-2"
 
-        def api(path, **kwargs):
-            if path.startswith("/git/ref/"):
-                return {"object": {"type": "commit", "sha": SHA}}
-            run = builds[int(path.split("/")[3]) - 1][2]
-            return run if path.endswith("/" + str(run["run_attempt"])) else None
-
         def rotation():
             return storage.firmware_rotation([b[0] for b in builds], [b[1] for b in builds], 123, NOW)
 
-        with patch.object(storage, "api", side_effect=api):
-            self.assertEqual(rotation(), {("release", 101), ("artifact", 201),
-                                          ("release", 102), ("artifact", 202)})
+        with self.firmware_api(builds):
+            superseded = {("release", 101), ("artifact", 201), ("release", 103), ("artifact", 203), ("artifact", 204)}
+            self.assertEqual(rotation(), superseded | {("release", 102), ("artifact", 202)})
             first[0]["assets"][1]["name"] = name + "-attempt-2.zip"
             first[1]["name"] = name + "-attempt-3"
-            self.assertEqual(rotation(), {("release", 101), ("artifact", 201)})
+            self.assertEqual(rotation(), superseded)
             first[2]["run_attempt"] = 1
             first[1]["name"] = name
-            self.assertEqual(rotation(), {("release", 101), ("artifact", 201), ("artifact", 202)})
+            self.assertEqual(rotation(), superseded | {("artifact", 202)})
             for bad in ("20261209", "20261211", "20260230", "2026-12-10"):
                 first[1]["name"] = name.replace("20261210", bad)
-                self.assertEqual(rotation(), {("release", 101), ("artifact", 201)})
+                self.assertEqual(rotation(), superseded)
 
     def test_only_unchanged_old_artifacts_are_removed(self):
         repo = {"id": 123, "full_name": storage.REPO}
@@ -207,11 +254,15 @@ class CleanupTest(unittest.TestCase):
                 return artifacts[0]
             elif path == "/actions/artifacts/202":
                 return dict(artifacts[1], digest="changed")
+            elif path == "/actions/artifacts/203":
+                return artifacts[2]
+            elif path == "/actions/artifacts/204":
+                return artifacts[3]
             else:
                 self.fail(path)
         with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=api):
             storage.main()
-        self.assertEqual(removed, ["/actions/artifacts/201"])
+        self.assertEqual(removed, ["/actions/artifacts/201", "/actions/artifacts/203"])
 
     def test_atomic_tag_lease_preserves_concurrent_replacement(self):
         # Redirect the production HTTPS URL to an isolated bare repository; no network traffic.

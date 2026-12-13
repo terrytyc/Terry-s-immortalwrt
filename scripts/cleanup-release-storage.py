@@ -1,4 +1,4 @@
-"""Keep two verified firmware builds and the latest good checkpoint of each stage."""
+"""Keep one verified firmware archive and the latest good checkpoint of each stage."""
 
 import argparse
 import importlib.util
@@ -25,6 +25,8 @@ TAG = re.compile(rf"terry-ci-(?:(?:checkpoint-(source|toolchain|llvm|rust|packag
 DAYS = {"source": 1, "toolchain": 30, "llvm": 30, "rust": 30, "packages": 30, "firmware": 7}
 BUILD_PATHS = set(resolver.WORKFLOW_PREFIX)
 ARTIFACT_FIELDS = ("id", "name", "digest", "workflow_run", "created_at", "expired", "expires_at", "size_in_bytes")
+RELEASE_FIELDS = ("id", "tag_name", "target_commitish", "published_at", "assets", "name", "draft",
+                  "prerelease", "author", "body")
 BEIJING = timezone(timedelta(hours=8))
 FIRMWARE = re.compile(
     r"(?:immortalwrt-x86-64-uefi-[0-9]{4}-[0-9]{2}-[0-9]{2}-(?P<number>[1-9][0-9]*)"
@@ -113,6 +115,16 @@ def pages(path, key=None):
         page += 1
 
 
+def unchanged_copy(backend, listed):
+    """Recheck the surviving copy by immutable ID before retiring anything."""
+    if backend == "release":
+        path, fields = "/releases/", RELEASE_FIELDS
+    else:
+        path, fields = "/actions/artifacts/", ARTIFACT_FIELDS
+    current = api(path + str(listed["id"]), missing_ok=True)
+    return current and all(current.get(k) == listed.get(k) for k in fields)
+
+
 class Checkpoint(NamedTuple):
     tag: str
     saved: datetime
@@ -190,16 +202,7 @@ def checkpoint_rotation(releases, artifacts, repo_id, now):
                  for kind, copy in attempts[o].items() if (o, kind) != (newest, backend)}
         if not older:
             continue
-        # Confirm that the surviving copy has not disappeared or changed since listing.
-        winner = kept[backend].item
-        if backend == "release":
-            current = api(f"/releases/{winner['id']}", missing_ok=True)
-            fields = ("id", "tag_name", "target_commitish", "published_at", "assets", "name", "draft",
-                      "prerelease", "author", "body")
-        else:
-            current = api(f"/actions/artifacts/{winner['id']}", missing_ok=True)
-            fields = ARTIFACT_FIELDS
-        if current and all(current.get(k) == winner.get(k) for k in fields):
+        if unchanged_copy(backend, kept[backend].item):
             superseded.update(older)
         else:
             print(f"Skipping {stage} rotation: replacement changed or disappeared.")
@@ -268,7 +271,9 @@ def firmware_rotation(releases, artifacts, repo_id, now):
     for a in artifacts:
         origin = a.get("workflow_run") or {}
         match = FIRMWARE.fullmatch(a.get("name") or "")
+        expires = utc(a.get("expires_at"))
         if (not match or a.get("expired") is not False or not utc(a.get("created_at"))
+                or ("expires_at" in a and (not expires or expires <= now))
                 or not re.fullmatch("sha256:" + HEX, a.get("digest") or "") or a.get("size_in_bytes", 0) <= 0
                 or type(a.get("id")) is not int or type(origin.get("id")) is not int
                 or origin.get("repository_id") != repo_id or origin.get("head_repository_id") != repo_id
@@ -281,13 +286,23 @@ def firmware_rotation(releases, artifacts, repo_id, now):
         versions.setdefault(key, utc(a["created_at"]))
         copies["artifact", a["id"]] = key
 
-    keep = set(sorted(versions, key=versions.get, reverse=True)[:2])
-    # Actions archives expire on their own. Never lose the last durable recovery copy.
-    durable = [key for (kind, _), key in copies.items() if kind == "release"]
-    if durable:
-        keep.add(max(durable, key=versions.get))
-    print("Retaining firmware run/attempt:", sorted(keep))
-    return {copy for copy, key in copies.items() if key not in keep}
+    if not versions:
+        return set()
+    # A retry can be newer than a build with a higher run number. For the
+    # winning attempt keep only the durable ZIP if both channels contain it.
+    newest = max(versions, key=lambda key: (versions[key], int(key[0]), int(key[1])))
+    keep = max((copy for copy, key in copies.items() if key == newest),
+               key=lambda copy: (copy[0] == "release", copy[1]))
+    backend, item_id = keep
+    print(f"Retaining firmware: {newest[0]}/{newest[1]} ({backend} {item_id})")
+    if len(copies) == 1:
+        return set()
+    items = releases if backend == "release" else artifacts
+    winner = next(item for item in items if item.get("id") == item_id)
+    if not unchanged_copy(backend, winner):
+        print("Skipping firmware rotation: replacement changed or disappeared.")
+        return set()
+    return set(copies) - {keep}
 
 
 def cleanup(releases, repo_id, now, superseded=frozenset(), *, dry_run=False):
