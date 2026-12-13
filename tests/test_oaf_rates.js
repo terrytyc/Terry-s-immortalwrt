@@ -33,6 +33,7 @@ assert.match(read('controller/oaf_dashboard.lua'), /\.names\(resp_obj\.data\.use
 assert.match(users, /list_display_name = nickname \|\| hostname/);
 
 const markup = dashboard.replace(/<!--[\s\S]*?-->/g, '');
+assert.match(markup, /historyTraffic\s*=\s*echarts\.init\(\$\('#history-traffic-chart'\)\[0\], null, \{ renderer: 'canvas' \}\)/);
 for (const id of ['line-wan', 'wan-up-rate', 'wan-down-rate', 'mini-traffic', 'mini-traffic-label'])
 	assert.ok(markup.includes('id="' + id + '"'), 'Missing visible WAN element ' + id);
 assert.match(source(dashboard, 'updateInterfaceTraffic'), /updateWanRealtimeRate\(lastUp, lastDown\)/);
@@ -95,6 +96,20 @@ for (const [meta, origin] of [[{}, 'OAF'], [{ wan_start: '01:05:12' }, 'WAN']]) 
 		assert.ok(ui.chart.series[0].showSymbol);
 	}
 }
+// Leading, interior and future gaps must stay empty. A measured zero is valid.
+ui.updateHistoryTrafficChart({ wan_start: '01:19:26', hourly_traffic: [
+	{ hour: 2, traffic: { up_bytes: 12, down_bytes: 25 } },
+	{ hour: 1, traffic: { up_bytes: 0, down_bytes: 40 } },
+	{ hour: 4, traffic: { up_bytes: 9, down_bytes: 30 } }
+] }, 'today');
+assert.equal(ui.chart.animation, false);
+for (const series of ui.chart.series) {
+	assert.equal(series.type, 'line');
+	assert.ok(!series.connectNulls);
+	assert.equal(series.data.length, 24);
+}
+assert.deepEqual(Array.from(ui.chart.series[0].data).slice(0, 6), [null, 0, 12, null, 9, null]);
+assert.deepEqual(Array.from(ui.chart.series[1].data).slice(0, 6), [null, 40, 25, null, 30, null]);
 const flow = { date_str: '2026-01-02', wan_bytes: 46, wan_start: '01:05:12', up_bytes: 17, down_bytes: 29 };
 const requests = [];
 Object.assign(ui, {

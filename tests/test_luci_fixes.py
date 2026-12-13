@@ -38,6 +38,21 @@ class LuCIRepairs(unittest.TestCase):
             old = old.replace(before, after)
         self.assertEqual(old, new)
 
+    def test_history_renderer_repair_across_dashboard_layouts(self):
+        chart = "    " + fixes.HISTORY_INIT + "\n"
+        common = "\n" * 8 + "        historyTraffic.setOption({\n            series: []\n        });\n"
+        variants = [chart + extra + common for extra in ("    var barUserTraffic = init();\n", "")]
+        for stock in variants:
+            spec = fixes.plan("dashboard.htm", stock, oaf.patch_history_renderer(stock))
+            for other in variants:
+                result = other
+                for old, new in spec["edits"]:
+                    self.assertEqual(result.count(old), 1)
+                    result = result.replace(old, new)
+                self.assertEqual(result, oaf.patch_history_renderer(other))
+                self.assertIn("renderer: 'canvas'", result)
+                self.assertIn("animation: false", result)
+
     def test_appending_web_plans_preserves_original_contexts_across_assemblies(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

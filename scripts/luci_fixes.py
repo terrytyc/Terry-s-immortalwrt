@@ -17,6 +17,9 @@ WEB_FILES = ("display.js", "package-manager.js", "package-manager-call", "luci-a
 BAD = r"let parsed = type(server) == 'string' && match(server, /^(https?):\/\/([^\/@%\s?#]+)(\/[^?#]*)?$/);"
 GOOD = BAD.replace(r"\s", "[:space:]")
 GUARD = "function validate_bark_settings(data, previous, secrets) {"
+HISTORY_INIT = ("var historyTraffic = echarts.init($('#history-traffic-chart')[0], null, "
+                "{ renderer: FWX_ECHART_RENDERER });")
+HISTORY_CANVAS = HISTORY_INIT.replace("FWX_ECHART_RENDERER", "'canvas'")
 
 # The two OAF releases share controllers. Only these HTML templates differ.
 # Full input AND output hashes keep a compatible upgrade's unrelated edits.
@@ -24,9 +27,9 @@ GUARD = "function validate_bark_settings(data, previous, secrets) {"
 VIEWS = {
     "dashboard.htm": {
         "53c6e595f6b020c50a91d7b769c55ea53ef20056eae3364a1a2742650f1fad4f":
-            "b6c0f8670b83f9bd9a325c4a86812b9aeebf196eb6ecbd1c06e7ff581c019217",
+            "f7bfc1ef15927a711c614e37dc0f475da4bccb4eb9736018359763d0c51b1e6c",
         "e533704bbd0cef7597c5bab9c4d76822e33b44ddcbbca7fdaec7709da9d5f557":
-            "bb0eeaa356f18d3ae93d5a73065c75cf062efd0d2a5624cc79150def937a56d6",
+            "e24f2f677ec61535121c19d535c15c998d68e7bdffa864a288f01e6e6a3fb84f",
     },
     "user_status.htm": {
         "42b1754eb97ff4ae6d8252a83ff8b5783560f0024b2888bf9ba8366559a191d0":
@@ -62,13 +65,18 @@ def plan(name, before, after):
     hashes = {**VIEWS.get(name, {}), digest(before): digest(after)}
     # Upstream r3 replaced this tooltip with a jQuery text node. Keep the r2
     # escape as a separate, optional step in either direction.
-    optional = []
+    optional, exact = [], []
     if name == "dashboard.htm":
         a = "return displayName + '<br/>' +"
         b = "return escapeHtml(displayName) + '<br/>' +"
         optional = [[a, b]]
         before = before.replace(a, b)
-    return {"hashes": hashes, "optional": optional, "edits": edits(before, after)}
+        # The next chart was removed in r3. Match just this unique initializer
+        # so the repair works in either direction without changing other charts.
+        if before.count(HISTORY_INIT) == 1 and after.count(HISTORY_CANVAS) == 1:
+            exact.append([HISTORY_INIT, HISTORY_CANVAS])
+            before = before.replace(HISTORY_INIT, HISTORY_CANVAS)
+    return {"hashes": hashes, "optional": optional, "edits": exact + edits(before, after)}
 
 
 def read_rules(files, root):

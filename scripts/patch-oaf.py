@@ -64,7 +64,17 @@ def patch_list(text):
     return format_rate(text)
 
 
+def patch_history_renderer(text):
+    # With a leading gap ECharts 4.9 emits an invalid SVG area path ("Z M ...").
+    # Keep gaps and isolated samples, and redraw only this chart without transitions.
+    from luci_fixes import HISTORY_INIT, HISTORY_CANVAS
+    text = change(text, HISTORY_INIT, HISTORY_CANVAS)
+    return change(text, "        historyTraffic.setOption({",
+                  "        historyTraffic.setOption({\n            animation: false,")
+
+
 def patch_traffic(text):
+    text = patch_history_renderer(text)
     text = change(text, '<span class="stat-label"><%:Today Traffic%></span>',
                   '<span class="stat-label" id="mini-traffic-label"><%:Today Traffic%></span>')
     title = '                <div id="history-traffic-chart" class="chart-container"></div>'
