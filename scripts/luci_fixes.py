@@ -27,9 +27,9 @@ HISTORY_CANVAS = HISTORY_INIT.replace("FWX_ECHART_RENDERER", "'canvas'")
 VIEWS = {
     "dashboard.htm": {
         "53c6e595f6b020c50a91d7b769c55ea53ef20056eae3364a1a2742650f1fad4f":
-            "f7bfc1ef15927a711c614e37dc0f475da4bccb4eb9736018359763d0c51b1e6c",
+            "473856caabae3b55ddb8bd4690f223f88c79fdee2df281b80f54d7d99cb39391",
         "e533704bbd0cef7597c5bab9c4d76822e33b44ddcbbca7fdaec7709da9d5f557":
-            "e24f2f677ec61535121c19d535c15c998d68e7bdffa864a288f01e6e6a3fb84f",
+            "5f621100a17cf67a360b531fc21fd89b2ddeab118fa6e4ccc364bd47f5763b3a",
     },
     "user_status.htm": {
         "42b1754eb97ff4ae6d8252a83ff8b5783560f0024b2888bf9ba8366559a191d0":

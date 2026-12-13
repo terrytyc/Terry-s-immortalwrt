@@ -75,6 +75,15 @@ def patch_history_renderer(text):
 
 def patch_traffic(text):
     text = patch_history_renderer(text)
+    # Let ECharts measure the WAN rate labels again after a scale change or resize.
+    grid = """            grid: {
+                left: '8%',
+                right: '3%',
+                top: '15%',
+                bottom: '3%',
+                containLabel: false
+            },"""
+    text = change(text, grid, grid.replace("'8%'", "8").replace("containLabel: false", "containLabel: true"))
     text = change(text, '<span class="stat-label"><%:Today Traffic%></span>',
                   '<span class="stat-label" id="mini-traffic-label"><%:Today Traffic%></span>')
     title = '                <div id="history-traffic-chart" class="chart-container"></div>'
