@@ -183,11 +183,12 @@ def trusted_run(run, origin, repo_id):
 
 # Only jobs that actually published a build qualify. Cache-only runs keep pointing at the original IDs.
 PRODUCERS = {
-    "toolchain / toolchain": ("toolchain", ("Download sources and compile tools, cross-toolchain and kernel",
+    "source": ("toolchain / toolchain", ("Snapshot this run's resolved sources", "Save the current sources for downstream jobs")),
+    "toolchain": ("toolchain / toolchain", ("Download sources and compile tools, cross-toolchain and kernel",
                                            "Run ./.github/actions/save-state")),
-    "rust / rust": ("rust", ("Compile and install the Rust toolchain", "Save the compiled Rust checkpoint")),
-    "rust / llvm": ("llvm", ("Compile the bundled LLVM", "Save the LLVM checkpoint")),
-    "firmware / firmware": ("packages", ("Compile the firmware packages from source", "Save the compiled packages checkpoint",
+    "rust": ("rust / rust", ("Compile and install the Rust toolchain", "Save the compiled Rust checkpoint")),
+    "llvm": ("rust / llvm", ("Compile the bundled LLVM", "Save the LLVM checkpoint")),
+    "packages": ("firmware / firmware", ("Compile the firmware packages from source", "Save the compiled packages checkpoint",
                                         "Validate and collect the firmware")),
 }
 
@@ -200,24 +201,25 @@ def producers(jobs, origin, prefix):
                 or job.get("status") != "completed" or job.get("conclusion") != "success"):
             continue
         name = job.get("name", "")
-        if not name.startswith(prefix) or name[len(prefix):] not in PRODUCERS:
-            continue
-        stage, required = PRODUCERS[name[len(prefix):]]
         completed = {step["name"]: step for step in job.get("steps", []) if step.get("conclusion") == "success"}
-        if all(step in completed for step in required):
-            # Every producer names its save step second, between compilation and any later verification.
-            stages.setdefault(stage, []).append(completed[required[1]])
+        for stage, (producer, required) in PRODUCERS.items():
+            if name == prefix + producer and all(step in completed for step in required):
+                # Each stage names its save step second. A single job may publish multiple stages.
+                stages.setdefault(stage, []).append(completed[required[1]])
     return stages
 
 
-def published_during_save(obj, saves):
-    if obj.backend == "artifact":
-        return True  # Actions binds native artifacts to a run in its API.
+def during_save(stamp, saves):
     for step in saves:
         start, end = timestamp(step.get("started_at")), timestamp(step.get("completed_at"))
-        if start and end and start <= obj.published <= end:
+        if start and end and start <= stamp <= end:
             return True
     return False
+
+
+def published_during_save(obj, saves):
+    # Actions binds native artifacts to a run in its API.
+    return obj.backend == "artifact" or during_save(obj.published, saves)
 
 
 def priority(entry):

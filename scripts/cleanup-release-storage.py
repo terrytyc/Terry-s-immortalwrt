@@ -1,20 +1,30 @@
-"""Keep the current and previous verified firmware, and expire build checkpoints."""
+"""Keep two verified firmware builds and the latest good checkpoint of each stage."""
 
+import argparse
+import importlib.util
 import json
 import os
 import re
 import subprocess
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
+from typing import NamedTuple
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
+# Cleanup must recognize the same producers and complete archives as the build.
+spec = importlib.util.spec_from_file_location("resolver", Path(__file__).with_name("resolve-toolchain-checkpoint.py"))
+resolver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(resolver)
 REPO = "terrytyc/Terry-s-immortalwrt"
 HEX = r"[0-9a-f]{64}"
 TAG = re.compile(rf"terry-ci-(?:(?:checkpoint-(source|toolchain|llvm|rust|packages))|(firmware))-"
                  rf"([1-9][0-9]*)-([1-9][0-9]*)(?:-({HEX}))?(?:-({HEX}))?")
 DAYS = {"source": 1, "toolchain": 30, "llvm": 30, "rust": 30, "packages": 30, "firmware": 7}
-BUILD_PATHS = {".github/workflows/build-router.yml", ".github/workflows/build.yml"}
+BUILD_PATHS = set(resolver.WORKFLOW_PREFIX)
+ARTIFACT_FIELDS = ("id", "name", "digest", "workflow_run", "created_at", "expired", "expires_at", "size_in_bytes")
 BEIJING = timezone(timedelta(hours=8))
 FIRMWARE = re.compile(
     r"(?:immortalwrt-x86-64-uefi-[0-9]{4}-[0-9]{2}-[0-9]{2}-(?P<number>[1-9][0-9]*)"
@@ -66,7 +76,7 @@ def expired(release, now, *, rotate=False):
     published = utc(release.get("published_at"))
     if created is None or (release["draft"] and release.get("published_at") is not None) or (not release["draft"] and not published):
         return None
-    deadline = now if rotate and firmware else now - timedelta(days=DAYS[stage])
+    deadline = now if rotate and not release["draft"] else now - timedelta(days=DAYS[stage])
     if max(created, published or created) > deadline:
         return None
     return run, attempt, sha, deadline
@@ -101,6 +111,99 @@ def pages(path, key=None):
         if len(items) < 100:
             return
         page += 1
+
+
+class Checkpoint(NamedTuple):
+    tag: str
+    saved: datetime
+    item: dict
+
+
+def checkpoint_rotation(releases, artifacts, repo_id, now):
+    """Only a successful build can supersede older products of the same stage."""
+    @lru_cache(maxsize=None)
+    def producer(origin):
+        path = f"/actions/runs/{origin.run}/attempts/{origin.attempt}"
+        run = api(path, missing_ok=True)
+        if not run or not resolver.trusted_run(run, origin, str(repo_id)):
+            return None, {}
+        jobs = pages(path + "/jobs", "jobs")
+        return run, resolver.producers(jobs, origin, resolver.WORKFLOW_PREFIX[run["path"]])
+
+    groups = {}
+    for backend, items in (("release", releases), ("artifact", artifacts)):
+        for item in items:
+            release = backend == "release"
+            tag = (item.get("tag_name") or "") if release else "terry-ci-" + (item.get("name") or "")
+            match = TAG.fullmatch(tag)
+            if not match or not match[1] or not resolver.positive(item.get("id")):
+                continue
+            stage, _, number, attempt, key, partial = match.groups()
+            stamp = item.get("published_at" if release else "created_at")
+            saved = utc(stamp)
+            if (not key or bool(partial) != (stage == "packages") or not saved
+                    or not now - timedelta(days=DAYS[stage]) < saved <= now):
+                continue
+            if release:
+                if (item.get("draft") or not expired(item, now, rotate=True)
+                        or not resolver.sealed_assets(item.get("assets"))
+                        or any(a["uploader"].get("id") != 41898282 for a in item["assets"])):
+                    continue
+                sha = item["target_commitish"]
+                ref = api("/git/ref/tags/" + tag, missing_ok=True)
+                if (not ref or ref.get("ref") != "refs/tags/" + tag or ref.get("object", {}).get("sha") != sha
+                        or ref["object"].get("type") != "commit"):
+                    continue
+            else:
+                sha = resolver.artifact_sha(item, number, str(repo_id), now)
+                if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                    continue
+            origin = resolver.Origin(int(number), int(attempt), sha)
+            run, stages = producer(origin)
+            if stage not in stages or not matches_run(run, repo_id, (number, attempt, sha, now),
+                                                      {"created_at": stamp, "published_at": stamp}):
+                continue
+            if not resolver.during_save(saved, stages[stage]):
+                continue
+            copies = groups.setdefault(stage, {}).setdefault(origin, {})
+            # A second same-backend object or a conflicting fingerprint is ambiguous.
+            copies[backend] = None if backend in copies else Checkpoint(tag, saved, item)
+
+    superseded = set()
+    for stage, attempts in groups.items():
+        versions = {}
+        for origin, copies in attempts.items():
+            if None in copies.values() or len({copy.tag for copy in copies.values()}) != 1:
+                continue
+            preferred = copies.get("release") or copies["artifact"]
+            versions[origin] = (preferred.saved, origin)
+        successful = [o for o in versions if producer(o)[0].get("conclusion") == "success"]
+        if not successful:
+            continue
+        newest = max(successful, key=versions.get)
+        kept = attempts[newest]
+        backend = "release" if "release" in kept else "artifact"
+        print(f"Retaining {stage}: {newest.run}/{newest.attempt} ({backend})")
+        # A later failed run cannot evict a good checkpoint. Its successful stages
+        # can themselves be retired once a newer verified replacement exists.
+        older = {(kind, copy.item["id"]) for o in versions if versions[o] <= versions[newest]
+                 for kind, copy in attempts[o].items() if (o, kind) != (newest, backend)}
+        if not older:
+            continue
+        # Confirm that the surviving copy has not disappeared or changed since listing.
+        winner = kept[backend].item
+        if backend == "release":
+            current = api(f"/releases/{winner['id']}", missing_ok=True)
+            fields = ("id", "tag_name", "target_commitish", "published_at", "assets", "name", "draft",
+                      "prerelease", "author", "body")
+        else:
+            current = api(f"/actions/artifacts/{winner['id']}", missing_ok=True)
+            fields = ARTIFACT_FIELDS
+        if current and all(current.get(k) == winner.get(k) for k in fields):
+            superseded.update(older)
+        else:
+            print(f"Skipping {stage} rotation: replacement changed or disappeared.")
+    return superseded
 
 
 def firmware_rotation(releases, artifacts, repo_id, now):
@@ -187,7 +290,7 @@ def firmware_rotation(releases, artifacts, repo_id, now):
     return {copy for copy, key in copies.items() if key not in keep}
 
 
-def cleanup(releases, repo_id, now, superseded=frozenset()):
+def cleanup(releases, repo_id, now, superseded=frozenset(), *, dry_run=False):
     failed = removed = 0
     for listed in releases:
         rotate = ("release", listed.get("id")) in superseded
@@ -208,12 +311,16 @@ def cleanup(releases, repo_id, now, superseded=frozenset()):
                 continue
             number, attempt, sha, _ = identity
             run = api(f"/actions/runs/{number}/attempts/{attempt}", missing_ok=True)
-            if not run or not matches_run(run, repo_id, identity, release):
+            if (not run or not matches_run(run, repo_id, identity, release)
+                    or (rotate and tag.startswith("terry-ci-checkpoint-") and run.get("path") not in BUILD_PATHS)):
                 continue
             ref = api("/git/ref/tags/" + tag, missing_ok=True)
             if ref is not None and (ref.get("ref") != "refs/tags/" + tag or (ref.get("object") or {}).get("type") != "commit"
                                     or ref["object"].get("sha") != sha):
                 print("Preserving release with a changed tag:", tag)
+                continue
+            if dry_run:
+                print("Would remove release:", tag)
                 continue
             # Removing the tag first leaves the provenance record available if a normal release deletion has to be retried.
             # GitHub protects the tag until its immutable release has been removed.
@@ -224,16 +331,25 @@ def cleanup(releases, repo_id, now, superseded=frozenset()):
             if ref and immutable:
                 delete_tag(tag, sha)
             removed += 1
-            print("Expired:", tag)
+            print("Superseded:" if rotate else "Expired:", tag)
         except (OSError, subprocess.CalledProcessError) as exc:
             failed += 1
             print(f"::warning::Cleanup failed for {tag}: {exc}")
-    print(f"Expired {removed} CI releases.")
+    print(f"Removed {removed} CI releases.")
     if failed:
         raise RuntimeError(f"Cleanup failed for {failed} releases.")
 
 
-def main():
+def build_active():
+    for path in BUILD_PATHS:
+        active = api(f"/actions/workflows/{path.split('/')[-1]}/runs?branch=main&status=in_progress&per_page=1")
+        if active["total_count"]:
+            print("Build in progress, deferring cleanup.")
+            return True
+    return False
+
+
+def main(*, dry_run=False):
     if os.environ.get("GITHUB_REPOSITORY") != REPO:
         raise ValueError("Unexpected repository.")
     repository = api()
@@ -241,25 +357,31 @@ def main():
             or str(repository.get("id")) != os.environ.get("GITHUB_REPOSITORY_ID")):
         raise ValueError("Repository identity mismatch.")
     # An older compiler checkpoint may still be in use by a newer build.
-    for path in BUILD_PATHS:
-        active = api(f"/actions/workflows/{path.split('/')[-1]}/runs?branch=main&status=in_progress&per_page=1")
-        if active["total_count"]:
-            print("Build in progress, deferring cleanup.")
-            return
+    if build_active():
+        return
     releases = list(pages("/releases"))
     artifacts = list(pages("/actions/artifacts", "artifacts"))
     now = datetime.now(timezone.utc)
     superseded = firmware_rotation(releases, artifacts, repository["id"], now)
+    superseded.update(checkpoint_rotation(releases, artifacts, repository["id"], now))
+    # A build could have started while we were checking the producer jobs.
+    if (superseded or any(expired(r, now) for r in releases)) and build_active():
+        return
     for a in artifacts:
         if ("artifact", a["id"]) not in superseded:
             continue
         path = f"/actions/artifacts/{a['id']}"
         current = api(path, missing_ok=True)
-        if current and all(current.get(k) == a[k] for k in ("id", "name", "digest", "workflow_run", "created_at")):
+        if current and all(current.get(k) == a.get(k) for k in ARTIFACT_FIELDS):
+            if dry_run:
+                print("Would remove artifact:", a["name"])
+                continue
             api(path, method="DELETE", missing_ok=True)
-            print("Removed old firmware artifact:", a["name"])
-    cleanup(releases, repository["id"], now, superseded)
+            print("Removed old artifact:", a["name"])
+    cleanup(releases, repository["id"], now, superseded, dry_run=dry_run)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="Report removals without changing releases, tags or artifacts")
+    main(dry_run=parser.parse_args().dry_run)

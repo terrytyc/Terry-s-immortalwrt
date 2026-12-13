@@ -1,9 +1,14 @@
-name: 保留当前固件和上一版，清理到期的编译缓存
+name: 各阶段保留最新检查点，固件保留两版
 
 on:
   schedule:
     - cron: '23 3 * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 仅预览清理清单，不删除任何文件或标签
+        type: boolean
+        default: false
   workflow_run:
     workflows: ["一键更新源码并编译", "Build ImmortalWrt"]
     types: [completed]
@@ -29,7 +34,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
-      - name: Rotate verified firmware and remove expired checkpoints
+      - name: Test checkpoint and firmware retention
+        run: |
+          python3 tests/test_checkpoint_rotation.py
+          python3 tests/test_cleanup_release_storage.py
+          python3 tests/test_resolve_checkpoint.py
+      - name: Rotate verified firmware and per-stage checkpoints
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/cleanup-release-storage.py
+          PREVIEW: ${{ inputs.dry_run || false }}
+        run: |
+          args=()
+          if [[ "$PREVIEW" == true ]]; then args+=(--dry-run); fi
+          python3 scripts/cleanup-release-storage.py "${args[@]}"
