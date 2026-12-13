@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import time
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -143,7 +144,18 @@ def release_sha(item, tag, repo, run_id, attempt, published, now):
         return sha
 
 
-def candidate_groups(items, repo, repo_id, current_run, keys, mode, backend):
+def fingerprint_miss(stage, mode, domain):
+    if stage == "packages":
+        if mode == "partial":
+            return "局部复用基础指纹不同，无法只重编 LuCI 资源"
+        if domain == os.getenv("PARTIAL_KEY"):
+            return "整包指纹不同但局部复用基础一致，可尝试单独重编 LuCI 资源"
+        return "整包指纹不同"
+    return {"toolchain": "工具链或内核输入指纹不同", "llvm": "LLVM 或其构建依赖指纹不同",
+            "rust": "Rust 或其构建依赖指纹不同"}[stage]
+
+
+def candidate_groups(items, repo, repo_id, current_run, keys, mode, backend, misses):
     groups = {}
     now = datetime.now(timezone.utc)
     for item in items:
@@ -160,20 +172,31 @@ def candidate_groups(items, repo, repo_id, current_run, keys, mode, backend):
         stage, run_id, attempt, full_key, domain = match.groups()
         if stage not in keys or run_id == current_run or (stage == "packages") != (domain is not None):
             continue
-        if (domain if mode == "partial" else full_key) != keys[stage]:
-            continue
         published = timestamp(item.get("published_at")) if backend == "release" else None
+        if backend == "release" and published and published <= now - RELEASE_LIFETIME:
+            misses[stage]["Release 超过 30 天"] += 1
+            continue
+        if backend == "artifact" and (item.get("expired") is True or
+                                      (expires := timestamp(item.get("expires_at"))) and expires <= now):
+            misses[stage]["Actions 产物已过期"] += 1
+            continue
+        if (domain if mode == "partial" else full_key) != keys[stage]:
+            misses[stage][fingerprint_miss(stage, mode, domain)] += 1
+            continue
         sha = (release_sha(item, tag, repo, run_id, attempt, published, now) if backend == "release"
                else artifact_sha(item, run_id, repo_id, now))
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            misses[stage]["来源、元数据或文件完整性校验未通过"] += 1
             continue
         stages = groups.setdefault(Origin(int(run_id), int(attempt), sha), {})
         # A producing attempt must identify exactly one object for this stage on each backend.
+        if stage in stages:
+            misses[stage]["同一构建重复发布"] += 1
         stages[stage] = None if stage in stages else Artifact(item["id"], full_key, backend, published)
     return groups
 
 
-def catalog(repo, repo_id, current_run, keys, mode, backend):
+def catalog(repo, repo_id, current_run, keys, mode, backend, misses):
     endpoint = f"repos/{repo}"
     if backend == "release":
         repository = api(endpoint)
@@ -184,7 +207,7 @@ def catalog(repo, repo_id, current_run, keys, mode, backend):
         items = api(f"{endpoint}/releases?per_page=100", "releases")
     else:
         items = api(f"{endpoint}/actions/artifacts?per_page=100", "artifacts")
-    return candidate_groups(items, repo, repo_id, current_run, keys, mode, backend)
+    return candidate_groups(items, repo, repo_id, current_run, keys, mode, backend, misses)
 
 
 def trusted_run(run, origin, repo_id):
@@ -248,14 +271,16 @@ def priority(entry):
     return len(stages), "toolchain" in stages, "rust" in stages, origin
 
 
-def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failures=None):
+def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failures=None, misses=None):
     endpoint = f"repos/{repo}/actions"
     groups = {}
     if failures is None:
         failures = {}
+    if misses is None:
+        misses = defaultdict(Counter)
     for backend in ("release", "artifact"):
         try:
-            candidates = catalog(repo, repo_id, current_run, keys, mode, backend)
+            candidates = catalog(repo, repo_id, current_run, keys, mode, backend, misses)
         except API_ERRORS:
             failures[backend] = set(keys)
             continue
@@ -269,16 +294,25 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failu
     candidates.sort(key=priority, reverse=True)
     if mode == "partial":
         # Only inspect recent candidates; the caller downloads at most one for offline dependency checks.
+        if len(candidates) > PARTIAL_CANDIDATE_LIMIT:
+            misses["packages"]["超出最近候选检查范围"] += len(candidates) - PARTIAL_CANDIDATE_LIMIT
         candidates = candidates[:PARTIAL_CANDIDATE_LIMIT]
     verified = []
     found = set()
     for origin, members in candidates:
         if not members or not compatible_revision(origin.sha, current_sha):
+            for stage in members:
+                misses[stage]["提交不在当前历史中或指纹格式不兼容"] += 1
             continue
         attempt_url = f"{endpoint}/runs/{origin.run}/attempts/{origin.attempt}"
         try:
             run = api(attempt_url)
-            if not trusted_run(run, origin, repo_id) or (mode != "compilers" and run.get("conclusion") != "success"):
+            if not trusted_run(run, origin, repo_id):
+                for stage in members:
+                    misses[stage]["原工作流记录缺失、未完成或来源不符"] += 1
+                continue
+            if mode != "compilers" and run.get("conclusion") != "success":
+                misses["packages"]["原固件构建未成功"] += 1
                 continue
             jobs = api(f"{attempt_url}/jobs?per_page=100", "jobs")
             stages = producers(jobs, origin, WORKFLOW_PREFIX[run["path"]])
@@ -291,6 +325,8 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failu
                 if stage in stages and published_during_save(obj, stages[stage]):
                     matched[stage] = obj
                     break
+            else:
+                misses[stage]["发布时间与保存步骤不符" if stage in stages else "缺少成功的编译、保存或验收步骤"] += 1
         if mode != "compilers" and "packages" in matched:
             artifact = matched["packages"]
             return {"run-id": origin.run, "attempt": origin.attempt, "sha": origin.sha,
@@ -334,8 +370,9 @@ def main():
     if not all(re.fullmatch(KEY, key) for key in keys.values()) or os.environ["GITHUB_REF"] != "refs/heads/main":
         raise SystemExit("Invalid checkpoint keys or branch.")
     failures = {}
+    misses = defaultdict(Counter)
     values.update(select_checkpoint(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REPOSITORY_ID"],
-                                    os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"], keys, mode, failures))
+                                    os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"], keys, mode, failures, misses))
     hits = {stage for stage in keys if values["base-id" if stage == "toolchain" else stage + "-id"]}
     missing = set(keys) - hits
     if "rust" in hits:  # A complete Rust checkpoint does not require the LLVM intermediate.
@@ -351,6 +388,11 @@ def main():
     elif missing:
         summary.append("无匹配检查点 " + "、".join(sorted(missing)))
     message = "，".join(summary)
+    if missing and not unavailable:
+        # Only emit fixed reason strings. Never put repository metadata in workflow commands.
+        for stage in sorted(missing):
+            detail = "、".join(f"{label}（{n}）" for label, n in misses[stage].most_common())
+            message += f"\n- {stage} — {detail or '未找到该阶段的历史检查点'}"
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(path).open("a", encoding="utf-8") as f:
             print(message, file=f)

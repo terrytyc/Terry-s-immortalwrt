@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import luci_fixes as fixes
@@ -61,6 +62,16 @@ class LuCIRepairs(unittest.TestCase):
                 self.assertEqual(result, oaf.patch_history_renderer(other))
                 self.assertIn("renderer: 'canvas'", result)
                 self.assertIn("animation: false", result)
+
+    def test_dashboard_upgrade_requires_a_verified_original_and_output(self):
+        stock, legacy, updated = "stock page", "legacy page", "updated page"
+        spec = fixes.plan("dashboard.htm", stock, legacy)
+        with patch.dict(fixes.VIEWS, {"dashboard.htm": {fixes.digest(stock): fixes.digest(updated)}}):
+            self.assertEqual(fixes.renew_dashboard_plan(spec, legacy, updated),
+                             fixes.plan("dashboard.htm", stock, updated))
+            for page, output in [(legacy * 2, updated), (legacy + " extra", updated), (legacy, "unknown")]:
+                with self.assertRaises(ValueError):
+                    fixes.renew_dashboard_plan(spec, page, output)
 
     def test_appending_web_plans_preserves_original_contexts_across_assemblies(self):
         with tempfile.TemporaryDirectory() as directory:

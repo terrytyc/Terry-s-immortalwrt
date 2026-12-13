@@ -372,6 +372,7 @@ class CheckpointTest(unittest.TestCase):
                     patch.object(resolver, "api", h.api), patch.object(resolver, "compatible_revision", return_value=True):
                 resolver.main()
                 self.assertIn("无匹配检查点", summary.read_text(encoding="utf-8"))
+                self.assertIn("未找到该阶段的历史检查点", summary.read_text(encoding="utf-8"))
                 self.assertIn("packages-id=\n", result.read_text())
                 h.add("packages", 2, 30, domain=DOMAIN)
                 h.unavailable.add("jobs")
@@ -381,6 +382,37 @@ class CheckpointTest(unittest.TestCase):
                 resolver.main()
                 self.assertIn("packages-id=30", result.read_text())
                 self.assertIn("未能核实 release", summary.read_text(encoding="utf-8"))
+
+    def test_summary_explains_age_key_and_validation_misses_without_extra_queries(self):
+        h = History()
+        h.add("packages", 1, 10, domain=DOMAIN)
+        h.artifacts[-1]["expired"] = True
+        h.add_release("packages", 2, 20, domain=DOMAIN)["published_at"] = (h.time - timedelta(days=31)).isoformat()
+        h.add_release("packages", 3, 30, key="7" * 64, domain=DOMAIN)
+        h.add_release("packages", 4, 40, domain=DOMAIN)
+        h.runs[4, 1]["conclusion"] = "failure"
+        h.add_release("packages", 5, 50, domain=DOMAIN)
+        h.jobs[5, 1][0]["steps"][-1]["conclusion"] = "skipped"
+        h.add_release("packages", 6, 60, domain=DOMAIN)["published_at"] = (h.time + timedelta(minutes=4)).isoformat()
+        h.add("packages", 7, 70, key="8" * 64, domain="9" * 64)
+        with tempfile.TemporaryDirectory() as temp:
+            summary = Path(temp) / "summary"
+            env = {"CACHE_KEY": FULL, "PARTIAL_KEY": DOMAIN, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": REPO,
+                   "GITHUB_REPOSITORY_ID": REPO_ID, "GITHUB_RUN_ID": "99", "GITHUB_SHA": SHA,
+                   "GITHUB_OUTPUT": str(Path(temp) / "output"), "GITHUB_STEP_SUMMARY": str(summary)}
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", "--packages"]), \
+                    patch.object(resolver, "api", h.api), patch.object(resolver, "compatible_revision", return_value=True):
+                resolver.main()
+                reason = summary.read_text(encoding="utf-8")
+                for text in ("产物已过期", "超过 30 天", "可尝试单独重编 LuCI", "原固件构建未成功",
+                             "缺少成功的编译", "发布时间与保存步骤不符", "整包指纹不同（1）"):
+                    self.assertIn(text, reason)
+                self.assertFalse(any(f"/runs/{i}/" in url for i in (1, 2, 3, 7) for url in h.queries))
+                h.artifacts = h.artifacts[-1:]
+                h.releases.clear()
+                with patch("sys.argv", ["resolver", "--partial-packages"]), patch.dict(os.environ, CACHE_KEY=DOMAIN):
+                    resolver.main()
+                self.assertIn("局部复用基础指纹不同", summary.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

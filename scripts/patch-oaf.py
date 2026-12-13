@@ -5,7 +5,7 @@ import argparse
 import re
 from pathlib import Path
 
-from luci_fixes import fit_wan_axis, prepare, upstream_ready
+from luci_fixes import POLL_INIT, RESIZE_ALL, RESIZE_CHANGED, fit_wan_axis, prepare, upstream_ready
 from luci_patch_files import PatchSet
 
 VIEWS = "usr/lib/lua/luci/view/oaf/"
@@ -56,6 +56,55 @@ def patch_dashboard(text):
     text = change(text, "        fetchDashboardCommon();\n    }, 3000);",
                   "        fetchDashboardCommon();\n        fetchActiveUsers();\n    }, 2000);")
     return format_rate(text)
+
+
+def tune_dashboard(text):
+    """Only replace the known polling loop. Leave the history scale and POSTs alone."""
+    if "function syncDashboardPolling()" in text:
+        return text
+    old = """    fetchDashboardCommon();
+    fetchActiveUsers();
+    fetchDashboardData();
+    fetchAllAppTypeStats();
+    initAppStatsCustomSwitch();
+    initTrafficStatsCustomSwitch();
+    bindTopStatNav();
+
+    setInterval(function(){
+        fetchDashboardCommon();
+        fetchActiveUsers();
+    }, 2000);
+
+    setTimeout(function(){
+        setInterval(function(){
+            fetchDashboardData();
+            fetchAllAppTypeStats();
+            if (!wanFlow && currentTrafficStatsType === 'today') {
+                fetchHistoryTrafficData(currentTrafficStatsType);
+            }
+        }, 3000);
+    }, 1500);"""
+    helper = Path(__file__).with_name("oaf-dashboard.js").read_text(encoding="utf-8")
+    text = change(text, old, POLL_INIT)
+    # Define the pending map ahead of even the first request.
+    anchor = "    function fetchDashboardCommon(){"
+    text = change(text, anchor, helper.rstrip() + "\n\n" + anchor)
+    for name in ("fetchDashboardCommon", "fetchDashboardData", "fetchActiveUsers", "fetchHistoryTrafficData",
+                 "fetchAppTypeStats", "fetchAllAppTypeStats"):
+        start = text.index("    function " + name + "(")
+        end = text.index("\n    }", start)
+        old = text[start:end]
+        new, count = re.subn(r"new XHR\(\)\.get\(([^,\n]+), null, function\(x, data\)",
+                             r"dashboardGet(\1, function(x, data)", old)
+        if count != 1:
+            raise ValueError("Unexpected OAF request in " + name)
+        text = change(text, old, new)
+    # Both known templates have exactly one live update and a separate sample/demo function.
+    start = text.index("    function updateInterfaceTraffic(")
+    end = text.index("\n    }", start)
+    old = text[start:end]
+    text = change(text, old, change(old, "calculateYAxisInterval(maxValue)", "wanRateInterval(maxValue)"))
+    return change(text, RESIZE_ALL, RESIZE_CHANGED)
 
 
 def patch_list(text):
@@ -243,6 +292,8 @@ def patch(root, install_hook=False):
     base = all(markers) and data[ctrl].count(MARK) == 3 and data[user].count(MARK) == 2
     if native or (base and data[ctrl].count(TRAFFIC) == 2 and 'id="traffic-source"' in data[dashboard]):
         data[dashboard] = fit_wan_axis(data[dashboard])
+        if not native and "function calculateYAxisInterval(max)" in data[dashboard]:
+            data[dashboard] = tune_dashboard(data[dashboard])
         if install_hook:
             prepare(files, root, {}, {} if native else data, reuse=not native)
         if data[dashboard] != original[dashboard]:
@@ -259,7 +310,7 @@ def patch(root, install_hook=False):
         data[ctrl] = hook(data[ctrl], "get_daily_top_users", "names(resp_obj.data.users)")
         data[user] = hook(data[user], "get_user_basic_info", "names({resp_obj.data})")
         data[user] = hook(data[user], "get_all_users", "users(resp_obj.data.list)")
-    data[dashboard] = fit_wan_axis(patch_traffic(data[dashboard]))
+    data[dashboard] = tune_dashboard(fit_wan_axis(patch_traffic(data[dashboard])))
     data[ctrl] = hook(data[ctrl], "get_global_traffic_stats", "hourly(resp_obj.data)", TRAFFIC)
     data[ctrl] = hook(data[ctrl], "get_history_traffic_stats", "history(resp_obj.data)", TRAFFIC)
     if install_hook:

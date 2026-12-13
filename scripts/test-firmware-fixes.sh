@@ -19,5 +19,6 @@ bash tests/stage-state.sh
 for suite in tests/test_*.lua; do
     lua5.1 "$suite"
 done
+node tests/test_oaf_polling.js
 node tests/test_onliner.js
 node tests/test_terry_performance.js

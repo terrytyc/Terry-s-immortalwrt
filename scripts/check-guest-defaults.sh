@@ -98,6 +98,60 @@ luci_repairs() {
         test -s /usr/share/terry-oaf/luci-fixes.json &&
         lua /usr/libexec/terry-luci-fixes --check
 }
+# Run only in the disposable two-port guest. The hook intentionally exits zero
+# even if repair fails, so check the installed bytes and the second invocation.
+luci_apk_post_commit() (
+    view=/usr/lib/lua/luci/view/oaf/dashboard.htm
+    hook=/lib/apk/commit_hooks.d/95-terry-luci
+    work=$view.probe
+    umask 077
+    [ -f "$view" ] && [ ! -L "$view" ] && mkdir "$work" || exit 1
+    trap 'if [ -f "$work/original" ]; then mv -f "$work/original" "$view" || exit 1; fi
+          rm -f "$work/stale" "$work/repaired" && rmdir "$work" || exit 1' EXIT
+    trap 'exit 1' HUP INT TERM
+    # Preserve the page's mode and never inject synthetic JS into a new layout.
+    cp -p "$view" "$work/stale" || exit 1
+    lua - "$view" >"$work/stale" <<'LUA'
+local fit = dofile("/usr/share/terry-oaf/wan-axis.lua")
+local page = assert(io.open(arg[1], "rb"))
+local text = assert(page:read("*a"))
+page:close()
+if fit(text) ~= text then os.exit(77) end
+local stale
+for start, options in text:gmatch("lineWan%s*%.%s*setOption%s*%(%s*()(%b{})") do
+    local pos, grid = options:match([=[[%s,{]['"]?grid['"]?%s*:%s*()(%b{})]=])
+    if grid then
+        local old, left = grid:gsub([=[(['"]?left['"]?%s*:%s*)8(%s*[,}])]=], "%1'8%%'%2")
+        local clipped, label = old:gsub([=[(['"]?containLabel['"]?%s*:%s*)true(%s*[,}])]=], "%1false%2")
+        if left == 1 and label == 1 then
+            if stale then os.exit(77) end
+            local at = start + pos - 1
+            stale = text:sub(1, at-1) .. clipped .. text:sub(at+#grid)
+        end
+    end
+end
+if not stale then os.exit(78) end
+assert(stale ~= text and fit(stale) == text)
+assert(io.write(stale))
+LUA
+    case $? in
+        0) ;;
+        77) printf '\nTERRY_SKIP luci-apk-post-commit unknown-or-ambiguous-layout\n' >&3; exit 0 ;;
+        78) printf '\nTERRY_SKIP luci-apk-post-commit different-upstream-margins\n' >&3; exit 0 ;;
+        *) exit 1 ;;
+    esac
+    mv "$view" "$work/original" && mv "$work/stale" "$view" || exit 1
+    if lua /usr/libexec/terry-luci-fixes --check; then exit 1; fi
+    "$hook" post-commit && cmp -s "$work/original" "$view" &&
+        ln "$view" "$work/repaired" && "$hook" post-commit &&
+        [ "$view" -ef "$work/repaired" ] && cmp -s "$work/original" "$view" &&
+        lua /usr/libexec/terry-luci-fixes --check || exit 1
+    lua - "$work/original" "$view" <<'LUA'
+local stat = require("nixio").fs.lstat
+local a, b = stat(arg[1]), stat(arg[2])
+assert(a.modedec == b.modedec and a.uid == b.uid and a.gid == b.gid)
+LUA
+)
 oaf_traffic() {
     # Simulated samples exercise production logic without touching live state or requiring a peer.
     lua - <<'LUA'
@@ -235,6 +289,9 @@ check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os
 check official-stable-apk official_feeds
 check oaf-version-locks oaf_pins
 check luci-apk-repairs luci_repairs
+if [ "$ports" = 2 ]; then
+    check luci-apk-post-commit luci_apk_post_commit 3>&1
+fi
 check oaf-live-rates oaf_rates
 check oaf-wan-accounting oaf_traffic
 check oaf-device-names oaf_names

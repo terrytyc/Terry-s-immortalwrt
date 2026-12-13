@@ -166,7 +166,13 @@ assert(files[d] == "unrecognised controller" and files[u] == "source2" and files
 assert(run("--check", 1) == 1 and run() == 1)
 
 -- When only the axis is unknown, the integration markers cannot mask the warning.
-for _, chart in ipairs({wan..wan, wan:gsub("%s+$", "") .. wan, "/*\n"..wan.."*/\n",
+local function quote_grid(chart)
+	return chart:gsub("grid:", '"grid":'):gsub("left:", "'left':"):gsub("containLabel:", '"containLabel":')
+end
+local quoted = quote_grid(wan)
+local quote_fit = dofile("files/usr/share/terry-oaf/wan-axis.lua")
+assert(quote_fit(dashboard(quoted)) == dashboard(quote_grid(fitted)))
+for _, chart in ipairs({wan..quoted, quoted..wan, wan..wan, wan:gsub("%s+$", "") .. wan, "/*\n"..wan.."*/\n",
 	"const example = `\n"..wan.."`;\n", (wan:gsub("grid:", "unknownGrid:")),
 	(wan:gsub("left: '8%%'", "left: '15%%'")), (wan:gsub("left:", "left: 4, left:"))}) do
 	files, run = sandbox()

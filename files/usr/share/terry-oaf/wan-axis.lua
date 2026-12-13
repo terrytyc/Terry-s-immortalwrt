@@ -5,6 +5,10 @@ local function fields(object)
 	while pos < #object do
 		if object:find("^%s*}$", pos) then break end
 		local _, last, key = object:find("^%s*([%w_$]+)%s*:%s*", pos)
+		if not key then
+			_, last, key = object:find("^%s*'([%w_$]+)'%s*:%s*", pos)
+			if not key then _, last, key = object:find('^%s*"([%w_$]+)"%s*:%s*', pos) end
+		end
 		if not key or out[key] then return end
 		pos = last + 1
 		local value = object:match("^%b{}", pos) or object:match("^%b[]", pos)
@@ -38,7 +42,7 @@ local function fit(text)
 	local grid, offset
 	-- Data-only refreshes also call setOption. Never borrow a grid from another chart.
 	for call, start, options in text:gmatch("()lineWan%s*%.%s*setOption%s*%(%s*()(%b{})") do
-		if options:find("%f[%w_$]grid%s*:") then
+		if options:find("%f[%w_$]grid%s*:") or options:find([=[['"]grid['"]%s*:]=]) then
 			local props = fields(options)
 			if grid or not active(text:sub(1,call-1)) or not props or not props.grid
 				or not props.xAxis or not props.yAxis or not props.series

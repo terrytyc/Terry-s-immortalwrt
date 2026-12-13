@@ -74,6 +74,11 @@ def boot(disk, release, ports, temp, expected):
         if vm.match.group(1) != "0":
             failed = re.findall(r"(?m)^TERRY_FAIL ([a-z0-9-]{1,48})\r*$", output)
             raise SystemExit(f"{ports}-port guest failed: " + ", ".join(failed))
+        # Only relay allowlisted skip codes. The guest console may include private data.
+        for reason in ("unknown-or-ambiguous-layout", "different-upstream-margins"):
+            if f"TERRY_SKIP luci-apk-post-commit {reason}" in output.splitlines():
+                print(f"SKIP {ports}-port LuCI APK post-commit check ({reason})", flush=True)
+                break
         print(f"PASS {ports}-port UEFI first boot and factory settings", flush=True)
     except (pexpect.EOF, pexpect.TIMEOUT):
         # A raw console dump may include private router data.

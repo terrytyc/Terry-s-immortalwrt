@@ -35,17 +35,43 @@ assert.match(users, /list_display_name = nickname \|\| hostname/);
 const markup = dashboard.replace(/<!--[\s\S]*?-->/g, '');
 // Inspect the live rate grid, not the separate historical and ranking charts.
 const wanCalls = markup.match(/\blineWan\s*\.\s*setOption\s*\(\s*\{[\s\S]*?\}\s*\)\s*;/g) || [];
-const wanGrids = wanCalls.flatMap(call => call.match(/\bgrid\s*:\s*\{[^{}]+\}/g) || []);
+const wanGrids = wanCalls.flatMap(call => call.match(/(?:\bgrid|"grid"|'grid')\s*:\s*\{[^{}]+\}/g) || []);
 assert.equal(wanGrids.length, 1, 'Expected one WAN grid');
-assert.match(wanGrids[0], /\bcontainLabel\s*:\s*true\b/, 'WAN rate labels must fit on narrow screens');
+assert.match(wanGrids[0], /(?:\bcontainLabel|"containLabel"|'containLabel')\s*:\s*true\b/, 'WAN rate labels must fit on narrow screens');
 assert.match(markup, /historyTraffic\s*=\s*echarts\.init\(\$\('#history-traffic-chart'\)\[0\], null, \{ renderer: 'canvas' \}\)/);
 for (const id of ['line-wan', 'wan-up-rate', 'wan-down-rate', 'mini-traffic', 'mini-traffic-label'])
 	assert.ok(markup.includes('id="' + id + '"'), 'Missing visible WAN element ' + id);
 assert.match(source(dashboard, 'updateInterfaceTraffic'), /updateWanRealtimeRate\(lastUp, lastDown\)/);
 assert.match(source(dashboard, 'fetchDashboardCommon'), /\/dashboard\/get_dashboard_common/);
 assert.match(source(dashboard, 'fetchActiveUsers'), /\/dashboard\/get_active_users/);
-assert.match(timers(dashboard), /\bfetchDashboardCommon\b/);
-assert.match(timers(dashboard), /\bfetchActiveUsers\b/);
+const controller = read('controller/oaf_dashboard.lua');
+const improved = dashboard.includes('function syncDashboardPolling()');
+if (!controller.includes('luci.model.oaf.rates')) assert.ok(improved, 'Missing optimized dashboard poller');
+if (improved) {
+	assert.match(timers(dashboard), /\bpollLiveDashboard\b/);
+	assert.match(source(dashboard, 'pollLiveDashboard'), /\bfetchDashboardCommon\b/);
+	assert.match(source(dashboard, 'pollLiveDashboard'), /\bfetchActiveUsers\b/);
+	assert.match(source(dashboard, 'updateInterfaceTraffic'), /wanRateInterval\(maxValue\)/);
+	for (const name of ['fetchDashboardCommon', 'fetchActiveUsers', 'fetchDashboardData',
+		'fetchHistoryTrafficData', 'fetchAppTypeStats', 'fetchAllAppTypeStats'])
+		assert.match(source(dashboard, name), /\bdashboardGet\(/);
+	require('./test_oaf_polling.js')(dashboard.slice(dashboard.indexOf('var dashboardPending ='),
+		dashboard.indexOf('function fetchDashboardCommon()')));
+	const box = { clientWidth: 320, clientHeight: 180 };
+	let changes = 0;
+	const charts = { pieApp: null, historyTraffic: null, barUserTraffic: null,
+		lineWan: { isDisposed: () => false, getDom: () => box, getWidth: () => 320,
+			getHeight: () => 180, resize() { changes++; } } };
+	vm.runInNewContext(source(dashboard, 'resizeDashboardCharts'), charts, { timeout: 1000 });
+	charts.resizeDashboardCharts();
+	assert.equal(changes, 0);
+	box.clientWidth = 375;
+	charts.resizeDashboardCharts();
+	assert.equal(changes, 1);
+} else {
+	assert.match(timers(dashboard), /\bfetchDashboardCommon\b/);
+	assert.match(timers(dashboard), /\bfetchActiveUsers\b/);
+}
 assert.match(timers(users), /getAllUsersData\(\s*cur_page\s*\)/);
 assert.match(source(users, 'getAllUsersData'), /\/get_all_users.*page:\s*page,\s*page_size:\s*page_size/);
 const pages = [];
@@ -53,7 +79,6 @@ vm.runInNewContext(source(users, 'goToPage') + '\ngoToPage(2); goToPage(2); goTo
 	{ cur_page: 1, total_page: 3, getAllUsersData: page => pages.push(page) }, { timeout: 1000 });
 assert.deepEqual(pages, [2]);
 
-const controller = read('controller/oaf_dashboard.lua');
 for (const [api, hook] of [['global', 'hourly'], ['history', 'history']]) {
 	const body = controller.match(new RegExp('^function get_' + api + '_traffic_stats\\(\\)[\\s\\S]*?^end', 'm'));
 	assert.ok(body && body[0].includes('.' + hook + '(resp_obj.data)'), 'Missing OAF ' + api + ' traffic hook');
@@ -136,6 +161,7 @@ if (controller.includes('luci.model.oaf.rates')) {
 	assert.match(controller, /wan_fallback = true/);
 	let now = 1000;
 	ui.Date = { now: () => now, parse: Date.parse };
+	ui.dashboardGet = (url, callback) => new ui.XHR().get(url, null, callback);
 	ui.XHR = function() {
 		this.get = (url, _, callback) => {
 			assert.match(url, /get_history_traffic_stats.*days=30/);

@@ -23,15 +23,31 @@ HISTORY_INIT = ("var historyTraffic = echarts.init($('#history-traffic-chart')[0
                 "{ renderer: FWX_ECHART_RENDERER });")
 HISTORY_CANVAS = HISTORY_INIT.replace("FWX_ECHART_RENDERER", "'canvas'")
 
+POLL_INIT = """    initAppStatsCustomSwitch();
+    initTrafficStatsCustomSwitch();
+    bindTopStatNav();
+
+    document.addEventListener('visibilitychange', syncDashboardPolling);
+    syncDashboardPolling();"""
+RESIZE_ALL = """            if (chart) {
+                chart.resize();
+            }"""
+RESIZE_CHANGED = """            if (!chart || chart.isDisposed()) return;
+            var box = chart.getDom();
+            if (box.clientWidth && box.clientHeight &&
+                (chart.getWidth() !== box.clientWidth || chart.getHeight() !== box.clientHeight)) {
+                chart.resize();
+            }"""
+
 # The two OAF releases share controllers. Only these HTML templates differ.
 # Full input AND output hashes keep a compatible upgrade's unrelated edits.
 # v7.0.2 (LuCI r2) and master 282ea05 (LuCI r3).
 VIEWS = {
     "dashboard.htm": {
         "53c6e595f6b020c50a91d7b769c55ea53ef20056eae3364a1a2742650f1fad4f":
-            "473856caabae3b55ddb8bd4690f223f88c79fdee2df281b80f54d7d99cb39391",
+            "0526627648b01a58d02f1892f951f7bd8a4a93518cfe7581028b6a6aed90e4ef",
         "e533704bbd0cef7597c5bab9c4d76822e33b44ddcbbca7fdaec7709da9d5f557":
-            "5f621100a17cf67a360b531fc21fd89b2ddeab118fa6e4ccc364bd47f5763b3a",
+            "0f484232838810052d3bf22120eb6b8c758bd16d305d3a543e8cac46fe4f7705",
     },
     "user_status.htm": {
         "42b1754eb97ff4ae6d8252a83ff8b5783560f0024b2888bf9ba8366559a191d0":
@@ -84,7 +100,32 @@ def plan(name, before, after):
         if before.count(HISTORY_INIT) == 1 and after.count(HISTORY_CANVAS) == 1:
             exact.append([HISTORY_INIT, HISTORY_CANVAS])
             before = before.replace(HISTORY_INIT, HISTORY_CANVAS)
+        if before.count(RESIZE_ALL) == 1 and after.count(RESIZE_CHANGED) == 1:
+            exact.append([RESIZE_ALL, RESIZE_CHANGED])
+            before = before.replace(RESIZE_ALL, RESIZE_CHANGED)
+        # The chart immediately following the poll loop differs between r2 and r3.
+        if after.count(POLL_INIT) == 1 and POLL_INIT not in before:
+            start = before.index("    fetchDashboardCommon();\n    fetchDashboardData();")
+            end = before.index("    }, 1500);", start) + len("    }, 1500);")
+            if before.count(before[start:end]) != 1:
+                raise ValueError("Ambiguous OAF poll loop")
+            exact.append([before[start:end], POLL_INIT])
+            before = before[:start] + POLL_INIT + before[end:]
     return {"hashes": hashes, "optional": optional, "edits": exact + edits(before, after)}
+
+
+def renew_dashboard_plan(spec, previous, updated):
+    """Rebuild a reused legacy plan only if we can prove the exact APK input and output."""
+    stock = previous
+    for old, new in reversed(spec["optional"] + spec["edits"]):
+        if new not in stock and [old, new] in spec["optional"]:
+            continue
+        if not new or stock.count(new) != 1:
+            raise ValueError("Ambiguous legacy dashboard repair plan")
+        stock = stock.replace(new, old)
+    if VIEWS["dashboard.htm"].get(digest(stock)) != digest(updated):
+        raise ValueError("Unverified OAF dashboard upgrade")
+    return plan("dashboard.htm", stock, updated)
 
 
 def read_rules(files, root):
@@ -160,6 +201,9 @@ def prepare(files, root, originals, patched, *, reuse=False):
                 previous = files.read_text(path)
                 if digest(text) == spec.get("axis_output"):
                     specs[path.name] = spec
+                elif (digest(previous) in known or digest(previous) == spec.get("axis_output")) and (
+                        "function syncDashboardPolling()" in text and "function syncDashboardPolling()" not in previous):
+                    specs[path.name] = renew_dashboard_plan(spec, previous, text)
                 elif digest(previous) in known and fit_wan_axis(previous) == text:
                     specs[path.name] = dict(spec, axis_output=digest(text))
         if len(specs) != len(patched):
