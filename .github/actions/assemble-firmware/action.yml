@@ -51,6 +51,7 @@ runs:
         python3 -B tests/test_luci_fixes.py
         python3 scripts/patch-oaf.py --install-hook "${roots[0]}"
         node tests/test_oaf_rates.js "${roots[0]}"
+        python3 -B tests/test_nlbwmon_boot.py
         python3 scripts/patch-nlbwmon.py "${roots[0]}/www/luci-static/resources/view/nlbw/display.js"
         python3 scripts/patch-package-manager.py "${roots[0]}"
         node tests/test_onliner.js

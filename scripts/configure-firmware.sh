@@ -69,7 +69,8 @@ for path in etc/config/terry_performance usr/libexec/terry-net-shape \
     www/luci-static/resources/view/network/terry-performance.js; do
     install -D -m 0644 "$project/files/$path" "files/$path"
 done
-for path in etc/init.d/terry_performance etc/init.d/terry_oaf_rates usr/libexec/terry-net-performance \
+for path in etc/init.d/terry_performance etc/init.d/terry_oaf_rates etc/init.d/terry_nlbwmon \
+    usr/libexec/terry-net-performance \
     usr/libexec/rpcd/luci.terry_performance; do
     install -D -m 0755 "$project/files/$path" "files/$path"
 done

@@ -68,6 +68,18 @@ oaf_pins() {
         END { if (count != 4) exit 1 }
     ' /lib/apk/db/installed /etc/apk/world
 }
+nlbwmon_ready() {
+    local i
+    /etc/init.d/terry_nlbwmon enabled && /etc/init.d/nlbwmon enabled || return 1
+    for i in $(seq 1 15); do
+        if [ -d /sys/module/nf_conntrack_netlink ] && pidof nlbwmon >/dev/null &&
+            nlbw -c json 2>/dev/null | grep -q '"data"'; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
 oaf_rates() {
     # The isolated guest has no PPPoE peer. Only require LAN counters and a fresh sample.
     /etc/init.d/terry_oaf_rates enabled || return 1
@@ -231,6 +243,7 @@ check onliner-reservations test -s /www/luci-static/resources/tools/terryhosts.j
 check onliner-acl test -s /usr/share/rpcd/acl.d/terry-onliner.json
 check onliner-no-legacy-controller test ! -e /usr/lib/lua/luci/controller/onliner.lua
 check nlbwmon-aliases grep -Fq 'terryhosts.reservations()' /www/luci-static/resources/view/nlbw/display.js
+check nlbwmon-startup nlbwmon_ready
 check package-manager-call test -x /usr/libexec/package-manager-call
 check package-manager-plan grep -Fq 'list-upgradable)' /usr/libexec/package-manager-call
 for tool in ethtool ss tcpdump drill htop fstrim sslocal; do

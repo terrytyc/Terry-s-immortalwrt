@@ -1,0 +1,39 @@
+#!/bin/sh /etc/rc.common
+# ImmortalWrt #2496: the old Full Cone driver can unregister ctnetlink
+# during firewall setup. Run after S19firewall and before S60nlbwmon.
+START=59
+
+boot() {
+	[ -x /etc/rc.d/S60nlbwmon ] && [ -r /etc/openwrt_release ] || return 0
+	. /etc/openwrt_release
+	[ "$DISTRIB_ID:$DISTRIB_RELEASE:$DISTRIB_TARGET:$(uname -r)" = "ImmortalWrt:25.12.2:x86/64:6.12.103" ] || return 0
+	case "$(uci -q get 'firewall.@defaults[0].fullcone')" in
+		1|on|yes|true) ;;
+		*) return 0 ;;
+	esac
+	[ -d /sys/module/nft_fullcone ] && [ -r /lib/apk/db/installed ] || return 0
+	awk '
+		/^P:/ { pkg = substr($0, 3) }
+		/^V:/ && pkg == "kmod-nft-fullcone" { version = substr($0, 3); count++ }
+		END { exit !(count == 1 && version == "6.12.103.2023.05.17~07d93b62-r3") }
+	' /lib/apk/db/installed || return 0
+
+	# Backported notifier chains and packages with their own workaround need no reload.
+	[ -r /proc/kallsyms ] || return 0
+	grep -qw nf_ct_expect_register_notifier /proc/kallsyms && return 0
+	grep -q nf_conntrack_netlink /etc/init.d/nlbwmon && return 0
+	pidof nlbwmon >/dev/null && return 0
+	[ -r /lib/modules/6.12.103/nf_conntrack_netlink.ko ] || return 0
+	[ "$(cat /sys/module/nf_conntrack_netlink/refcnt 2>/dev/null)" = 0 ] || return 0
+	command -v modprobe >/dev/null && command -v rmmod >/dev/null || return 0
+	if ! rmmod nf_conntrack_netlink; then
+		logger -t terry-nlbwmon "Module busy, skipping ctnetlink reload"
+		return 0
+	fi
+	if modprobe nf_conntrack_netlink; then
+		logger -t terry-nlbwmon "Reloaded ctnetlink before nlbwmon for Full Cone"
+	else
+		logger -t terry-nlbwmon "Failed to reload nf_conntrack_netlink"
+		return 1
+	fi
+}
