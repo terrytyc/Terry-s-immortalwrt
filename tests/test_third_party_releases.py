@@ -1,10 +1,15 @@
 import copy
+from contextlib import redirect_stderr
 import hashlib
+from http.client import IncompleteRead
 import importlib.util
 import io
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 
@@ -93,6 +98,44 @@ class ThirdPartyReleases(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), DATA)
             with self.assertRaises(ValueError):
                 releases.download(data, "luci-i18n-pushbot-zh-cn", dest)
+
+    def test_retries_interrupted_responses_from_scratch_but_never_retries_a_bad_digest(self):
+        class Interrupted(io.BytesIO):
+            def read(self, amount):
+                if self.tell():
+                    raise IncompleteRead(b"partial")
+                return super().read(amount)
+
+        with tempfile.TemporaryDirectory() as scratch, patch.object(releases.time, "sleep") as sleep:
+            dest = Path(scratch, "release.apk")
+            dest.write_bytes(b"old")
+            fetch = Mock(side_effect=[Interrupted(DATA[:5]), TimeoutError(), io.BytesIO(DATA)])
+            releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual(dest.read_bytes(), DATA)
+            partial = io.BytesIO(DATA[:-1])
+            partial.headers = {"Content-Length": str(len(DATA))}
+            fetch = Mock(side_effect=[partial, io.BytesIO(DATA)])
+            releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+            self.assertEqual(fetch.call_count, 2)
+            fetch = Mock(return_value=io.BytesIO(b"ADBd" + b"changed"))
+            with self.assertRaisesRegex(ValueError, "digest"):
+                releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(dest.read_bytes(), DATA)
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+    def test_cli_network_status_excludes_certificate_checks_and_local_errors(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(releases.time, "sleep"), \
+             redirect_stderr(io.StringIO()):
+            for error, expected in ((HTTPError("", 502, "", {}, None), 75), (URLError("name resolution"), 75),
+                                    (URLError(ssl.SSLCertVerificationError()), 1), (PermissionError(), 1),
+                                    (HTTPError("", 403, "", {}, None), 1)):
+                with self.subTest(error=error), patch.object(releases, "request", side_effect=error) as fetch:
+                    self.assertEqual(releases.main(["resolve", directory]), expected)
+                    self.assertEqual(fetch.call_count, 3 if expected == 75 else 1)
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_redirect_strips_credentials_and_rejects_other_hosts(self):
         req = Request("https://api.github.com/repos/owner/repo/", headers={"Authorization": "Bearer fixture"})

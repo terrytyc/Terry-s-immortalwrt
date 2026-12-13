@@ -155,6 +155,11 @@ jobs:
         id: reset
         if: steps.restore.outcome == 'failure' || steps.warm.outcome == 'failure'
         run: |
+          # A new source build still requires the same published APKs.
+          if [[ ${TERRY_APK_DOWNLOAD_FAILED:-} == 1 ]]; then
+            echo '稳定 APK 下载重试后仍失败，保留已有检查点，跳过整套重编。可在源恢复后重试失败的作业。' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           [[ "$SOURCE_DIR" == "$GITHUB_WORKSPACE/.build/immortalwrt" ]]
           chmod -R u+w -- "$SOURCE_DIR"
           rm -rf -- "$SOURCE_DIR" "$RUNNER_TEMP/firmware-artifact"

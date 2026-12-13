@@ -2,8 +2,11 @@
 
 import gzip
 import importlib.util
+import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -112,6 +115,29 @@ class NormalizeGPT(unittest.TestCase):
             gpt.normalize(self.path)
         self.assertEqual(self.path.read_bytes(), data)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    @unittest.skipUnless(os.environ.get("BUSYBOX") or shutil.which("hexdump"), "needs hexdump or BusyBox")
+    def test_boot_rejects_unknown_backup_header_data_even_with_valid_crc(self):
+        # Run only the sector reader and validation functions against synthetic files.
+        boot = (Path(__file__).parents[1] / "files/etc/uci-defaults/98-terry-gpt").read_text()
+        reader = boot[boot.index("    read_sectors()"):boot.index("    # Validate both original GPT copies")]
+        checks = boot[boot.index("    number()"):boot.index('    [ "$(hex "$work/head" 510 2)"')]
+        script = "work=.\n" + reader + checks + "valid_gpt backup 32 17801760 1 17801727 17801728 entries\n"
+        shell = [os.environ["BUSYBOX"], "ash"] if os.environ.get("BUSYBOX") else ["sh"]
+        original = gpt.backup_gpt(primary())
+        root = self.path.parent
+        (root / "entries").write_bytes(original[:-512])
+        for changed in (None, 20, 92, 511):
+            backup = bytearray(original)
+            if changed is not None:
+                header = memoryview(backup)[-512:]
+                header[changed] = 1
+                struct.pack_into("<I", header, 16, 0)
+                struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+            (root / "backup").write_bytes(backup)
+            with self.subTest(changed=changed):
+                run = subprocess.run(shell, cwd=root, input=script.encode(), capture_output=True, timeout=10)
+                self.assertEqual(run.returncode == 0, changed is None, run.stderr.decode(errors="replace"))
 
 
 if __name__ == "__main__":

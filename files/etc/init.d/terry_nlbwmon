@@ -23,17 +23,30 @@ boot() {
 	grep -qw nf_ct_expect_register_notifier /proc/kallsyms && return 0
 	grep -q nf_conntrack_netlink /etc/init.d/nlbwmon && return 0
 	pidof nlbwmon >/dev/null && return 0
-	[ -r /lib/modules/6.12.103/nf_conntrack_netlink.ko ] || return 0
+	# Direct insertion bypasses module options and blacklist handling.
+	if [ -e /etc/modules.conf ]; then
+		[ -r /etc/modules.conf ] || return 0
+		grep -Eq '^[[:space:]]*(blacklist|options)[[:space:]]+nf[-_]conntrack[-_]netlink([[:space:]]|$)' /etc/modules.conf && return 0
+	fi
+	local module=/lib/modules/6.12.103/nf_conntrack_netlink.ko
+	[ -f "$module" ] && [ -r "$module" ] && [ -s "$module" ] && [ ! -L "$module" ] || return 0
 	[ "$(cat /sys/module/nf_conntrack_netlink/refcnt 2>/dev/null)" = 0 ] || return 0
-	command -v modprobe >/dev/null && command -v rmmod >/dev/null || return 0
+	command -v modprobe >/dev/null && command -v insmod >/dev/null && command -v rmmod >/dev/null || return 0
 	if ! rmmod nf_conntrack_netlink; then
 		logger -t terry-nlbwmon "Module busy, skipping ctnetlink reload"
 		return 0
 	fi
-	if modprobe nf_conntrack_netlink; then
+	# Check the actual kernel state even if the loader reports success.
+	modprobe nf_conntrack_netlink || :
+	if [ -d /sys/module/nf_conntrack_netlink ]; then
 		logger -t terry-nlbwmon "Reloaded ctnetlink before nlbwmon for Full Cone"
+		return 0
+	fi
+	insmod "$module" || :
+	if [ -d /sys/module/nf_conntrack_netlink ]; then
+		logger -t terry-nlbwmon "Restored ctnetlink via insmod after modprobe failed"
 	else
-		logger -t terry-nlbwmon "Failed to reload nf_conntrack_netlink"
+		logger -p user.err -t terry-nlbwmon "Failed to reload nf_conntrack_netlink via modprobe and insmod"
 		return 1
 	fi
 }

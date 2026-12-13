@@ -29,8 +29,11 @@ jobs:
           PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
         run: python3 scripts/provision-pppoe.py --check
 
+  check-fixes:
+    uses: ./.github/workflows/check-fixes.yml
+
   toolchain:
-    needs: check-request
+    needs: [check-request, check-fixes]
     permissions:
       actions: read
       contents: write

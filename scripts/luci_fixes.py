@@ -4,6 +4,9 @@ import difflib
 import hashlib
 import json
 from pathlib import Path
+import re
+
+from luci_patch_files import PatchSet
 
 
 PUSHBOT = "usr/share/ucode/luci/controller/pushbot.uc"
@@ -70,37 +73,54 @@ def plan(name, before, after):
 def fix_bark(text):
     if BAD not in text:
         return text
-    if text.count(BAD) != 1 or text.count(GUARD) != 1 or text.index(GUARD) > text.index(BAD):
+    body, end, _ = text.partition(GUARD)[2].partition("\n}")
+    if (text.count(BAD) != 1 or text.count(GUARD) != 1 or not end
+            or not any(line.strip() == BAD for line in body.splitlines())):
         raise ValueError("Unexpected PushBot Bark validator")
     return text.replace(BAD, GOOD)
 
 
-def upstream_ready(root, dashboard, clients, view, users):
+def upstream_ready(root, dashboard, clients, view, users, *, files=None):
     """Recognise a native implementation by its code, never by package version."""
     modules = root / "usr/lib/lua/luci/model/oaf"
-    return (all((modules / name).is_file() for name in ("rates.lua", "traffic.lua"))
-            and all(s in dashboard for s in ("luci.model.oaf.rates", ".dashboard(resp_obj.data)",
+    files = files or PatchSet(root)
+    try:
+        if not all(files.read_bytes(modules / name) for name in ("rates.lua", "traffic.lua")):
+            return False
+    except FileNotFoundError:
+        return False
+    return (all(s in dashboard for s in ("luci.model.oaf.rates", "luci.model.oaf.traffic", ".dashboard(resp_obj.data)",
                     ".active(resp_obj.data, limit)", ".names(resp_obj.data.users)",
                     ".hourly(resp_obj.data)", ".history(resp_obj.data)"))
-            and all(s in clients for s in (".names({resp_obj.data})", ".users(resp_obj.data.list)"))
-            and all(s in view for s in ("flow.wan_bytes", "function renderWanTraffic(", "function fetchActiveUsers()"))
-            and "getAllUsersData(cur_page)" in users and "2000" in users)
+            and all(s in clients for s in ("luci.model.oaf.rates", ".names({resp_obj.data})", ".users(resp_obj.data.list)"))
+            and all(s in view for s in ('id="line-wan"', "flow.wan_bytes", "function renderWanTraffic(", "function fetchActiveUsers()"))
+            and bool(re.search(r"getAllUsersData\(cur_page\);\s*},\s*2000\s*\);", users)))
 
 
-def prepare(root, originals, patched):
-    specs = {p.name: plan(p.name, text, patched[p]) for p, text in originals.items()}
+def prepare(files, root, originals, patched, *, reuse=False):
+    if reuse:
+        # Patched HTML cannot recreate the original APK's edit contexts. Keep
+        # a matching plan on an idempotent run, never invent an identity patch.
+        try:
+            prior = json.loads(files.read_text(root / RULES))
+        except FileNotFoundError:
+            prior = {}
+        specs = {}
+        for path, text in patched.items():
+            spec = prior.get(path.name)
+            if spec and digest(text) in spec["hashes"].values():
+                specs[path.name] = spec
+        if len(specs) != len(patched):
+            raise ValueError("Already patched OAF requires its original repair plan or a clean package install")
+    else:
+        specs = {p.name: plan(p.name, text, patched[p]) for p, text in originals.items()}
     bot = root / PUSHBOT
-    old = bot.read_text(encoding="utf-8")
+    old = files.read_text(bot)
     fixed = fix_bark(old)
     if fixed != old:
-        bot.write_text(fixed, encoding="utf-8", newline="\n")
+        files.write(bot, fixed)
     specs["pushbot.uc"] = {"guard": GUARD, "bad": BAD, "good": GOOD}
-    path = root / RULES
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(specs, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8", newline="\n")
+    files.write(root / RULES, json.dumps(specs, ensure_ascii=False, separators=(",", ":")) + "\n")
     # Install after package/install, including builds that reused package archives.
     for name, mode in ((HELPER, 0o644), ("usr/share/terry-oaf/bark-check.uc", 0o644), (HOOK, 0o755)):
-        target = root / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes((Path(__file__).resolve().parents[1] / "files" / name).read_bytes())
-        target.chmod(mode)
+        files.write(root / name, (Path(__file__).resolve().parents[1] / "files" / name).read_bytes(), mode)

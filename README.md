@@ -32,6 +32,7 @@ PassWall 默认保留 Shadowsocks 客户端，关闭 SmartDNS、HAProxy 和 Shad
   名称优先使用 DHCP 静态绑定名称，缺少别名时使用租约主机名。列表显示观测到的 IP、绑定地址和剩余租约。永久绑定没有活动租约时也标明「永久」。地址不一致只作提示，页面没有写入权限。
 - 「服务 → 带宽监控」按同一套规则识别静态绑定名称，厂商表在后台加载。读取失败时仍可查看流量。
   为规避 [Full Cone 导致连接事件丢失的问题](https://github.com/immortalwrt/immortalwrt/issues/2496)，固件在防火墙启动后、带宽监控启动前运行一次 `S59terry_nlbwmon`。仅在 ImmortalWrt 25.12.2 x86/64、内核 6.12.103 和已核实的旧版 Full Cone 模块组合下，启用 Full Cone 时才尝试重载 `nf_conntrack_netlink`。检测到[上游内核修复](https://github.com/immortalwrt/immortalwrt/commit/ae5a064f132b6476d1094fbb7fe2066db272c7d4)、模块被占用或服务已运行时跳过。恢复个人配置和日常重启带宽监控均不会触发该操作。可用 `logread -e terry-nlbwmon` 查看重载结果。
+  重载前会检查模块文件、加载工具和显式模块参数。重载后按内核实际状态确认，若 `modprobe` 未恢复模块，才尝试使用对应的 `.ko` 文件执行 `insmod`。
 - OAF 首页每 2 秒采样 WAN 的三层设备（拨号时为 `pppoe-wan`），显示最近 60 个采样点。首页活跃设备及用户列表按 `br-lan` 网关收发的单播 IP 流量分 MAC 计数，覆盖 PassWall 透明代理。LAN 统计包含访问路由器本机的流量，不含交换机内部直连流量。OAF 仍负责应用识别和分设备累计。
   首页「今日流量」和「流量统计」共用 WAN 接口收发字节数，包含代理和路由器本机的外网流量。每小时按路由器本地时间汇总，午夜换日。启用当天从图上标出的时间算起，之前的流量不作估算。「近 30 天」优先显示有 WAN 记录的日期，较早的日期沿用 OAF 原始值。图表提示标明各日来源，不把两种统计相加。
   WAN 记录在内存中更新，每 15 分钟、换日、接口切换和正常停服时保存到 `/etc/terry-oaf-traffic.json`。突然断电可能丢失最后一次保存后的数据。重拨后按新接口重新计数，间隔超过 60 秒且跨日时跳过无法准确拆分的增量。独立保存的统计不会覆盖 OAF 原始历史。
@@ -46,13 +47,15 @@ PassWall 默认保留 Shadowsocks 客户端，关闭 SmartDNS、HAProxy 和 Shad
 - PushBot 使用本机 ucode 执行 Bark 地址正则测试。仅在小写 s 测试失败且匹配已知错误表达式时替换，重新测试通过才写入。不会读取推送凭据或发送通知。
 - OAF 检查实时速率、累计图表、名称和用户列表的代码及模块。已包含修复的前端会跳过。兼容的原始文件按上下文修补，整组输出通过 SHA-256 核对后再写入。无法验证的新布局保留原样，并记录日志。版本锁仍然生效。
 
+两项独立判断，OAF 已由上游修复时仍会检查 PushBot。替换前会复核原文件，写入失败时尝试撤回本次替换。遇到其他进程同时改写，保留对方的内容并在日志中提示需要检查的备份。
+
 运行 `lua /usr/libexec/terry-luci-fixes --check` 只检查，不写入。运行 `logread -e terry-luci` 查看修复或跳过原因。OAF 代码检查不能代替接口流量对照测试。
 
 ## 首次启动磁盘检查
 
 发布前校验保护性 MBR、主 GPT 和分区表校验值，补齐镜像末尾缺失的备用 GPT。写入更大的硬盘后，`98-terry-gpt` 在首次启动时检查系统盘，只处理这套 x86 固件的 500 MiB 启动分区和 8192 MiB 根分区，要求 512 字节逻辑扇区和不超过 2 TiB 的磁盘。
 
-脚本先在稀疏副本上试修，再将原始元数据备份到 `/root/gpt-before-first-boot/` 并核实校验值。仅在分区边界、启动代码及 GUID 保持不变时迁移备用 GPT。发现异常分区或无法识别的盘尾数据会跳过。可用 `logread -e terry-gpt` 查看结果。剩余空间保留未分配。
+脚本先在稀疏副本上试修，再将原始元数据备份到 `/root/gpt-before-first-boot/` 并核实校验值。备份落盘后会重读分区表，确认磁盘未发生变化。仅在分区边界、启动代码及 GUID 保持不变时迁移备用 GPT。发现异常分区、GPT 保留区非空或无法识别的盘尾数据会跳过。可用 `logread -e terry-gpt` 查看结果。剩余空间保留未分配。
 
 ## 首次启动网络
 
@@ -70,7 +73,7 @@ IPv4 启用 Full Cone NAT，`packet_steering` 为 `2`，软件和硬件流量卸
 
 针对 Intel N305，固件补齐 `i915-firmware-guc` 和 `i915-firmware-huc`，并在启动时依次加载 `kmod-i2c-i801` 和 `kmod-itco-wdt` 的驱动。硬件看门狗能否启用取决于主板和 BIOS，可在实机执行 `ubus call system watchdog` 查看状态。
 
-首次启动时，拨号配置会将该次构建的凭据写入 `/etc/config/network`。保留现有网络配置的升级会沿用原有设置。
+首次启动时，拨号配置会将该次构建的凭据写入 `/etc/config/network`。表单填写的账号和密码一起暂存，两项均成功才提交。随后分别提交网络、DHCP 和防火墙配置。失败时保留待处理标记，下一次启动重试未完成的步骤。保留现有网络配置的升级会沿用原有设置。
 
 全新安装后，在 LAN 打开 `http://192.168.1.254`，使用 `root` 登录 LuCI，密码栏留空。保留配置升级会沿用已有管理密码。
 
@@ -104,6 +107,12 @@ dmesg | grep -i microcode
 cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 ```
 
+## 修复脚本自检
+
+更新 `main` 上的脚本、固件文件或测试后，GitHub 会运行[固件修复脚本自检](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/check-fixes.yml)。也可以手动运行，不需要填写拨号信息，不会编译或发布固件。正式编译前会执行同一套检查。
+
+在装有 Bash、Python 3.12、BusyBox、Lua 5.1 和 Node.js 的 Linux 环境中，运行 `bash scripts/test-firmware-fixes.sh` 即可离线复测。测试使用临时文件、模拟服务和合成的分区表。实际安装的 LuCI 页面和 UEFI 虚拟机仍在固件组装阶段验收。
+
 ## 编译固件
 
 各阶段使用 GitHub 标准 Ubuntu Runner。源码编译前会清理磁盘并确认至少有 25 GiB 可用空间。命中 Rust 或 LLVM 时，先验证原产物，再决定是否启用源码编译环境。需要沿用仓库里预设的 `PPPOE_PROVISIONING_SCRIPT` 时，也可以在 **Actions → Build ImmortalWrt → Run workflow** 选择 `main`，直接运行。
@@ -127,6 +136,8 @@ cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 | 软件包版本、原生依赖或 ABI 改变，或依赖信息不完整 | 重编相关阶段，继续使用能独立验证的工具链或编译器 |
 
 软件包检查点在写入本次拨号凭据之前保存，只有对应固件通过验收后才会供后续运行选用。因其中包含本地 APK 签名私钥，工作流使用仓库 Actions Secret `PACKAGE_CHECKPOINT_KEY`（32 个随机字节的十六进制表示）对该检查点做 AES-256-GCM 认证加密。恢复、局部重编或镜像验收失败时，会从本次源码和干净的编译器产物重新编译软件包。
+
+组装时下载稳定 APK 使用临时文件，校验通过后才替换。遇到传输中断会自动重试。若重试耗尽并返回下载错误码 `75`，流程保留检查点、跳过整套重编并报告失败。等下载源恢复后，在 Actions 中重试失败的作业即可。签名、哈希和依赖检查继续生效。
 
 ## 存储与恢复
 

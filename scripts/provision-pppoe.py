@@ -19,13 +19,28 @@ def form_credentials(event_path):
     return None
 
 
+def first_boot(script):
+    # OpenWrt still runs the next uci-defaults script after a failure. Keep a
+    # durable acknowledgement even if the network defaults need another boot.
+    return "\n".join([
+        "#!/bin/sh",
+        "[ -f /etc/.terry-network-pending ] || exit 0",
+        '[ "$(cat /etc/.terry-network-pending)" != pppoe-ready ] || exit 0',
+        "(",
+        script.rstrip("\n"),
+        ") || exit 1",
+        "echo pppoe-ready > /etc/.terry-network-pending",
+        "",
+    ])
+
+
 def private_script(request_id, credentials, legacy, from_form=False):
     if not request_id and not from_form:
         if not legacy or subprocess.run(
             ["/bin/sh", "-n"], input=legacy.encode(), capture_output=True
         ).returncode:
             raise ValueError("Missing or invalid saved PPPoE provisioning script.")
-        return legacy.rstrip("\n") + "\n"
+        return first_boot(legacy)
 
     if not from_form and not re.fullmatch(r"[0-9A-F]{32}", request_id):
         raise ValueError("Invalid build request ID.")
@@ -40,19 +55,27 @@ def private_script(request_id, credentials, legacy, from_form=False):
                 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
             raise ValueError("Invalid character or length in PPPoE credentials.")
     assignments = [
-        "uci -q set " + shlex.quote(f"network.wan.{key}={fields[key]}") + " || exit 1"
+        'uci -q -t "$stage" set ' + shlex.quote(f"network.wan.{key}={fields[key]}") + " || exit 1"
         for key in ("username", "password")
     ]
-    return "\n".join([
-        "#!/bin/sh",
-        "[ -f /etc/.terry-network-pending ] || exit 0",
+    return first_boot("\n".join([
         '[ "$(uci -q get network.wan.device)" = eth0 ] || exit 1',
         '[ "$(uci -q get network.wan.proto)" = pppoe ] || exit 1',
         "chmod 600 /etc/config/network || exit 1",
+        # config_generate sets this pair on a fresh PPPoE interface. Never
+        # replace credentials that the administrator supplied between boots.
+        'case "$(uci -q get network.wan.username)" in ""|username) ;; *) exit 0 ;; esac',
+        'case "$(uci -q get network.wan.password)" in ""|password) ;; *) exit 0 ;; esac',
+        # Flush only earlier scripts' pending changes. -t still reads the
+        # default delta directory but will not truncate it on commit.
+        'uci -q commit network || exit 1',
+        # The final global uci commit must not save half a credential pair.
+        "umask 077",
+        "stage=$(mktemp -d /tmp/terry-pppoe.XXXXXX) || exit 1",
+        """trap 'rm -f "$stage/network"; rmdir "$stage"' EXIT""",
         *assignments,
-        "uci -q commit network",
-        "",
-    ])
+        'uci -q -t "$stage" commit network',
+    ]))
 
 
 if __name__ == "__main__":

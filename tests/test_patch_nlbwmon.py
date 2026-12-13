@@ -4,10 +4,14 @@ import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
 
 
-SPEC = importlib.util.spec_from_file_location("patch_nlbwmon", Path(__file__).parents[1] / "scripts/patch-nlbwmon.py")
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+SPEC = importlib.util.spec_from_file_location("patch_nlbwmon", SCRIPTS / "patch-nlbwmon.py")
 module = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(module)
 
@@ -78,6 +82,21 @@ const reservations = async () => fixed;
 
 
 class Nlbwmon(unittest.TestCase):
+    def test_file_reuse_preserves_unsupported_sources(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / module.VIEW
+            path.parent.mkdir(parents=True)
+            path.write_bytes(VIEW.encode())
+            module.patch_file(path)
+            self.assertEqual(path.read_bytes(), module.patch(VIEW).encode())
+            stamp = path.stat().st_mtime_ns
+            module.patch_file(path)
+            self.assertEqual(path.stat().st_mtime_ns, stamp)
+            path.write_bytes(b"unknown upstream layout")
+            with self.assertRaises(ValueError):
+                module.patch_file(path)
+            self.assertEqual(path.read_bytes(), b"unknown upstream layout")
+
     def test_patch_is_idempotent_and_rejects_drift_or_partial_install(self):
         patched = module.patch(VIEW)
         self.assertEqual(module.patch(patched), patched)

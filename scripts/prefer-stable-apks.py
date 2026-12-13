@@ -5,13 +5,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 from urllib.parse import quote
+
+from luci_patch_files import PatchSet
 
 
 OFFICIAL = "https://downloads.immortalwrt.org/releases"
@@ -36,6 +37,13 @@ PROTECTED = {"kernel", "base-files", "libc", "openwrt-keyring"}
 RELATIONS = ("provides", "replaces", "install-if", "recommends", "tags", "provider-priority", "replaces-priority", "layer")
 PKG = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_~-]*")
 HEX = re.compile(r"[0-9a-f]{64}")
+# Reserve EX_TEMPFAIL for HTTP/transport failures. A fresh compilation cannot
+# fix these. Keep local I/O, trust and package validation failures distinct.
+CURL_NETWORK_ERRORS = {5, 6, 7, 16, 18, 22, 28, 35, 52, 55, 56, 92, 95, 96, 97}
+
+
+class DownloadError(RuntimeError):
+    pass
 
 
 def require(ok, message):
@@ -52,11 +60,31 @@ def run(args):
     return subprocess.check_output(args, encoding="utf-8")
 
 
-def download(url, dest, expected=None):
-    subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
-                    "-o", dest, url], check=True)
-    if expected and digest(dest) != expected:
-        raise ValueError("SHA256 mismatch: " + url)
+def download(url, dest, expected=None, *, size=None, verify=()):
+    """Preserve the previous file until all checks on the staged download pass."""
+    options = ["curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+               "--connect-timeout", "15", "--max-time", "120", "--retry", "3",
+               "--retry-all-errors", "--retry-max-time", "240"]
+    if size is not None:
+        require(type(size) is int and size > 0, "Invalid signed archive size: " + url)
+        options.extend(["--max-filesize", str(size)])
+    with tempfile.TemporaryDirectory(dir=dest.parent) as directory:
+        staged = Path(directory) / dest.name
+        try:
+            # A final attempt can begin just before curl's retry window closes.
+            subprocess.run([*options, "-o", staged, "--", url], check=True, timeout=370)
+        except subprocess.TimeoutExpired as error:
+            raise DownloadError("Transfer timed out: " + url) from error
+        except subprocess.CalledProcessError as error:
+            if error.returncode not in CURL_NETWORK_ERRORS:
+                raise
+            raise DownloadError(f"curl {error.returncode} downloading {url}") from error
+        actual = staged.stat().st_size
+        require(actual > 0 and (size is None or actual == size), "Download size mismatch: " + url)
+        require(expected is None or digest(staged) == expected, "SHA256 mismatch: " + url)
+        if verify:
+            subprocess.run([*verify, staged], check=True)
+        staged.replace(dest)
 
 
 def checksum_list(path):
@@ -108,14 +136,13 @@ def official_catalog(root, apk, work, release):
         base = f"{OFFICIAL}/{release}/{area}"
         sums, sig = work / "sha256sums", work / "sha256sums.sig"
         download(base + "/sha256sums", sums)
-        download(base + "/sha256sums.sig", sig)
-        subprocess.run([root / "staging_dir/host/bin/usign", "-V", "-p", usign_key, "-m", sums, "-x", sig], check=True)
+        download(base + "/sha256sums.sig", sig,
+                 verify=[root / "staging_dir/host/bin/usign", "-V", "-p", usign_key, "-m", sums, "-x"])
         checksums = checksum_list(sums)
         for feed in feeds:
             index = work / "packages.adb"
             index_name = feed + "/packages.adb"
-            download(base + "/" + index_name, index, checksums[index_name])
-            subprocess.run([apk, "--keys-dir", keys, "verify", index], check=True)
+            download(base + "/" + index_name, index, checksums[index_name], verify=[apk, "--keys-dir", keys, "verify"])
             entries = json.loads(run([apk, "adbdump", "--format", "json", index]))["packages"]
             for entry in entries:
                 name = filename(entry)
@@ -258,8 +285,7 @@ def passwall_candidates(apk, work, release, local, catalog, selected):
         folder = work / ("passwall_" + feed)
         folder.mkdir()
         index = folder / "packages.adb"
-        download(base + "/packages.adb", index)
-        subprocess.run([apk, "--keys-dir", keys, "verify", index], check=True)
+        download(base + "/packages.adb", index, verify=[apk, "--keys-dir", keys, "verify"])
         entries = json.loads(run([apk, "adbdump", "--format", "json", index]))["packages"]
         for name in sorted(names):
             matches = [row for row in entries if row["name"] == name]
@@ -272,11 +298,9 @@ def passwall_candidates(apk, work, release, local, catalog, selected):
                 print(f"::warning::Skipping older PassWall release {path.name}")
                 continue
             url = base + "/" + quote(path.name)
-            download(url, path)
-            require(path.stat().st_size == row["file-size"], "PassWall archive size mismatch: " + name)
             # The project signs the index. Check unsigned archive payloads here and bind
             # their mkndx identities to the signed hashes in apply() before installation.
-            subprocess.run([apk, "--allow-untrusted", "verify", path], check=True)
+            download(url, path, size=row["file-size"], verify=[apk, "--allow-untrusted", "verify"])
             archive = json.loads(run([apk, "adbdump", "--format", "json", path]))
             meta = archive["info"]
             require(all(meta[k] == row[k] for k in ("name", "version", "arch", "origin")),
@@ -395,9 +419,12 @@ def pin_oaf(root):
     # Apply after package/install, including when the APKs came from a checkpoint.
     # The official date-versioned appfilter sorts above the incompatible upstream release.
     world, = root.glob("build_dir/target-*/root-x86/etc/apk/world")
-    receipt = json.loads((root / ".terry-apk-origins.json").read_bytes())
-    rows = {p["name"]: p for p in receipt["packages"] if THIRD.get(p["name"]) == "oaf"}
-    content = world.read_text()
+    patches = PatchSet(root)
+    receipt = json.loads(patches.read_bytes(root / ".terry-apk-origins.json"))
+    selected = [p for p in receipt["packages"] if THIRD.get(p["name"]) == "oaf"]
+    rows = {p["name"]: p for p in selected}
+    require(len(rows) == len(selected), "Duplicate OpenAppFilter provider")
+    content = patches.read_text(world)
     for name, project in THIRD.items():
         if project != "oaf":
             continue
@@ -410,7 +437,8 @@ def pin_oaf(root):
         pattern = rf"^({re.escape(name)}(?:@[\w.+-]+)?)(?:[=<>~].*)?$"
         content, count = re.subn(pattern, rf"\g<1>={version}", content, flags=re.M)
         require(count == 1, "Expected one APK world entry for " + name)
-    world.write_text(content)
+    patches.write(world, content, mode=world.stat().st_mode & 0o777)
+    patches.commit()
 
 
 def prefer(root):
@@ -443,8 +471,13 @@ def prefer(root):
                 asset_dir = work / ("third-" + name)
                 asset_dir.mkdir()
                 dest = asset_dir / "upstream.apk"
-                subprocess.run([sys.executable, Path(__file__).with_name("third-party-releases.py"), "download",
-                                root, name, dest], check=True)
+                try:
+                    subprocess.run([sys.executable, Path(__file__).with_name("third-party-releases.py"), "download",
+                                    root, name, dest], check=True)
+                except subprocess.CalledProcessError as error:
+                    if error.returncode != 75:
+                        raise
+                    raise DownloadError("GitHub download failed: " + name) from error
                 require(HEX.fullmatch(asset["sha256"]) and digest(dest) == asset["sha256"], "Third-party asset digest mismatch: " + name)
                 meta = info(apk, dest)
                 require(meta["name"] == name, "Wrong release APK: " + name)
@@ -464,7 +497,7 @@ def prefer(root):
                 old_files = json.loads(run([apk, "adbdump", "--format", "json", pkg.path]))
                 commands = command_files(old_files)
                 if commands:
-                    download(candidate.source, candidate.path, candidate.sha256)
+                    download(candidate.source, candidate.path, candidate.sha256, size=candidate.meta.get("file-size"))
                     new_files = json.loads(run([apk, "adbdump", "--format", "json", candidate.path]))
                     standalone = commands == command_files(new_files)
             why = compatible(pkg.meta, candidate.meta, selected, standalone)
@@ -472,7 +505,7 @@ def prefer(root):
                 pkg.reason = why + ": " + candidate.source
                 return None
             if candidate.kind == "official" and not candidate.path.exists():
-                download(candidate.source, candidate.path, candidate.sha256)
+                download(candidate.source, candidate.path, candidate.sha256, size=candidate.meta.get("file-size"))
             return candidate
 
         with ThreadPoolExecutor(max_workers=6) as pool:
@@ -480,9 +513,18 @@ def prefer(root):
         apply(root, apk, work, local, candidates, requested)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--pin-oaf", action="store_true", help="Lock the selected OAF group in the installed rootfs")
-    args = parser.parse_args()
-    (pin_oaf if args.pin_oaf else prefer)(args.source)
+    args = parser.parse_args(argv)
+    try:
+        (pin_oaf if args.pin_oaf else prefer)(args.source)
+    except DownloadError as error:
+        print(f"::error::{error}", file=sys.stderr)
+        return 75
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

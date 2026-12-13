@@ -1,3 +1,5 @@
+import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -5,6 +7,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import luci_fixes as fixes
+from luci_patch_files import PatchSet
+
+
+spec = importlib.util.spec_from_file_location("patch_oaf", Path(fixes.__file__).with_name("patch-oaf.py"))
+oaf = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(oaf)
 
 
 class LuCIRepairs(unittest.TestCase):
@@ -15,7 +23,8 @@ class LuCIRepairs(unittest.TestCase):
         self.assertEqual(fixes.fix_bark(patched), patched)
         rewritten = "function validate_bark_url(url) { return parse_url(url); }\n"
         self.assertEqual(fixes.fix_bark(rewritten), rewritten)
-        for bad in (fixes.BAD, original * 2):
+        for bad in (fixes.BAD, original * 2, original.replace(fixes.BAD, "// " + fixes.BAD),
+                    fixes.GUARD + "\n}\n" + fixes.BAD + "\n"):
             with self.assertRaises(ValueError):
                 fixes.fix_bark(bad)
 
@@ -34,19 +43,65 @@ class LuCIRepairs(unittest.TestCase):
             root = Path(directory)
             modules = root / "usr/lib/lua/luci/model/oaf"
             modules.mkdir(parents=True)
-            controller = ("luci.model.oaf.rates .dashboard(resp_obj.data) .active(resp_obj.data, limit) "
+            controller = ("luci.model.oaf.rates luci.model.oaf.traffic .dashboard(resp_obj.data) .active(resp_obj.data, limit) "
                           ".names(resp_obj.data.users) .hourly(resp_obj.data) .history(resp_obj.data)")
-            args = [controller, ".names({resp_obj.data}) .users(resp_obj.data.list)",
-                    "flow.wan_bytes function renderWanTraffic( function fetchActiveUsers()",
-                    "getAllUsersData(cur_page) 2000"]
+            args = [controller, "luci.model.oaf.rates .names({resp_obj.data}) .users(resp_obj.data.list)",
+                    'id="line-wan" flow.wan_bytes function renderWanTraffic( function fetchActiveUsers()',
+                    "getAllUsersData(cur_page);\n}, 2000);"]
             self.assertFalse(fixes.upstream_ready(root, *args))
             for name in ("rates.lua", "traffic.lua"):
-                (modules / name).touch()
+                (modules / name).write_text("return {}")
             self.assertTrue(fixes.upstream_ready(root, *args))
             for i in range(len(args)):
                 changed = args.copy()
                 changed[i] = "unverified"
                 self.assertFalse(fixes.upstream_ready(root, *changed))
+            args[3] = "getAllUsersData(cur_page);\n}, 3000); /* unrelated 2000 */"
+            self.assertFalse(fixes.upstream_ready(root, *args))
+
+    def test_repeated_assembly_refreshes_hook_and_bark_without_losing_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            patched = {
+                root / oaf.VIEWS / "dashboard.htm": 'function fetchActiveUsers() id="traffic-source"',
+                root / oaf.VIEWS / "user_status.htm": "toFixed(2) + ' KB/s'",
+                root / oaf.CONTROLLERS / "oaf_dashboard.lua": oaf.MARK * 3 + oaf.TRAFFIC * 2,
+                root / oaf.CONTROLLERS / "oaf_user.lua": oaf.MARK * 2,
+            }
+            bot = root / fixes.PUSHBOT
+            original = fixes.GUARD + "\n\t" + fixes.BAD + "\n}\n"
+            at = PatchSet(root)
+            for path, text in {**patched, bot: original}.items():
+                at.write(path, text)
+            at.commit()
+            with self.assertRaisesRegex(ValueError, "original repair plan"):
+                oaf.patch(root, install_hook=True)
+            self.assertIn(fixes.BAD, bot.read_text())
+
+            files = PatchSet(root)
+            fixes.prepare(files, root, {p: "stock" for p in patched}, patched)
+            files.commit()
+            plan = (root / fixes.RULES).read_bytes()
+            self.assertEqual(len(json.loads(plan)), 5)
+            (root / fixes.HELPER).unlink()
+            bot.write_text(original)
+            oaf.patch(root, install_hook=True)
+            self.assertEqual((root / fixes.RULES).read_bytes(), plan)
+            self.assertIn(fixes.GOOD, bot.read_text())
+            self.assertTrue((root / fixes.HELPER).is_file())
+
+    def test_invalid_destination_cannot_leave_partially_updated_hook(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bot = root / fixes.PUSHBOT
+            bot.parent.mkdir(parents=True)
+            bot.write_text(fixes.GUARD + "\n\t" + fixes.BAD + "\n}\n")
+            (root / fixes.HOOK).mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                fixes.prepare(PatchSet(root), root, {}, {})
+            self.assertIn(fixes.BAD, bot.read_text())
+            self.assertFalse((root / fixes.HELPER).exists())
+            self.assertFalse((root / fixes.RULES).exists())
 
 
 if __name__ == "__main__":

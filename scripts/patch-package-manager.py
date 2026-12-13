@@ -3,9 +3,10 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
-import tempfile
+import re
+
+from luci_patch_files import PatchSet
 
 
 HELPER = "usr/libexec/package-manager-call"
@@ -64,7 +65,7 @@ PLAN
 	;;
 """
 
-PARSE_PLAN = """let apkPlanError = false;
+PARSE_PLAN_V1 = """let apkPlanError = false;
 
 function parseApkUpgradable(rows)
 {
@@ -92,6 +93,18 @@ function parseApkUpgradable(rows)
 
 """
 
+# Older assembled trees contain the original parser. Upgrade only that exact
+# implementation, and reject ambiguous or malformed rows before rendering.
+PARSE_PLAN = PARSE_PLAN_V1.replace(
+    "const inst = row && packages.installed.pkgs[row.name];",
+    """if (!row || typeof row.name !== 'string' || !row.name || row.name in changes ||
+			    typeof row.from !== 'string' || typeof row.version !== 'string' ||
+			    (row.tag != null && typeof row.tag !== 'string')) {
+				apkPlanError = true;
+				break;
+			}
+			const inst = packages.installed.pkgs[row.name];""")
+
 
 def replace_once(text, old, new):
     """Reject missing or ambiguous upstream anchors, including partial duplicate patches."""
@@ -104,7 +117,7 @@ def replace_once(text, old, new):
 
 def patch_helper(text):
     anchor = "\tinstall|update|upgrade|remove)\n"
-    if "\tlist-upgradable)" in text and PLAN not in text:
+    if re.search(r"(?m)^[ \t]*list-upgradable[ \t]*\)", text.replace(PLAN, "")):
         raise ValueError("Unexpected existing list-upgradable implementation")
     text = replace_once(text, anchor, PLAN + anchor)
     return replace_once(text, "list-installed|list-available|update", "list-installed|list-available|list-upgradable|update")
@@ -112,14 +125,23 @@ def patch_helper(text):
 
 def patch_acl(text):
     # Authorize just the additional read action. Leave the write ACL untouched.
-    expected = json.loads(text)
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Ambiguous duplicate package-manager ACL entry")
+        return fields
+
+    expected = json.loads(text, object_pairs_hook=unique_fields)
     files = expected["luci-app-package-manager"]["read"]["file"]
     cmd = "/" + HELPER + " list-upgradable"
-    if files.setdefault(cmd, ["exec"]) != ["exec"]:
-        raise ValueError("Unexpected list-upgradable ACL")
+    if cmd in files:
+        if files[cmd] != ["exec"]:
+            raise ValueError("Unexpected list-upgradable ACL")
+        return text
+    files[cmd] = ["exec"]
     anchor = '\t\t\t\t"/usr/libexec/package-manager-call list-available": [ "exec" ],\n'
     result = replace_once(text, anchor, anchor + anchor.replace("list-available", "list-upgradable"))
-    if json.loads(result) != expected:
+    if json.loads(result, object_pairs_hook=unique_fields) != expected:
         raise ValueError("Unexpected change to package-manager permissions")
     return result
 
@@ -127,7 +149,8 @@ def patch_acl(text):
 def patch_view(text):
     # The installed view is minified. Keep upstream updates outside these exact expressions.
     anchor = "function display(pattern)\n"
-    if "function parseApkUpgradable(" in text and PARSE_PLAN not in text:
+    text = text.replace(PARSE_PLAN_V1, PARSE_PLAN)
+    if "function parseApkUpgradable(" in text.replace(PARSE_PLAN, ""):
         raise ValueError("Unexpected existing upgrade parser")
     edits = [
         ("installed:{providers:{},pkgs:{}}", "installed:{providers:{},pkgs:{}},upgradable:{}"),
@@ -167,30 +190,11 @@ def patch_view(text):
 
 
 def patch_root(root):
-    root = root.resolve(strict=True)
-    if root == root.parent:
-        raise ValueError("Expected an assembled rootfs directory")
-    pending = []
+    files = PatchSet(root)
     for rel, mode, transform in ((HELPER, 0o755, patch_helper), (ACL, 0o644, patch_acl), (VIEW, 0o644, patch_view)):
         path = root / rel
-        if path.resolve(strict=True) != path or not path.is_file():
-            raise ValueError(f"Unsafe package-manager path: {rel}")
-        original = path.read_bytes()
-        result = transform(original.decode("utf-8")).encode("utf-8")
-        if result != original or path.stat().st_mode & 0o7777 != mode:
-            pending.append((path, mode, result))
-    # Check all three upstream files before replacing any, including on checkpoint reuse.
-    for path, mode, result in pending:
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
-            tmp = Path(temp.name)
-            try:
-                temp.write(result)
-                temp.close()
-                tmp.chmod(mode)
-                os.replace(tmp, path)
-            finally:
-                temp.close()
-                tmp.unlink(missing_ok=True)
+        files.write(path, transform(files.read_text(path)), mode)
+    files.commit()
     print("Verified LuCI APK upgrade plan, read ACL and view.")
 
 

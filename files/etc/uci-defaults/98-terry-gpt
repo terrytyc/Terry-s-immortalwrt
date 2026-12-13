@@ -78,8 +78,13 @@ repair_image_gpt() (
     crc() { gzip -c < "$1" | tail -c 8 | hexdump -n 4 -e '1/1 "%02x"'; }
     valid_gpt() {
         # Validate the header and its partition array independently of parted.
+        # The CRC covers only the first 92 bytes. Never overwrite unrecognized
+        # data in the reserved area of a previous backup at the end of the disk.
         read_sectors "$1" "$work/header" "$2" 1 &&
             [ "$(hex "$work/header" 0 16)" = 4546492050415254000001005c000000 ] &&
+            [ "$(number "$work/header" 20)" = 0 ] &&
+            padding=$(hex "$work/header" 92 420) && [ "${#padding}" -eq 840 ] &&
+            [ -z "$(printf '%s' "$padding" | tr -d 0)" ] &&
             [ "$(number "$work/header" 24)" = "$3" ] && [ "$(number "$work/header" 28)" = 0 ] &&
             [ "$(number "$work/header" 32)" = "$4" ] && [ "$(number "$work/header" 36)" = 0 ] &&
             [ "$(number "$work/header" 40)" = 34 ] && [ "$(number "$work/header" 44)" = 0 ] &&
@@ -137,24 +142,28 @@ repair_image_gpt() (
         [ "$(hex "$work/newhead" 568 16)" = "$(hex "$work/newtail" 16440 16)" ] ||
         skip_gpt "trial would change boot code or partition entries."
     check_range() { read_sectors "$dev" "$work/check" "$1" "$2" && cmp -s "$work/check" "$work/$3"; }
-    check_range 0 512 head && check_range "$((old-32))" 33 old && check_range "$((last-32))" 33 tail ||
-        skip_gpt "disk changed during inspection."
+    unchanged() {
+        check_range 0 512 head && check_range "$((old-32))" 33 old && check_range "$((last-32))" 33 tail
+    }
+    unchanged || skip_gpt "disk changed during inspection."
     # A persistent marker prevents a second write after a power loss.
     backup=/root/gpt-before-first-boot
     mkdir "$backup" || skip_gpt "backup already exists or cannot be created."
     cp "$work/head" "$work/old" "$work/tail" "$work/layout" "$backup/" || skip_gpt "backup failed."
-    printf 'Device %s, 512-byte sectors. head=0 old=%s tail=%s\n' "$dev" "$((old-32))" "$((last-32))" >"$backup/offsets"
+    printf 'Device %s, 512-byte sectors. head=0 old=%s tail=%s\n' "$dev" "$((old-32))" "$((last-32))" >"$backup/offsets" ||
+        skip_gpt "cannot record backup offsets."
     (cd "$work" && sha256sum head old tail) >"$backup/SHA256SUMS" &&
         (cd "$backup" && sha256sum -c SHA256SUMS >/dev/null) ||
         skip_gpt "backup checksum failed."
-    sync
+    sync || skip_gpt "cannot flush backup."
+    unchanged || skip_gpt "disk changed during backup."
     say "Relocating the backup GPT on $dev. Backup: $backup"
     parted -s -f "$dev" print >"$backup/result" 2>&1 || die "GPT repair failed. Check $backup before rebooting."
-    sync
+    sync || die "Cannot flush the repaired GPT. Check $backup before rebooting."
     check_range 0 512 newhead && check_range "$((last-32))" 33 newtail &&
         parted -sm "$dev" unit s print >"$work/after" 2>"$work/warn" && [ ! -s "$work/warn" ] &&
         cmp -s "$work/map" "$work/after" || die "GPT verification failed. Check $backup before rebooting."
-    touch "$backup/verified"
+    touch "$backup/verified" || die "Verified GPT but could not record completion in $backup."
     say "Backup GPT moved to the end of $dev. Boot code, GUIDs and partition sizes verified."
 )
 

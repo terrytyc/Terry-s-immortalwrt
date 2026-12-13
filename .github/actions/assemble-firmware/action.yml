@@ -21,7 +21,15 @@ runs:
 
     - name: Select and verify published stable APKs
       shell: bash
-      run: python3 scripts/prefer-stable-apks.py "$SOURCE_DIR"
+      run: |
+        python3 scripts/prefer-stable-apks.py "$SOURCE_DIR" || {
+          status=$?
+          if (( status == 75 )); then
+            echo 'TERRY_APK_DOWNLOAD_FAILED=1' >> "$GITHUB_ENV"
+            echo '::error::Stable APK download failed after retries. Retry the failed job when the source is reachable.'
+          fi
+          exit "$status"
+        }
 
     - name: Add the PPPoE provisioning file
       env:
@@ -48,13 +56,10 @@ runs:
         python3 scripts/prefer-stable-apks.py --pin-oaf "$SOURCE_DIR"
         roots=("$SOURCE_DIR"/build_dir/target-*/root-x86)
         [[ ${#roots[@]} -eq 1 && -d "${roots[0]}" ]]
-        python3 -B tests/test_luci_fixes.py
         python3 scripts/patch-oaf.py --install-hook "${roots[0]}"
         node tests/test_oaf_rates.js "${roots[0]}"
-        python3 -B tests/test_nlbwmon_boot.py
         python3 scripts/patch-nlbwmon.py "${roots[0]}/www/luci-static/resources/view/nlbw/display.js"
         python3 scripts/patch-package-manager.py "${roots[0]}"
-        node tests/test_onliner.js
         node tests/test_package_manager.js "${roots[0]}"
         # Reinstall after any package checkpoint, including a partial restore.
         shopt -s nullglob

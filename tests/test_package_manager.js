@@ -116,10 +116,14 @@ async function check(plan, rejectPlan = false) {
     assert.equal(actual.visible[0][3], 'Project build');
     assert(actual.details.includes('3.3.0-r5 @project') && !actual.details.includes('26.298.29275'));
     assert.deepEqual(actual.submission, [helper, 'upgrade', lang, name]);
+    const ambiguous = await check([{...row, info: null}]);
+    assert.equal(ambiguous.visible.length, 1);
+    assert(ambiguous.details.includes('3.3.0-r5 @project') && !ambiguous.details.includes('26.298.29275'));
     const empty = await check([]);
     assert.equal(empty.visible.length, 0);
     assert.equal(empty.warnings, 0);
-    for (const bad of [null, [{...row, from: 'stale'}], [{...row, info: available[0]}], [row, null]]) {
+    for (const bad of [null, [{...row, from: 'stale'}], [{...row, info: available[0]}], [row, null],
+        [row, row], [{...row, version: 1, info: null}], [{...row, tag: []}], [{...row, name: [name]}]]) {
         const result = await check(bad);
         assert.equal(result.visible.length, 0);
         assert.equal(result.warnings, 1);

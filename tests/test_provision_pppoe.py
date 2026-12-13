@@ -20,7 +20,7 @@ class ProvisionTest(unittest.TestCase):
             event.write_text(json.dumps({"inputs": submitted}), encoding="utf-8")
             raw = provision.form_credentials(event)
             script = provision.private_script("", raw, "", from_form=True)
-            assignments = [shlex.split(line)[3] for line in script.splitlines() if line.startswith("uci -q set ")]
+            assignments = [shlex.split(line)[5] for line in script.splitlines() if line.startswith('uci -q -t "$stage" set ')]
             self.assertEqual(assignments, ["network.wan.username=" + submitted["pppoe_username"],
                                            "network.wan.password=" + submitted["pppoe_password"]])
             event.write_text('{"inputs":{"pppoe_username":"somebody"}}', encoding="utf-8")
@@ -30,9 +30,9 @@ class ProvisionTest(unittest.TestCase):
     def test_shell_literals_preserve_credentials(self):
         fields = {"username": " 例' \" $(echo fake) ", "password": "p\\$`word#🧪"}
         script = provision.private_script("A" * 32, json.dumps(fields), "")
-        assignments = [shlex.split(line) for line in script.splitlines() if line.startswith("uci -q set ")]
+        assignments = [shlex.split(line) for line in script.splitlines() if line.startswith('uci -q -t "$stage" set ')]
         for words, (key, value) in zip(assignments, fields.items(), strict=True):
-            self.assertEqual(words, ["uci", "-q", "set", f"network.wan.{key}={value}", "||", "exit", "1"])
+            self.assertEqual(words, ["uci", "-q", "-t", "$stage", "set", f"network.wan.{key}={value}", "||", "exit", "1"])
         self.assertIn("[ -f /etc/.terry-network-pending ] || exit 0", script)
 
     def test_invalid_requests_never_use_another_builds_secret(self):

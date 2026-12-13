@@ -2,12 +2,16 @@
 """Pin configured upstreams to stable releases and authenticate their public APK bytes."""
 
 import argparse
+from functools import wraps
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 import re
+import ssl
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -83,6 +87,32 @@ def request(url, api=False):
     return build_opener(GithubRedirect()).open(req, timeout=60)
 
 
+class NetworkError(RuntimeError):
+    pass
+
+
+def retry_github(fetch):
+    """Retry the whole response, including interrupted reads, before publishing it."""
+    @wraps(fetch)
+    def wrapped(*args, **kwargs):
+        for attempt in range(3):
+            try:
+                return fetch(*args, **kwargs)
+            except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+                # Keep permanent HTTP errors (including "latest" 404 fallback)
+                # and invalid certificates distinct from temporary outages.
+                if isinstance(error, HTTPError) and error.code < 500 and error.code not in (408, 429):
+                    raise
+                if isinstance(error, URLError) and isinstance(error.reason, ssl.SSLCertVerificationError):
+                    raise
+                if attempt == 2:
+                    reason = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
+                    raise NetworkError(f"GitHub download failed after 3 attempts ({reason})") from error
+                time.sleep(2 ** attempt)
+    return wrapped
+
+
+@retry_github
 def get_json(repo, path):
     with request(API + repo + "/" + path, api=True) as response:
         return json.load(response)
@@ -181,6 +211,7 @@ def save_receipt(path, receipt):
             scratch.unlink(missing_ok=True)
 
 
+@retry_github
 def download(receipt, package, dest, fetch=request):
     records = [r["assets"][package] for r in validate(receipt)["sources"].values() if package in r["assets"]]
     require(len(records) == 1, "No unique stable APK for " + package)
@@ -197,6 +228,11 @@ def download(receipt, package, dest, fetch=request):
                 require(size <= asset["size"], "Release APK exceeds recorded size")
                 digest.update(chunk)
                 temp.write(chunk)
+            # HTTPResponse.read(n) can return EOF without raising IncompleteRead.
+            # Retry only a short transport, never a complete but wrong asset.
+            declared = getattr(body, "headers", {}).get("Content-Length")
+            if size < asset["size"] and declared == str(asset["size"]):
+                raise IncompleteRead(b"", asset["size"] - size)
             require(size == asset["size"] and digest.hexdigest() == asset["sha256"], "Release APK digest/size mismatch")
             temp.close()
             os.replace(scratch, dest)
@@ -205,7 +241,7 @@ def download(receipt, package, dest, fetch=request):
             scratch.unlink(missing_ok=True)
 
 
-def main():
+def run(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("resolve", "sources", "download"):
@@ -214,7 +250,7 @@ def main():
         if name == "download":
             sub.add_argument("package")
             sub.add_argument("output", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     path = args.source_dir / RECEIPT
     if args.command == "resolve":
         receipt = {"schema": 1, "sources": {key: resolve_project(key) for key in PROJECTS}}
@@ -229,12 +265,20 @@ def main():
             print(key, source["repo"], "refs/tags/" + source["tag"], source["commit"], sep="\t")
 
 
-if __name__ == "__main__":
+def main(argv=None):
     try:
-        main()
+        run(argv)
+    except NetworkError as error:
+        print(error, file=sys.stderr)
+        return 75
     except HTTPError as error:
-        sys.exit(f"GitHub returned HTTP {error.code}")
-    except (URLError, TimeoutError):
-        sys.exit("Failed to contact GitHub")
+        print(f"GitHub returned HTTP {error.code}", file=sys.stderr)
+        return 1
     except (ValueError, KeyError, TypeError, OSError) as error:
-        sys.exit(f"Third-party release error: {error}")
+        print(f"Third-party release error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

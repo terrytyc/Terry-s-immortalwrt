@@ -1,6 +1,9 @@
 #!/bin/sh
 
 [ -f /etc/.terry-network-pending ] || exit 0
+# An earlier uci-defaults failure does not stop OpenWrt's defaults loop.
+# Keep both scripts eligible for retry until the PPPoE step has succeeded.
+[ "$(cat /etc/.terry-network-pending)" = pppoe-ready ] || exit 1
 . /lib/functions.sh
 
 find_lan_bridge() {
@@ -17,24 +20,36 @@ config_load network || exit 1
 config_foreach find_lan_bridge device
 [ -n "$lan_bridge" ] || exit 1
 
+# The defaults loop commits all shared deltas even after a script fails.
+# Keep this script's changes private until the entire set is ready.
+# Flush earlier defaults first. -t reads but does not clear their shared deltas.
+for package in network dhcp firewall; do
+	uci -q commit "$package" || exit 1
+done
+stage=$(mktemp -d /tmp/terry-network.XXXXXX) || exit 1
+trap 'rm -f "$stage/network" "$stage/dhcp" "$stage/firewall"; rmdir "$stage"' EXIT
+stage_uci() { uci -q -t "$stage" "$@"; }
+delete_if_present() {
+	if stage_uci get "$1" >/dev/null; then
+		stage_uci delete "$1" || exit 1
+	fi
+}
+
 # Run after the drivers and the upstream x86 packet-steering defaults.
-uci -q delete "$lan_bridge.ports"
+delete_if_present "$lan_bridge.ports"
 for path in /sys/class/net/eth[1-9]*; do
 	[ -d "$path" ] || continue
 	port=${path##*/}
 	case "${port#eth}" in
 		*[!0-9]*) continue ;;
 	esac
-	uci -q add_list "$lan_bridge.ports=$port" || {
-		uci -q revert "$lan_bridge.ports"
-		exit 1
-	}
+	stage_uci add_list "$lan_bridge.ports=$port" || exit 1
 done
 
 for section_or_option in network.wan6 network.lan.ip6assign network.globals.ula_prefix 'dhcp.@dnsmasq[0].interface'; do
-	uci -q delete "$section_or_option" || :
+	delete_if_present "$section_or_option"
 done
-uci -q add_list 'dhcp.@dnsmasq[0].interface=lan' || exit 1
+stage_uci add_list 'dhcp.@dnsmasq[0].interface=lan' || exit 1
 
 for setting in \
 	"$lan_bridge.igmp_snooping=1" \
@@ -66,7 +81,10 @@ for setting in \
 	'firewall.@defaults[0].fullcone=1' \
 	'firewall.@defaults[0].flow_offloading=0' \
 	'firewall.@defaults[0].flow_offloading_hw=0'; do
-	uci -q set "$setting" || exit 1
+	stage_uci set "$setting" || exit 1
 done
 
-uci -q commit network && uci -q commit dhcp && uci -q commit firewall && rm -f /etc/.terry-network-pending
+for package in network dhcp firewall; do
+	stage_uci commit "$package" || exit 1
+done
+rm -f /etc/.terry-network-pending

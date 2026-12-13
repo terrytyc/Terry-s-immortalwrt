@@ -5,6 +5,8 @@ import argparse
 import re
 from pathlib import Path
 
+from luci_patch_files import PatchSet
+
 VIEWS = "usr/lib/lua/luci/view/oaf/"
 CONTROLLERS = "usr/lib/lua/luci/controller/"
 MARK = "luci.terry_oaf_rates"
@@ -179,17 +181,22 @@ def patch(root, install_hook=False):
     users = root / (VIEWS + "user_status.htm")
     ctrl = root / (CONTROLLERS + "oaf_dashboard.lua")
     user = root / (CONTROLLERS + "oaf_user.lua")
-    data = {path: path.read_text(encoding="utf-8") for path in (dashboard, users, ctrl, user)}
+    files = PatchSet(root)
+    data = {path: files.read_text(path) for path in (dashboard, users, ctrl, user)}
     original = data.copy()
     if install_hook:
         from luci_fixes import prepare, upstream_ready
-        if upstream_ready(root, data[ctrl], data[user], data[dashboard], data[users]):
-            prepare(root, {}, {})
+        if upstream_ready(root, data[ctrl], data[user], data[dashboard], data[users], files=files):
+            prepare(files, root, {}, {})
+            files.commit()
             return
     markers = [MARK in data[ctrl], MARK in data[user], "function fetchActiveUsers()" in data[dashboard],
                "toFixed(2) + ' KB/s'" in data[users]]
     base = all(markers) and data[ctrl].count(MARK) == 3 and data[user].count(MARK) == 2
     if base and data[ctrl].count(TRAFFIC) == 2 and 'id="traffic-source"' in data[dashboard]:
+        if install_hook:
+            prepare(files, root, {}, data, reuse=True)
+            files.commit()
         return
     if (any(markers) and not base) or TRAFFIC in data[ctrl] or 'id="traffic-source"' in data[dashboard]:
         raise ValueError("Partially patched OAF installation")
@@ -205,9 +212,10 @@ def patch(root, install_hook=False):
     data[ctrl] = hook(data[ctrl], "get_global_traffic_stats", "hourly(resp_obj.data)", TRAFFIC)
     data[ctrl] = hook(data[ctrl], "get_history_traffic_stats", "history(resp_obj.data)", TRAFFIC)
     if install_hook:
-        prepare(root, original, data)
+        prepare(files, root, original, data)
     for path, payload in data.items():
-        path.write_text(payload, encoding="utf-8", newline="\n")
+        files.write(path, payload)
+    files.commit()
 
 
 if __name__ == "__main__":

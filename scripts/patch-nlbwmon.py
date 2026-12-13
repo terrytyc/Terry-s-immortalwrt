@@ -4,7 +4,10 @@
 import argparse
 from pathlib import Path
 
+from luci_patch_files import PatchSet
 
+
+VIEW = Path("www/luci-static/resources/view/nlbw/display.js")
 LOAD = """load(){
     // Vendor data is optional and may never arrive on a restricted network.
     Promise.resolve().then(() => this.loadOUI()).catch(() => {});
@@ -55,17 +58,23 @@ def patch(source: str) -> str:
     return source
 
 
+def patch_file(path: Path):
+    # A standalone display.js fixture can also be passed to the same CLI.
+    path = path.absolute()
+    root = path.parents[len(VIEW.parts) - 1] if path.parts[-len(VIEW.parts):] == VIEW.parts else path.parent
+    files = PatchSet(root)
+    files.write(path, patch(files.read_text(path)))
+    files.commit()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("display", type=Path)
     path = parser.parse_args().display
-    original = path.read_text(encoding="utf-8")
     try:
-        updated = patch(original)
-    except ValueError as exc:
+        patch_file(path)
+    except (ValueError, RuntimeError, OSError) as exc:
         parser.error(str(exc))
-    if updated != original:
-        path.write_text(updated, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

@@ -1,16 +1,21 @@
 import importlib.util
-from contextlib import chdir
+from contextlib import chdir, redirect_stderr
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
-SPEC = importlib.util.spec_from_file_location("stable_apks", Path(__file__).parents[1] / "scripts/prefer-stable-apks.py")
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+SPEC = importlib.util.spec_from_file_location("stable_apks", SCRIPTS / "prefer-stable-apks.py")
 stable = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(stable)
 
@@ -23,6 +28,89 @@ def pkg(name="xray-core", version="20", arch="x86_64", **extra):
 def payload(*entries):
     return {"paths": [{"name": folder, "files": [{"name": name, "acl": {"mode": mode}}]}
                       for folder, name, mode in entries]}
+
+
+def curl_fixture(args, **kwargs):
+    assert args[0] == "curl"
+    Path(args[args.index("-o") + 1]).write_bytes(b"apk")
+
+
+class Transfers(unittest.TestCase):
+    def test_stages_bounded_download_and_verifies_before_publishing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory) / "release.apk"
+            dest.write_bytes(b"old")
+
+            def execute(args, **kwargs):
+                self.assertTrue(kwargs["check"])
+                if args[0] == "curl":
+                    self.assertIn("--retry-all-errors", args)
+                    for flag in ("--connect-timeout", "--max-time", "--retry", "--retry-max-time"):
+                        self.assertGreater(int(args[args.index(flag) + 1]), 0)
+                    self.assertEqual(args[args.index("--max-filesize") + 1], "3")
+                    self.assertGreater(kwargs["timeout"], 0)
+                    curl_fixture(args)
+                else:
+                    self.assertEqual(args[:-1], ["apk", "verify"])
+                    self.assertEqual(args[-1].read_bytes(), b"apk")
+                    self.assertEqual(dest.read_bytes(), b"old")
+
+            with patch.object(subprocess, "run", side_effect=execute) as run:
+                stable.download("https://example.test/pkg", dest, hashlib.sha256(b"apk").hexdigest(),
+                                size=3, verify=["apk", "verify"])
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(dest.read_bytes(), b"apk")
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+    def test_only_transport_failures_return_75_and_leave_no_partial_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory) / "release.apk"
+            dest.write_bytes(b"old")
+
+            def transfer(root):
+                stable.download("https://example.test/pkg", dest, verify=["apk", "verify"])
+
+            for code in (18, 22, 28, "timeout", 23, 60, 63, "signature"):
+                def execute(args, **kwargs):
+                    if args[0] == "curl":
+                        curl_fixture(args)
+                        if code == "signature":
+                            return
+                        if code == "timeout":
+                            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                        raise subprocess.CalledProcessError(code, args)
+                    raise subprocess.CalledProcessError(18, args)
+
+                with self.subTest(code=code), patch.object(stable, "prefer", transfer), \
+                     patch.object(subprocess, "run", side_effect=execute), redirect_stderr(io.StringIO()):
+                    if code in (18, 22, 28, "timeout"):
+                        self.assertEqual(stable.main([directory]), 75)
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            stable.main([directory])
+                    self.assertEqual(dest.read_bytes(), b"old")
+                    self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+    def test_github_download_status_only_propagates_temporary_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
+            name = "luci-app-pushbot"
+            sources = {project: {} for project in stable.THIRD.values()}
+            sources["pushbot"]["assets"] = {name: {"sha256": "a" * 64}}
+            (root / ".terry-third-party-releases.json").write_text(json.dumps({"schema": 1, "sources": sources}))
+            local = {name: stable.Package(pkg(name), Path("local.apk"), "source", "", "")}
+            with patch.object(stable, "world", return_value=([name], {name})), \
+                 patch.object(stable, "local_packages", return_value=local), \
+                 patch.object(stable, "official_catalog", return_value={}), \
+                 patch.object(stable, "passwall_candidates", return_value={}), \
+                 patch.object(subprocess, "run") as run, redirect_stderr(io.StringIO()):
+                run.side_effect = subprocess.CalledProcessError(75, "third-party-releases")
+                self.assertEqual(stable.main([directory]), 75)
+                run.side_effect = subprocess.CalledProcessError(1, "third-party-releases")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    stable.main([directory])
+            self.assertEqual(list(root.glob(".terry-apks-*")), [])
 
 
 class Policy(unittest.TestCase):
@@ -42,10 +130,14 @@ class Policy(unittest.TestCase):
             original = other + "appfilter@oaf=7.0.2-r1\nkmod-oaf\nluci-app-oaf\nluci-i18n-oaf-zh-cn\n"
             world.write_text(original)
             stable.pin_oaf(root)
-            stable.pin_oaf(root)
+            with patch.object(os, "replace", side_effect=AssertionError("unexpected world rewrite")):
+                stable.pin_oaf(root)
             self.assertEqual(world.read_text(), other + "".join(
                 name + ("@oaf" if name == "appfilter" else "") + "=" + version + "\n"
                 for name, version in versions.items()))
+            receipt.write_text(json.dumps({"packages": [*rows, rows[0]]}))
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                stable.pin_oaf(root)
             for change in ({"kind": "official"}, {"version": "2026.04.20~569f93bf-r1"},
                            {"source": "https://github.com/not-the-selected-provider/"}):
                 world.write_text(original)
@@ -96,8 +188,9 @@ class Policy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pkg"
             path.write_bytes(b"tampered")
-            with patch.object(subprocess, "run"), self.assertRaisesRegex(ValueError, "SHA256"):
+            with patch.object(subprocess, "run", side_effect=curl_fixture), self.assertRaisesRegex(ValueError, "SHA256"):
                 stable.download("https://example.test/pkg", path, "0" * 64)
+            self.assertEqual(path.read_bytes(), b"tampered")
             path.write_text(("0" * 64 + " *luci/app.apk\n") * 2)
             with self.assertRaisesRegex(ValueError, "Ambiguous"):
                 stable.checksum_list(path)
@@ -154,8 +247,12 @@ class PassWall(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 return stable.passwall_candidates("apk", Path(directory), "26.03.1", local, catalog, selected)
 
-        with patch.object(stable, "download", lambda url, dest: dest.write_bytes(b"apk")), \
-             patch.object(stable, "run", read), patch.object(subprocess, "run") as verify:
+        verify = Mock()
+
+        def execute(args, **kwargs):
+            return (curl_fixture if args[0] == "curl" else verify)(args, **kwargs)
+
+        with patch.object(stable, "run", read), patch.object(subprocess, "run", side_effect=execute):
             result = select()
             self.assertEqual(set(result), {name})
             self.assertTrue(result[name].source.endswith("/releases/packages-26.03/x86_64/passwall_packages/ipt2socks-1.1.4-r10.apk"))
