@@ -34,20 +34,22 @@ PassWall 默认保留 Shadowsocks 客户端，关闭 SmartDNS、HAProxy 和 Shad
   为规避 [Full Cone 导致连接事件丢失的问题](https://github.com/immortalwrt/immortalwrt/issues/2496)，固件在防火墙启动后、带宽监控启动前运行一次 `S59terry_nlbwmon`。仅在 ImmortalWrt 25.12.2 x86/64、内核 6.12.103 和已核实的旧版 Full Cone 模块组合下，启用 Full Cone 时才尝试重载 `nf_conntrack_netlink`。检测到[上游内核修复](https://github.com/immortalwrt/immortalwrt/commit/ae5a064f132b6476d1094fbb7fe2066db272c7d4)、模块被占用或服务已运行时跳过。恢复个人配置和日常重启带宽监控均不会触发该操作。可用 `logread -e terry-nlbwmon` 查看重载结果。
   重载前会检查模块文件、加载工具和显式模块参数。重载后按内核实际状态确认，若 `modprobe` 未恢复模块，才尝试使用对应的 `.ko` 文件执行 `insmod`。
 - OAF 首页每 2 秒采样 WAN 的三层设备（拨号时为 `pppoe-wan`），显示最近 60 个采样点。首页活跃设备及用户列表按 `br-lan` 网关收发的单播 IP 流量分 MAC 计数，覆盖 PassWall 透明代理。LAN 统计包含访问路由器本机的流量，不含交换机内部直连流量。OAF 仍负责应用识别和分设备累计。
-  首页「今日流量」和「流量统计」共用 WAN 接口收发字节数，包含代理和路由器本机的外网流量。每小时按路由器本地时间汇总，午夜换日。启用当天从图上标出的时间算起，之前的流量不作估算。「近 30 天」优先显示有 WAN 记录的日期，较早的日期沿用 OAF 原始值。图表提示标明各日来源，不把两种统计相加。
+  首页「今日流量」和「流量统计」共用 WAN 接口收发字节数，包含代理和路由器本机的外网流量。每小时按路由器本地时间汇总，午夜换日。启用当天从图上标出的时间算起，之前的流量不作估算。「近 30 天」优先显示有 WAN 记录的日期，较早的日期沿用 OAF 原始值。图表提示标明各日来源，不把两种统计相加。 即使原始列表缺少日期，图表也会补入当天已有的 WAN 记录。跨日刷新失败时保留已有数据，两次重试至少间隔 30 秒。
   WAN 记录在内存中更新，每 15 分钟、换日、接口切换和正常停服时保存到 `/etc/terry-oaf-traffic.json`。突然断电可能丢失最后一次保存后的数据。重拨后按新接口重新计数，间隔超过 60 秒且跨日时跳过无法准确拆分的增量。独立保存的统计不会覆盖 OAF 原始历史。
-  `terry_oaf_rates` 维护独立的 `bridge terry_oaf` 计数表和内存中的速率快照，不改变放行、拦截和限速规则。快照超过 6 秒未更新时页面回退至 OAF 原始速率。可用 `/etc/init.d/terry_oaf_rates status` 检查服务。
+  `terry_oaf_rates` 维护独立的 `bridge terry_oaf` 计数表和内存中的速率快照，不改变放行、拦截和限速规则。快照超过 6 秒未更新时页面回退至 OAF 原始速率。可用 `/etc/init.d/terry_oaf_rates status` 检查服务。 采样器分别处理 WAN 与 LAN 异常。失去 ubus 连接时按 2、4、8、16、30 秒退避重连，恢复后的首次采样用于建立计数基准。
   OAF 用户列表、活跃设备、流量排行和详情按 MAC 补全名称。优先显示 OAF 手动备注，其次是 DHCP 静态绑定名称、已有主机名和有效租约名称。都没有时显示「未命名」和 MAC 后六位。页面只补充显示，不写回 OAF 或 DHCP。
 - 「系统 → 软件包」的更新列表使用 APK 模拟升级计划，遵守版本锁和仓库标签。构建时同步校验后端执行权限、只读授权和页面逻辑。
 
-## OAF 和 PushBot 升级后的自动修复
+## LuCI 升级后的自动修复
 
-固件组装时生成离线修复规则。LuCI 和命令行通过 APK 安装、升级或重装后，`/lib/apk/commit_hooks.d/95-terry-luci` 会检查以下两项。禁用 APK 钩子或直接复制文件会绕过此步骤。
+固件组装时生成离线修复规则。LuCI 和命令行通过 APK 安装、升级或重装后，`/lib/apk/commit_hooks.d/95-terry-luci` 会检查以下四项。禁用 APK 钩子或直接复制文件会绕过此步骤。
 
 - PushBot 使用本机 ucode 执行 Bark 地址正则测试。仅在小写 s 测试失败且匹配已知错误表达式时替换，重新测试通过才写入。不会读取推送凭据或发送通知。
 - OAF 检查实时速率、累计图表、名称和用户列表的代码及模块。已包含修复的前端会跳过。兼容的原始文件按上下文修补，整组输出通过 SHA-256 核对后再写入。无法验证的新布局保留原样，并记录日志。版本锁仍然生效。
+- 软件包管理器将执行脚本、读取权限和升级列表页面作为一组校验，同时检查 `package-manager-call` 的执行权限。
+- 带宽监控在 `terryhosts.js` 可用时检查显示页面，保留 DHCP 别名和厂商表后台加载逻辑。
 
-两项独立判断，OAF 已由上游修复时仍会检查 PushBot。替换前会复核原文件，写入失败时尝试撤回本次替换。遇到其他进程同时改写，保留对方的内容并在日志中提示需要检查的备份。
+四项独立判断。上游已修复时跳过对应操作。软件包管理器和带宽监控只修复与构建时记录的原文件匹配的内容，遇到未知版本会原样保留并记入日志。每次修复独占执行，使用独立的临时文件名。再次执行时会核实中断后留下的文件，只清理可以确认的副本。若发生写入冲突，保留并发改动和无法确认的备份。
 
 运行 `lua /usr/libexec/terry-luci-fixes --check` 只检查，不写入。运行 `logread -e terry-luci` 查看修复或跳过原因。OAF 代码检查不能代替接口流量对照测试。
 
@@ -109,9 +111,9 @@ cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 
 ## 修复脚本自检
 
-更新 `main` 上的脚本、固件文件或测试后，GitHub 会运行[固件修复脚本自检](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/check-fixes.yml)。也可以手动运行，不需要填写拨号信息，不会编译或发布固件。正式编译前会执行同一套检查。
+更新 `main` 上的脚本、配置、固件文件、工作流或测试后，GitHub 会运行[固件修复脚本自检](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/check-fixes.yml)。也可以手动运行，不需要填写拨号信息，不会编译或发布固件。正式编译前会执行同一套检查。
 
-在装有 Bash、Python 3.12、BusyBox、Lua 5.1 和 Node.js 的 Linux 环境中，运行 `bash scripts/test-firmware-fixes.sh` 即可离线复测。测试使用临时文件、模拟服务和合成的分区表。实际安装的 LuCI 页面和 UEFI 虚拟机仍在固件组装阶段验收。
+在 Ubuntu 上准备好 Bash、Python 3.12、Python cryptography、BusyBox、Lua 5.1、Node.js、Git、OpenSSL、zstd 和 bsdtar 后，运行 `bash scripts/test-firmware-fixes.sh` 即可离线复测。自检覆盖首次启动、LuCI 修复、流量统计、检查点、来源校验、发布和清理。缺少 apk-tools v3 时，对应的实包测试会跳过。组装阶段另用编译树中的 `apk` 验证安装求解，再验收实际安装的 LuCI 页面和 UEFI 虚拟机。
 
 ## 编译固件
 
@@ -135,7 +137,9 @@ cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 | 仅改动符合条件的独立 LuCI 应用翻译或静态页面资源 | 检查依赖、内核 ABI、签名公钥和 APK 清单，从当前源码重编受影响的应用及翻译，并核对其余 APK 的哈希 |
 | 软件包版本、原生依赖或 ABI 改变，或依赖信息不完整 | 重编相关阶段，继续使用能独立验证的工具链或编译器 |
 
-软件包检查点在写入本次拨号凭据之前保存，只有对应固件通过验收后才会供后续运行选用。因其中包含本地 APK 签名私钥，工作流使用仓库 Actions Secret `PACKAGE_CHECKPOINT_KEY`（32 个随机字节的十六进制表示）对该检查点做 AES-256-GCM 认证加密。恢复、局部重编或镜像验收失败时，会从本次源码和干净的编译器产物重新编译软件包。
+软件包检查点在写入本次拨号凭据之前保存，只有对应固件通过验收后才会供后续运行选用。因其中包含本地 APK 签名私钥，工作流使用仓库 Actions Secret `PACKAGE_CHECKPOINT_KEY`（32 个随机字节的十六进制表示）对该检查点做 AES-256-GCM 认证加密。局部重编成功后，工作流会根据当前源码生成新的签名加密检查点，供下次直接复用。完整命中时沿用已有检查点。
+
+检查点查询最多尝试三次。查询结果不完整且未取得需要的检查点时，流程会在运行摘要中标明原因并停止。只有确认未命中或在合并前判定软件包检查点损坏、不兼容时，才从源码重新编译软件包。组装、磁盘空间、LuCI 补丁和验收失败会直接报告错误。
 
 组装时下载稳定 APK 使用临时文件，校验通过后才替换。遇到传输中断会自动重试。若重试耗尽并返回下载错误码 `75`，流程保留检查点、跳过整套重编并报告失败。等下载源恢复后，在 Actions 中重试失败的作业即可。签名、哈希和依赖检查继续生效。
 
@@ -145,13 +149,13 @@ cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 
 编译成功后及每日定时清理时，流程会核对实际生成检查点的作业、保存步骤和文件信息。只有整轮成功且该阶段确实保存了新产物，才会替换该阶段的旧检查点。仅复用工具链时会继续保留原来的工具链。失败的构建不会挤掉上一份有效检查点。旧检查点清理后，回退旧源码可能需要重新编译。
 
-手动运行 [各阶段保留最新检查点，成品只保留一份](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/cleanup-storage.yml) 时，可勾选「仅预览清理清单」查看计划。预览不会删除 Release、标签或 Actions 产物。
+手动运行 [各阶段保留最新检查点，长期固件保留一份](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/cleanup-storage.yml) 时，可勾选「仅预览清理清单」查看计划。预览不会删除 Release、标签或 Actions 产物。
 
 固件统一命名为 `terry-immortalwrt-<版本>-x86_64_ext4_efi-<YYYYMMDD>.img.gz`，例如 `terry-immortalwrt-25.12.2-x86_64_ext4_efi-20261212.img.gz`。版本取自本次编译的稳定版，日期按打包时的北京时间计算。Release 下载包使用相同的主文件名和 `.zip` 扩展名。包内 `SHA256SUMS` 对应实际镜像文件名。
 
 同一天编译同一版本时，镜像文件名相同，可通过 GitHub 运行记录和校验值区分。重试同一次运行时，仅 Actions 产物名追加 `-attempt-<尝试编号>`。
 
-项目只保留**最新成功构建的一份成品固件**。编译成功后和每日清理时，按实际发布时间选择最新的成功构建和尝试，同一次尝试有两份时优先保留 Release。清理前会再次核对保留的成品。构建失败时不会替换上一份成功固件。若新固件仅上传到了 Actions，它也会取代旧版，且最多保留 7 天，请及时下载。清理任务会避开正在运行的正式编译，跳过来源不明或已被改动的包。
+项目保留**最近一次验证通过的长期固件 Release**。如果新固件发布失败，只上传到 Actions 的临时包保留最多 7 天，便于及时下载。临时包不会淘汰上一份长期固件。同一次构建有两个副本时优先保留 Release。下次成功发布后清理旧版和临时副本。清理前会重新核实保留项，避开正在运行的正式编译，跳过来源不明或已被改动的包。
 
 GitHub 托管 Runner 在编译前不足 25 GiB 或制镜前不足 2 GiB 时，会额外清理未使用的预装工具并重新检查空间。若仍不足，流程会停止并报告失败。
 

@@ -19,13 +19,17 @@ runs:
         sudo apt-get install -y --no-install-recommends e2fsprogs qemu-system-x86 qemu-utils ovmf python3-pexpect
         bash scripts/prepare-image-space.sh "$SOURCE_DIR"
 
+    - name: Exercise the actual APK solver on isolated packages
+      shell: bash
+      run: TERRY_TEST_APK="$SOURCE_DIR/staging_dir/host/bin/apk" python3 -B tests/test_prefer_stable_apks.py RealApk
+
     - name: Select and verify published stable APKs
       shell: bash
       run: |
         python3 scripts/prefer-stable-apks.py "$SOURCE_DIR" || {
           status=$?
           if (( status == 75 )); then
-            echo 'TERRY_APK_DOWNLOAD_FAILED=1' >> "$GITHUB_ENV"
+            echo '稳定 APK 下载重试后仍失败，保留已有检查点，跳过整套重编。可在源恢复后重试失败的作业。' >> "$GITHUB_STEP_SUMMARY"
             echo '::error::Stable APK download failed after retries. Retry the failed job when the source is reachable.'
           fi
           exit "$status"

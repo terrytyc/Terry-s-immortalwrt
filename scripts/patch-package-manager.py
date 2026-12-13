@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 
+from luci_fixes import add_web_repairs
 from luci_patch_files import PatchSet
 
 
@@ -191,9 +192,12 @@ def patch_view(text):
 
 def patch_root(root):
     files = PatchSet(root)
+    outputs = {}
     for rel, mode, transform in ((HELPER, 0o755, patch_helper), (ACL, 0o644, patch_acl), (VIEW, 0o644, patch_view)):
         path = root / rel
-        files.write(path, transform(files.read_text(path)), mode)
+        outputs[path] = transform(files.read_text(path))
+        files.write(path, outputs[path], mode)
+    add_web_repairs(files, root, outputs)
     files.commit()
     print("Verified LuCI APK upgrade plan, read ACL and view.")
 

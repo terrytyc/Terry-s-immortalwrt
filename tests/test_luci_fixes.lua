@@ -4,8 +4,16 @@ local base = "/usr/lib/lua/luci/"
 local bot = "/usr/share/ucode/luci/controller/pushbot.uc"
 local d, u = base.."controller/oaf_dashboard.lua", base.."controller/oaf_user.lua"
 local view, list = base.."view/oaf/dashboard.htm", base.."view/oaf/user_status.htm"
+local manager = "/usr/libexec/package-manager-call"
+local acl = "/usr/share/rpcd/acl.d/luci-app-package-manager.json"
+local packages = "/www/luci-static/resources/view/package-manager.js"
+local display = "/www/luci-static/resources/view/nlbw/display.js"
+local tools = "/www/luci-static/resources/tools/terryhosts.js"
+local plan = "/usr/share/terry-oaf/luci-fixes.json"
+local id = "1234567890abcdef1234567890abcdef"
 local broken = "validate_bark() {\n\tbad\n}\n"
 local fixed = {
+	[manager]="solver", [acl]="read ACL", [packages]="upgrades", [display]="aliases",
 	[bot] = "validate_bark() {\n\tgood\n}\n",
 	[d] = "luci.terry_oaf_rates.dashboard(resp_obj.data) .active(resp_obj.data, limit) " ..
 		".names(resp_obj.data.users) luci.terry_oaf_traffic.hourly(resp_obj.data) .history(resp_obj.data)",
@@ -15,15 +23,17 @@ local fixed = {
 }
 
 local function sandbox()
-	local files = {[bot]=fixed[bot], ["/usr/share/terry-oaf/luci-fixes.json"]="plan",
+	local files = {[bot]=fixed[bot], [plan]="plan", [tools]="hosts",
+		["/proc/sys/kernel/random/uuid"]=id.."\n",
 		[base.."terry_oaf_rates.lua"]="rates", [base.."terry_oaf_traffic.lua"]="history"}
 	local rules = {["pushbot.uc"]={bad="bad", good="good", guard="validate_bark() {"}}
-	local hashes, fs, io_mock, outputs = {}, {}, {}, {}
-	for i, path in ipairs({d, u, view, list}) do
-		files[path] = "source"..i
+	local hashes, fs, io_mock, outputs = {}, {modes={[manager]=755}}, {}, {}
+	for i, path in ipairs({d, u, view, list, manager, acl, packages, display}) do
+		local original = "source"..i
+		files[path] = i <= 4 and original or fixed[path]
 		local old, new = "a"..i, "b"..i
-		hashes[files[path]], hashes[fixed[path]] = old, new
-		rules[path:match("[^/]+$")] = {hashes={[old]=new}, optional={}, edits={{files[path], fixed[path]}}}
+		hashes[original], hashes[fixed[path]] = old, new
+		rules[path:match("[^/]+$")] = {hashes={[old]=new}, optional={}, edits={{original, fixed[path]}}}
 	end
 	local environment = {io=io_mock, os={exit=function(n) error("exit "..n, 0) end}}
 	local writes = 0
@@ -42,24 +52,45 @@ local function sandbox()
 	end
 	io_mock.stderr = {write=function() end}
 	function fs.lstat(p)
-		if files[p] then return {uid=0,gid=0,type="reg",size=#files[p]} end
+		if files[p] then return {uid=0,gid=0,type="reg",size=#files[p],modedec=fs.modes[p] or 644} end
+	end
+	function fs.glob(pattern)
+		local prefix, names = pattern:sub(1,-2), {}
+		for path in pairs(files) do
+			if path:sub(1,#prefix) == prefix then names[#names+1] = path end
+		end
+		local i = 0
+		return function() i=i+1; return names[i] end
 	end
 	function fs.link(src, dst)
 		if files[dst] then return nil end
 		files[dst] = assert(files[src])
+		fs.modes[dst] = fs.modes[src]
 		return true
 	end
 	function fs.rename(src, dst)
 		files[dst], files[src] = assert(files[src]), nil
+		fs.modes[dst], fs.modes[src] = fs.modes[src], nil
 		return true
 	end
-	function fs.unlink(p) files[p] = nil end
-	function fs.chmod(_, mode) return mode == 420 end
+	function fs.unlink(p) files[p],fs.modes[p] = nil,nil; return true end
+	function fs.chmod(p, mode)
+		assert(mode == 644 or mode == 755)
+		fs.modes[p] = mode
+		return true
+	end
 	local nx = {fs=fs,open_flags=function() return 1 end}
-	function nx.open(path)
+	function nx.open(path, flags, mode)
+		if path == plan then
+			assert(flags == "r+")
+			return {lock=function(_, how) assert(how == "tlock"); return not fs.busy end,
+				close=function() return true end}
+		end
+		assert(mode == 600)
 		if files[path] then return nil end
 		writes = writes + 1
-		return {write=function(_, s) files[path] = s; return #s end, close=function() return true end}
+		return {write=function(_, s) files[path] = s; return #s end, close=function() return true end,
+			sync=function() return not fs.sync_error end}
 	end
 	function environment.require(name)
 		if name == "nixio" then return nx end
@@ -118,12 +149,70 @@ for _, failure in ipairs({"backup", "edit", "rename", "conflict"}) do
 	assert(files[view] == (failure == "edit" and "concurrent" or "source3"))
 	assert(files[u] == "source2" and files[list] == "source4")
 	for _, path in ipairs({d, u, view, list}) do
-		assert(not files[path..".terry-new"])
+		assert(not files[path..".terry-new."..id])
 		if path == d and failure == "conflict" then
-			assert(files[path..".terry-before"] == "source1" and log:find("rollback needed", 1, true))
+			assert(files[path..".terry-before."..id] == "source1" and log:find("rollback needed", 1, true))
 		else
-			assert(not files[path..".terry-before"])
+			assert(not files[path..".terry-before."..id])
 		end
 	end
 end
-print("PASS: LuCI repair checks, upgrade compatibility, concurrent changes and rollback")
+local function reinstall()
+	local files, run, fs = sandbox()
+	for path, text in pairs(fixed) do files[path] = text end
+	files[manager], files[acl], files[packages], files[display] = "source5", "source6", "source7", "source8"
+	fs.modes[manager] = 644
+	return files, run, fs
+end
+
+files, run, fs = reinstall()
+fs.busy = true
+assert(run() == 0 and run("--check", 1) == 0)
+fs.busy = false
+assert(run() == 4 and run("--check") == 4 and run() == 4)
+for path, text in pairs(fixed) do
+	assert(files[path] == text)
+	assert(fs.lstat(path).modedec == (path == manager and 755 or 644))
+end
+fs.modes[manager] = 644
+assert(run("--check", 1) == 4 and run() == 5 and fs.modes[manager] == 755)
+
+files, run, fs = reinstall()
+files[acl] = "unreviewed ACL"
+local _, log = run()
+assert(log:find("unrecognized file", 1, true))
+assert(files[acl] == "unreviewed ACL" and files[manager] == "source5" and files[packages] == "source7")
+assert(files[display] == fixed[display]) -- separate package still repaired
+files[tools], files[display] = nil, "source8"
+assert(run() == 1 and files[display] == "source8")
+
+-- Simulate an interrupted rename and a mix of legacy and unique leftovers.
+files, run, fs = reinstall()
+local suffix = "."..string.rep("f", 32)
+files[manager], fs.modes[manager] = fixed[manager], 755
+files[manager..".terry-before"..suffix] = "source5"
+files[acl..".terry-new"], files[acl..".terry-before"] = fixed[acl], "source6"
+files[packages..".terry-before"..suffix] = "unrelated local edit"
+files[bot..".terry-before"] = broken
+files[display..".terry-new.unsafe"] = fixed[display]
+assert(run("--check", 1) == 0 and files[acl..".terry-new"] == fixed[acl])
+assert(run() == 3 and run("--check") == 3)
+assert(not files[manager..".terry-before"..suffix] and not files[bot..".terry-before"])
+assert(not files[acl..".terry-new"] and not files[acl..".terry-before"])
+assert(files[packages..".terry-before"..suffix] == "unrelated local edit")
+assert(files[display..".terry-new.unsafe"] == fixed[display])
+
+files, run, fs = reinstall()
+fs.sync_error = true
+run()
+assert(files[manager] == "source5" and files[display] == "source8" and fs.modes[manager] == 644)
+fs.sync_error = false
+local rename = fs.rename
+function fs.rename(src, dst)
+	if dst == packages then return nil end
+	return rename(src, dst)
+end
+run()
+assert(files[manager] == "source5" and files[acl] == "source6" and fs.modes[manager] == 644)
+assert(files[packages] == "source7" and files[display] == fixed[display])
+print("PASS: LuCI repair checks, four packages, interrupted upgrades, concurrent changes and rollback")

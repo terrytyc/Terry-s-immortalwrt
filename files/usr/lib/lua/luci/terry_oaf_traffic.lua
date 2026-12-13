@@ -38,7 +38,11 @@ end
 
 function M.flush()
 	local state = load_state(memory)
-	if state then return save(disk, json.stringify(state)) end
+	if not state then return end
+	-- A runtime snapshot write may have failed before a successful checkpoint.
+	local checkpoint = load_state(disk)
+	if checkpoint and checkpoint.last.time > state.last.time then return true end
+	return save(disk, json.stringify(state))
 end
 
 local function date(t)
@@ -98,7 +102,11 @@ function M.record(state, wan, t, boot, uptime)
 	if not wan or not boot or t < 1704067200 then return end
 	local checkpoint = M.update(state, wan, t, boot)
 	local raw = json.stringify(state)
-	if not save(memory, raw) then return end
+	-- A failed runtime snapshot must not also suppress the disk checkpoint.
+	if not save(memory, raw) and uptime >= (M.next_warning or 0) then
+		io.stderr:write("Cannot publish WAN traffic snapshot\n")
+		M.next_warning = uptime + 60
+	end
 	if checkpoint or not M.next_save or uptime >= M.next_save then
 		local ok = save(disk, raw)
 		M.next_save = uptime + (ok and 900 or 60)
@@ -142,16 +150,44 @@ end
 
 function M.history(data)
 	local state = M.load()
+	local now = os.time()
+	local today = date(now)
+	local requested = tonumber(data.days)
+	local days = math.max(1, math.min(30, math.floor(requested or 30)))
+	local start = os.date("*t", now)
+	start.day, start.hour, start.isdst = start.day - days + 1, 12, nil
+	local oldest = date(os.time(start))
+	local by_date, dates = {}, {}
+	-- Keep native-only days and extra attributes. Native OAF may return a
+	-- sparse or empty list on networks where most traffic uses a proxy.
+	if type(data.list) ~= "table" then data.list = {}; data.wan_fallback = true end
+	for _, item in ipairs(data.list) do
+		if type(item) == "table" and type(item.date_str) == "string" and
+			(not requested or requested > 30 or (item.date_str >= oldest and item.date_str <= today)) then
+			by_date[item.date_str] = item
+		end
+	end
+	for key in pairs(state.days) do
+		if key >= oldest and key <= today and key:match("^%d%d%d%d%-%d%d%-%d%d$") and not by_date[key] then
+			by_date[key] = {date_str=key, is_today=key == today and 1 or 0}
+		end
+	end
+	for key in pairs(by_date) do dates[#dates+1] = key end
+	table.sort(dates)
 	local up, down = 0, 0
-	for _, item in ipairs(data.list or {}) do
-		local day = state.days[item.date_str]
+	data.list = {}
+	for _, key in ipairs(dates) do
+		local item, day = by_date[key], state.days[key]
+		if by_date[today] then item.is_today = key == today and 1 or 0 end
 		if day then
 			item.up_bytes, item.down_bytes = day.up_bytes, day.down_bytes
 			item.total_bytes = day.up_bytes + day.down_bytes
 			item.wan_start = day.start
 			if item.is_today == 1 then annotate(data, day, state) end
 		end
-		up, down = up + item.up_bytes, down + item.down_bytes
+		data.list[#data.list+1] = item
+		up = up + (tonumber(item.up_bytes) or 0)
+		down = down + (tonumber(item.down_bytes) or 0)
 	end
 	data.total_up_bytes, data.total_down_bytes, data.total_bytes = up, down, up + down
 end

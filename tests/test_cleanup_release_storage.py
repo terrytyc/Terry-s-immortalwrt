@@ -168,13 +168,15 @@ class CleanupTest(unittest.TestCase):
             storage.cleanup([old[0], previous[0]], 123, NOW)
             unused.assert_not_called()
 
-    def test_latest_artifact_only_build_replaces_last_release(self):
+    def test_latest_artifact_only_build_preserves_last_release_until_published(self):
         builds = [self.firmware(i, days) for i, days in [(1, 84), (2, 5), (3, 2)]]
         old, previous, new = builds
         artifacts = [previous[1], new[1]]
         with self.firmware_api(builds):
-            self.assertEqual(storage.firmware_rotation([old[0]], artifacts, 123, NOW),
+            self.assertEqual(storage.firmware_rotation([old[0]], artifacts, 123, NOW), {("artifact", 202)})
+            self.assertEqual(storage.firmware_rotation([old[0], previous[0]], artifacts, 123, NOW),
                              {("artifact", 202), ("release", 101)})
+            self.assertFalse(storage.firmware_rotation([old[0]], [new[1]], 123, NOW))
             self.assertEqual(storage.firmware_rotation([old[0], new[0]], artifacts, 123, NOW),
                              {("artifact", 202), ("artifact", 203), ("release", 101)})
             self.assertFalse(storage.firmware_rotation([old[0]], [], 123, NOW))
@@ -182,6 +184,13 @@ class CleanupTest(unittest.TestCase):
             for fields in ({"expired": True}, {"expires_at": NOW.isoformat()}, {"expires_at": "invalid"}):
                 with self.subTest(fields=fields), patch.dict(new[1], fields):
                     self.assertFalse(storage.firmware_rotation([old[0]], [new[1]], 123, NOW))
+
+    def test_rotation_revalidates_both_winners_before_deleting_anything(self):
+        builds = [self.firmware(i, days) for i, days in [(1, 9), (2, 5), (3, 1)]]
+        old, previous, new = builds
+        for path in ("/releases/102", "/actions/artifacts/203"):
+            with self.subTest(path=path), self.firmware_api(builds, {path: None}):
+                self.assertFalse(storage.firmware_rotation([old[0], previous[0]], [new[1]], 123, NOW))
 
     def test_changed_or_missing_winner_prevents_firmware_rotation(self):
         old, new = self.firmware(1, 4), self.firmware(2, 1)

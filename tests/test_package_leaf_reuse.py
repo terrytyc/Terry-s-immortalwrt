@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -123,6 +124,65 @@ class LeafReuseTest(unittest.TestCase):
             checkpoint.restore(self.tree, self.f.archive, partial=True)
         self.assertNotIn("PACKAGE_CHECKPOINT_KEY", os.environ)
         self.assertEqual(self.make_calls, [self.target + "/clean", self.target + "/compile"])
+
+    def test_refresh_preserves_the_clean_delta_and_next_build_uses_exact_encrypted_checkpoint(self):
+        # A package host tool and a removal must still be in the new delta.
+        tool = self.root / "staging_dir/host/bin/apk"
+        removed = self.root / "staging_dir/host/bin/removed"
+        tool.unlink()
+        removed.write_text("from clean compiler")
+        baseline = self.f.temp / ".terry-package-baseline.json"
+        material = json.dumps([self.receipt["partial_key"], self.receipt["leaves"]],
+                              sort_keys=True, separators=(",", ":"))
+        new_key = hashlib.sha256(material.encode()).hexdigest()
+        self.f.env.update(PACKAGES_KEY=new_key, PARTIAL_KEY=self.receipt["partial_key"],
+                          GITHUB_RUN_ID="456", GITHUB_RUN_ATTEMPT="2")
+        self.f.run_step("baseline")
+        os.environ.update(self.f.env)
+        with patch.object(subprocess, "run", side_effect=self.make):
+            self.assertTrue(checkpoint.try_restore(self.tree, self.f.archive, partial=True))
+        self.assertEqual(self.make_calls, [self.target + "/clean", self.target + "/compile"])
+        refreshed = self.f.temp / "refreshed.tar.zst"
+        key = "d7" * 32
+        os.environ.update(GITHUB_REPOSITORY_VISIBILITY="public", PACKAGE_CHECKPOINT_KEY=key)
+        checkpoint.save(self.tree, refreshed, baseline, refresh=True)
+        self.assertNotIn("PACKAGE_CHECKPOINT_KEY", os.environ)
+        self.assertNotEqual(refreshed.read_bytes()[:4], b"\x28\xb5\x2f\xfd")
+        tool.unlink()
+        removed.write_text("from another compiler restore")
+        self.write_apks("stale")
+        os.environ.update(PACKAGE_CHECKPOINT_KEY=key, PRIOR_RUN_ID="456", PRIOR_ATTEMPT="2", GITHUB_RUN_ID="789")
+        with patch.object(checkpoint, "rebuild_leaves", side_effect=AssertionError("unexpected repeat build")):
+            self.assertTrue(checkpoint.try_restore(self.tree, refreshed, partial=False))
+        self.assertEqual(tool.read_text(), "staging_dir/host/bin/apk")
+        self.assertFalse(removed.exists())
+        for name in self.names:
+            self.assertEqual((self.apks / (name + "-1.0-r1.apk")).read_text(), "new " + name)
+
+    def test_refresh_refuses_changed_inputs_and_unsigned_downgrade(self):
+        material = json.dumps([self.receipt["partial_key"], self.receipt["leaves"]],
+                              sort_keys=True, separators=(",", ":"))
+        self.f.env["PACKAGES_KEY"] = os.environ["PACKAGES_KEY"] = hashlib.sha256(material.encode()).hexdigest()
+        self.f.run_step("baseline")
+        baseline = self.f.temp / ".terry-package-baseline.json"
+        refreshed = self.f.temp / "refreshed.tar.zst"
+        with patch.object(checkpoint, "apk_inventory", side_effect=ValueError("unsupported APK")):
+            with self.assertRaisesRegex(ValueError, "unsupported APK"):
+                checkpoint.save(self.tree, refreshed, baseline, refresh=True)
+        self.receipt["leaves"][self.target]["assets"] = "e" * 64
+        self.write_receipt()
+        with self.assertRaisesRegex(ValueError, "full package key"):
+            checkpoint.save(self.tree, refreshed, baseline, refresh=True)
+        self.assertFalse(refreshed.exists())
+
+    def test_partial_make_failure_does_not_fall_back_after_merge(self):
+        def fail_make(args, **kwargs):
+            if args[0] == "make":
+                raise subprocess.CalledProcessError(2, args)
+            return self.real_run(args, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=fail_make), self.assertRaises(subprocess.CalledProcessError):
+            checkpoint.try_restore(self.tree, self.f.archive, partial=True)
 
     def test_incompatible_inputs_kernel_and_unexpected_rebuild(self):
         original = self.receipt["partial_key"]

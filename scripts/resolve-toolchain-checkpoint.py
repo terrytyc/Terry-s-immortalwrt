@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -38,10 +39,28 @@ def api(endpoint, collection=None):
     args = ["gh", "api", endpoint]
     if collection:
         args += ["--paginate", "--slurp"]
-    result = json.loads(subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=60))
-    if collection == "releases":  # This endpoint returns an array per page.
-        return [item for page in result for item in page]
-    return [item for page in result for item in page[collection]] if collection else result
+    for attempt in range(3):
+        try:
+            result = json.loads(subprocess.check_output(args, stderr=subprocess.PIPE, timeout=30))
+            if not collection:
+                if not isinstance(result, dict):
+                    raise ValueError("Invalid checkpoint metadata.")
+                return result
+            # GitHub releases return an array per page, Actions uses a named array.
+            if not isinstance(result, list) or not result:
+                raise ValueError("Missing checkpoint catalog pages.")
+            pages = result if collection == "releases" else [page[collection] for page in result]
+            if any(not isinstance(page, list) for page in pages):
+                raise ValueError("Invalid checkpoint catalog.")
+            return [item for page in pages for item in page]
+        except API_ERRORS as exc:
+            if (isinstance(exc, subprocess.CalledProcessError) and b"(HTTP 404)" in (exc.stderr or b"")
+                    and "/attempts/" in endpoint):
+                # An old release can outlive its Actions run. Never trust it.
+                return [] if collection else {}
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
 
 
 def git_ok(*args):
@@ -156,20 +175,16 @@ def candidate_groups(items, repo, repo_id, current_run, keys, mode, backend):
 
 def catalog(repo, repo_id, current_run, keys, mode, backend):
     endpoint = f"repos/{repo}"
-    try:
-        if backend == "release":
-            repository = api(endpoint)
-            if (not isinstance(repository, dict) or str(repository.get("id")) != repo_id
-                    or not isinstance(repository.get("full_name"), str)
-                    or repository["full_name"].casefold() != repo.casefold()):
-                return {}
-            items = api(f"{endpoint}/releases?per_page=100", "releases")
-        else:
-            items = api(f"{endpoint}/actions/artifacts?per_page=100", "artifacts")
-        return candidate_groups(items, repo, repo_id, current_run, keys, mode, backend)
-    except API_ERRORS:
-        print(f"Could not verify the {backend} checkpoint catalog.")
-        return {}
+    if backend == "release":
+        repository = api(endpoint)
+        if (not isinstance(repository, dict) or str(repository.get("id")) != repo_id
+                or not isinstance(repository.get("full_name"), str)
+                or repository["full_name"].casefold() != repo.casefold()):
+            raise ValueError("Checkpoint catalog repository identity mismatch.")
+        items = api(f"{endpoint}/releases?per_page=100", "releases")
+    else:
+        items = api(f"{endpoint}/actions/artifacts?per_page=100", "artifacts")
+    return candidate_groups(items, repo, repo_id, current_run, keys, mode, backend)
 
 
 def trusted_run(run, origin, repo_id):
@@ -191,6 +206,7 @@ PRODUCERS = {
     "packages": ("firmware / firmware", ("Compile the firmware packages from source", "Save the compiled packages checkpoint",
                                         "Validate and collect the firmware")),
 }
+REBUILT_PACKAGES = "Rebuild changed LuCI packages from a verified checkpoint"
 
 
 def producers(jobs, origin, prefix):
@@ -203,6 +219,10 @@ def producers(jobs, origin, prefix):
         name = job.get("name", "")
         completed = {step["name"]: step for step in job.get("steps", []) if step.get("conclusion") == "success"}
         for stage, (producer, required) in PRODUCERS.items():
+            if (stage == "packages" and required[0] not in completed and REBUILT_PACKAGES in completed
+                    and "Record the compiler tree before building packages" in completed
+                    and "Pack the compiled packages before provisioning" in completed):
+                required = (REBUILT_PACKAGES, *required[1:])
             if name == prefix + producer and all(step in completed for step in required):
                 # Each stage names its save step second. A single job may publish multiple stages.
                 stages.setdefault(stage, []).append(completed[required[1]])
@@ -228,11 +248,18 @@ def priority(entry):
     return len(stages), "toolchain" in stages, "rust" in stages, origin
 
 
-def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode):
+def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failures=None):
     endpoint = f"repos/{repo}/actions"
     groups = {}
+    if failures is None:
+        failures = {}
     for backend in ("release", "artifact"):
-        for origin, stages in catalog(repo, repo_id, current_run, keys, mode, backend).items():
+        try:
+            candidates = catalog(repo, repo_id, current_run, keys, mode, backend)
+        except API_ERRORS:
+            failures[backend] = set(keys)
+            continue
+        for origin, stages in candidates.items():
             # Prefer the sealed release when both catalogs offer a valid copy.
             members = groups.setdefault(origin, {})
             for stage, obj in stages.items():
@@ -256,6 +283,7 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode):
             jobs = api(f"{attempt_url}/jobs?per_page=100", "jobs")
             stages = producers(jobs, origin, WORKFLOW_PREFIX[run["path"]])
         except API_ERRORS:
+            failures[f"run {origin.run}/{origin.attempt}"] = set(members)
             continue
         matched = {}
         for stage, copies in members.items():
@@ -303,18 +331,35 @@ def main():
     else:
         keys = {"packages": os.getenv("CACHE_KEY", "")}
         values = {"run-id": "", "attempt": "", "sha": "", "packages-id": "", "candidate-key": "", "backend": ""}
-    keys = {stage: key for stage, key in keys.items() if re.fullmatch(KEY, key)}
-    if keys and os.environ["GITHUB_REF"] == "refs/heads/main":
-        try:
-            values.update(select_checkpoint(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REPOSITORY_ID"],
-                                            os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"], keys, mode))
-        except API_ERRORS:
-            print("Could not verify checkpoint metadata; continuing with a clean build.")
+    if not all(re.fullmatch(KEY, key) for key in keys.values()) or os.environ["GITHUB_REF"] != "refs/heads/main":
+        raise SystemExit("Invalid checkpoint keys or branch.")
+    failures = {}
+    values.update(select_checkpoint(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REPOSITORY_ID"],
+                                    os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"], keys, mode, failures))
+    hits = {stage for stage in keys if values["base-id" if stage == "toolchain" else stage + "-id"]}
+    missing = set(keys) - hits
+    if "rust" in hits:  # A complete Rust checkpoint does not require the LLVM intermediate.
+        missing.discard("llvm")
+    unavailable = missing & set().union(*failures.values())
+    summary = [f"检查点查询（{mode}）"]
+    if hits:
+        summary.append("已验证 " + "、".join(sorted(hits)))
+    if failures:
+        summary.append("未能核实 " + "、".join(sorted(failures)))
+    if unavailable:
+        summary.append("查询不完整，停止本次任务以避免无依据的重编。请重试失败的作业。")
+    elif missing:
+        summary.append("无匹配检查点 " + "、".join(sorted(missing)))
+    message = "，".join(summary)
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(path).open("a", encoding="utf-8") as f:
+            print(message, file=f)
+    if unavailable:
+        raise SystemExit("::error::" + message)
+    print(("::warning::" if failures else "") + message)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         for field, value in values.items():
             print(f"{field}={value}", file=output)
-    hit = [field for field in ("base-id", "rust-id", "llvm-id", "packages-id") if values.get(field)]
-    print(f"Checkpoint candidates ({mode}):", ", ".join(hit) if hit else "none")
 
 
 if __name__ == "__main__":

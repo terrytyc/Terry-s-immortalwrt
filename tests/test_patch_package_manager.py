@@ -6,10 +6,12 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import luci_fixes as fixes
 SPEC = importlib.util.spec_from_file_location("package_manager", SCRIPTS / "patch-package-manager.py")
 manager = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manager)
@@ -28,6 +30,26 @@ ACL = """{
 
 
 class PackageManager(unittest.TestCase):
+    def test_plans_cover_helper_acl_and_frontend_as_one_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            initial = {manager.HELPER: HELPER, manager.ACL: ACL, manager.VIEW: "stock JS"}
+            for rel, text in {**initial, fixes.RULES: '{"display.js":{}}'}.items():
+                path = root / rel
+                path.parent.mkdir(parents=True)
+                path.write_bytes(text.encode())
+            # The assembled view itself is exercised by test_package_manager.js.
+            with mock.patch.object(manager, "patch_view", return_value="solver JS"):
+                manager.patch_root(root)
+                prior = (root / fixes.RULES).read_bytes()
+                manager.patch_root(root)
+            self.assertEqual(prior, (root / fixes.RULES).read_bytes())
+            rules = json.loads(prior)
+            self.assertEqual(set(rules), set(fixes.WEB_FILES))
+            for rel, text in initial.items():
+                output = (root / rel).read_bytes().decode()
+                self.assertEqual(rules[Path(rel).name]["hashes"], {fixes.digest(text): fixes.digest(output)})
+
     def test_helper_is_idempotent_and_rejects_existing_implementation(self):
         patched = manager.patch_helper(HELPER)
         self.assertEqual(manager.patch_helper(patched), patched)

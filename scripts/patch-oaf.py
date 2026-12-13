@@ -81,24 +81,30 @@ def patch_traffic(text):
         }""")
     marker = "    function fetchHistoryTrafficData(type){"
     text = change(text, marker, """    var wanFlow = null, trafficHistory = null;
+    var historyDay = '', historyRetryAt = 0, historyRequest = 0;
 
     function renderWanTraffic(fromRequest) {
         if (currentTrafficStatsType === 'today') {
             updateHistoryTrafficChart(wanFlow, 'today');
-        } else if (trafficHistory && trafficHistory.list && trafficHistory.list.length) {
-            var list = trafficHistory.list;
-            if (list[list.length - 1].date_str !== wanFlow.date_str) {
-                if (!fromRequest) {
-                    trafficHistory = null;
-                    fetchHistoryTrafficData('days30');
-                }
-                return;
-            }
-            list[list.length - 1] = wanFlow;
-            trafficHistory.wan_start = wanFlow.wan_start;
-            trafficHistory.wan_paused = wanFlow.wan_paused;
-            updateHistoryTrafficChart(trafficHistory, 'days30');
+            return;
         }
+        var today = wanFlow.date_str;
+        if (!fromRequest && Date.now() >= historyRetryAt &&
+            (!trafficHistory || historyDay !== today || trafficHistory.wan_fallback)) {
+            fetchHistoryTrafficData('days30');
+        }
+        // Keep the current snapshot visible during a rollover or a missing native day.
+        var history = trafficHistory || {}, days = Object.create(null);
+        var cutoff = Date.parse(today) - 29 * 86400000;
+        (history.list || []).forEach(function(item) {
+            if (item && item.date_str < today && Date.parse(item.date_str) >= cutoff)
+                days[item.date_str] = item;
+        });
+        days[today] = wanFlow;
+        history.list = Object.keys(days).sort().map(function(date) { return days[date]; });
+        history.wan_start = wanFlow.wan_start;
+        history.wan_paused = wanFlow.wan_paused;
+        updateHistoryTrafficChart(history, 'days30');
     }
 
     function updateTodayTraffic(flow) {
@@ -109,11 +115,25 @@ def patch_traffic(text):
     }
 
 """ + marker)
-    # Use a single WAN snapshot for both values. The 30-day archive is only
-    # requested on selection or date change. Keep native polling as fallback.
+    # A lost callback must not permanently block updates. Ignore late responses
+    # superseded by a retry, and bound retries even if OAF itself is unavailable.
+    text = change(text, marker, marker + """
+        var request, requestedDay = wanFlow && wanFlow.date_str;
+        if (type === 'days30') {
+            if (Date.now() < historyRetryAt) return;
+            historyRetryAt = Date.now() + 30000;
+            request = ++historyRequest;
+        }""")
     text = change(text, "                    updateHistoryTrafficChart(json, type);",
                   """                    if (type !== currentTrafficStatsType) return;
-                    if (type === 'days30') trafficHistory = json;
+                    if (type === 'days30') {
+                        if (request !== historyRequest || !json || !Array.isArray(json.list)) return;
+                        if (json.wan_fallback && trafficHistory && wanFlow)
+                            json.list = trafficHistory.list.concat(json.list);
+                        trafficHistory = json;
+                        historyDay = requestedDay || (wanFlow && wanFlow.date_str);
+                        if (!json.wan_fallback) historyRetryAt = 0;
+                    }
                     if (wanFlow) renderWanTraffic(true);
                     else updateHistoryTrafficChart(json, type);""")
     text = change(text, "    fetchDashboardData();\n    fetchHistoryTrafficData(currentTrafficStatsType);",
@@ -123,7 +143,7 @@ def patch_traffic(text):
     text = change(text, """        currentTrafficStatsType = $(this).val() || 'today';
         fetchHistoryTrafficData(currentTrafficStatsType);""",
                   """        currentTrafficStatsType = $(this).val() || 'today';
-        if (wanFlow && currentTrafficStatsType === 'today') renderWanTraffic();
+        if (wanFlow) renderWanTraffic();
         else fetchHistoryTrafficData(currentTrafficStatsType);""")
     text = change(text, "        var labelInterval = 0;\n\n        if (type === 'days30') {",
                   """        var labelInterval = 0;
@@ -165,6 +185,28 @@ def hook(text, name, call, module=MARK):
     start = text.index("function " + name + "(")
     end = text.index("\nend", start)
     body = text[start:end]
+    if name == "get_history_traffic_stats":
+        # An unavailable native history must not hide the independent WAN archive.
+        body = change(body, '''\tlocal resp_obj = utl.ubus("fwx", "common", req_obj)
+
+\tif resp_obj and resp_obj.code == 2000 and resp_obj.data then
+\t\tluci.http.write_json(resp_obj.data)
+\telse
+\t\tluci.http.write_json({
+\t\t\tdays = req_obj.data.days,
+\t\t\ttotal_up_bytes = 0,
+\t\t\ttotal_down_bytes = 0,
+\t\t\ttotal_bytes = 0,
+\t\t\tlist = {}
+\t\t})
+\tend''', f'''\tlocal ok, resp_obj = pcall(utl.ubus, "fwx", "common", req_obj)
+\tif not ok or type(resp_obj) ~= "table" or resp_obj.code ~= 2000 or type(resp_obj.data) ~= "table" then
+\t\tresp_obj = {{data = {{list = {{}}, wan_fallback = true}}}}
+\tend
+\tresp_obj.data.days = req_obj.data.days
+\trequire("{module}").{call}
+\tluci.http.write_json(resp_obj.data)''')
+        return text[:start] + body + text[end:]
     if name == "get_active_users":
         # OAF limits the number of returned clients before we can re-sort by LAN rates.
         marker = 'local resp_obj = utl.ubus("fwx", "common", req_obj)'

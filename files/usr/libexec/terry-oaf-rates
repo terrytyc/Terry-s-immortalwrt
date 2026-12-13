@@ -2,9 +2,9 @@
 local traffic = require "luci.terry_oaf_traffic"
 local json = require "luci.jsonc"
 local nixio = require "nixio"
-local bus = assert(require("ubus").connect())
--- libubus installs a uloop signal handler. This sampler sleeps outside uloop.
-nixio.signal(nixio.const.SIGTERM, "default")
+local ubus = require "ubus"
+local bus, reconnect_at, retry_delay = nil, 0, 2
+local warnings = {}
 local path = "/var/run/terry-oaf-rates"
 local history, previous = {}, {}
 local gateway, generation
@@ -19,6 +19,13 @@ end
 
 local function uptime()
 	return tonumber(read("/proc/uptime"):match("^[%d.]+"))
+end
+
+local function warn(key, now, message)
+	if now >= (warnings[key] or 0) then
+		io.stderr:write("OAF " .. key .. ": " .. tostring(message) .. "\n")
+		warnings[key] = now + 60
+	end
 end
 
 local function lan_counters()
@@ -58,10 +65,32 @@ local function lan_counters()
 	return counts, handle
 end
 
-local function wan_counters()
-	local status = bus:call("network.interface.wan", "status", {}) or {}
+local function wan_status()
+	if not bus then
+		bus = ubus.connect()
+		-- Each new ubus connection may install a uloop signal handler.
+		-- This sampler sleeps outside uloop and needs normal SIGTERM handling.
+		nixio.signal(nixio.const.SIGTERM, "default")
+		assert(bus, "connection unavailable")
+	end
+	local status = bus:call("network.interface.wan", "status", {})
+	assert(type(status) == "table", "WAN status unavailable")
+	return status
+end
+
+local function wan_counters(now)
+	if now < reconnect_at then return end
+	local ok, status = pcall(wan_status)
+	if not ok then
+		if bus then pcall(function() bus:close() end); bus = nil end
+		reconnect_at = now + retry_delay
+		retry_delay = math.min(30, retry_delay * 2)
+		warn("ubus", now, status)
+		return
+	end
+	retry_delay = 2
 	local name = status.l3_device
-	if not status.up or not name or not name:match("^[%w._-]+$") then return end
+	if not status.up or type(name) ~= "string" or not name:match("^[%w._-]+$") then return end
 	local prefix = "/sys/class/net/" .. name .. "/"
 	local idx = read(prefix .. "ifindex")
 	local tx = tonumber(read(prefix .. "statistics/tx_bytes"))
@@ -76,11 +105,15 @@ end
 local boot = read("/proc/sys/kernel/random/boot_id")
 local totals = traffic.load()
 
-local function measure()
-	local now = uptime()
-	local wan = wan_counters()
-	traffic.record(totals, wan, os.time(), boot, now)
-	local lan, handle = lan_counters()
+local function measure(now)
+	local wan = wan_counters(now)
+	local saved, err = pcall(traffic.record, totals, wan, os.time(), boot, now)
+	if not saved then warn("accounting", now, err) end
+	local ok, lan, handle = pcall(lan_counters)
+	if not ok then
+		warn("LAN", now, lan)
+		gateway, lan = nil, nil
+	end
 	local dt = now - (previous.time or now)
 	local valid = dt > 0 and dt < 6
 	local sample = {time=now}
@@ -108,15 +141,16 @@ local function measure()
 	generation = handle
 	previous = {time=now, lan=lan, wan=wan}
 	local out = assert(io.open(path .. ".new", "w"))
-	assert(out:write(json.stringify(sample)))
-	assert(out:close())
+	local wrote = out:write(json.stringify(sample))
+	assert(out:close() and wrote, "failed to write live rates")
 	assert(os.rename(path .. ".new", path .. ".json"))
 end
 
 nixio.umask("077")
 while true do
 	local start = uptime()
-	measure()
+	local ok, err = pcall(measure, start)
+	if not ok then warn("snapshot", start, err) end
 	local delay = math.max(0.1, 2 - (uptime() - start))
 	local sec = math.floor(delay)
 	nixio.nanosleep(sec, math.floor((delay - sec) * 1e9))

@@ -13,6 +13,7 @@ PUSHBOT = "usr/share/ucode/luci/controller/pushbot.uc"
 RULES = "usr/share/terry-oaf/luci-fixes.json"
 HOOK = "lib/apk/commit_hooks.d/95-terry-luci"
 HELPER = "usr/libexec/terry-luci-fixes"
+WEB_FILES = ("display.js", "package-manager.js", "package-manager-call", "luci-app-package-manager.json")
 BAD = r"let parsed = type(server) == 'string' && match(server, /^(https?):\/\/([^\/@%\s?#]+)(\/[^?#]*)?$/);"
 GOOD = BAD.replace(r"\s", "[:space:]")
 GUARD = "function validate_bark_settings(data, previous, secrets) {"
@@ -23,9 +24,9 @@ GUARD = "function validate_bark_settings(data, previous, secrets) {"
 VIEWS = {
     "dashboard.htm": {
         "53c6e595f6b020c50a91d7b769c55ea53ef20056eae3364a1a2742650f1fad4f":
-            "ff7401cb7e49a096f0f09d8efad59b16d33f1a9341747ad0e418b619eac25e79",
+            "b6c0f8670b83f9bd9a325c4a86812b9aeebf196eb6ecbd1c06e7ff581c019217",
         "e533704bbd0cef7597c5bab9c4d76822e33b44ddcbbca7fdaec7709da9d5f557":
-            "06e4707967319498086c0284e159dc3a182833944734b5e993c7bcb7b21925d5",
+            "bb0eeaa356f18d3ae93d5a73065c75cf062efd0d2a5624cc79150def937a56d6",
     },
     "user_status.htm": {
         "42b1754eb97ff4ae6d8252a83ff8b5783560f0024b2888bf9ba8366559a191d0":
@@ -70,6 +71,33 @@ def plan(name, before, after):
     return {"hashes": hashes, "optional": optional, "edits": edits(before, after)}
 
 
+def read_rules(files, root):
+    try:
+        return json.loads(files.read_text(root / RULES))
+    except FileNotFoundError:
+        return {}
+
+
+def write_rules(files, root, specs):
+    files.write(root / RULES, json.dumps(specs, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def add_web_repairs(files, root, outputs):
+    """Extend the installed hook atomically with this package's file changes."""
+    specs = read_rules(files, root)
+    if not specs:  # Also support standalone LuCI patching without --install-hook.
+        return
+    for path, text in outputs.items():
+        if path.name not in WEB_FILES:
+            raise ValueError(f"Unexpected LuCI repair destination: {path}")
+        original = files.read_bytes(path).decode("utf-8")
+        prior = specs.get(path.name)
+        if original == text and prior and digest(text) in prior["hashes"].values():
+            continue  # Keep the original APK contexts across repeated assembly.
+        specs[path.name] = plan(path.name, original, text)
+    write_rules(files, root, specs)
+
+
 def fix_bark(text):
     if BAD not in text:
         return text
@@ -98,13 +126,10 @@ def upstream_ready(root, dashboard, clients, view, users, *, files=None):
 
 
 def prepare(files, root, originals, patched, *, reuse=False):
+    prior = read_rules(files, root)
     if reuse:
         # Patched HTML cannot recreate the original APK's edit contexts. Keep
         # a matching plan on an idempotent run, never invent an identity patch.
-        try:
-            prior = json.loads(files.read_text(root / RULES))
-        except FileNotFoundError:
-            prior = {}
         specs = {}
         for path, text in patched.items():
             spec = prior.get(path.name)
@@ -120,7 +145,8 @@ def prepare(files, root, originals, patched, *, reuse=False):
     if fixed != old:
         files.write(bot, fixed)
     specs["pushbot.uc"] = {"guard": GUARD, "bad": BAD, "good": GOOD}
-    files.write(root / RULES, json.dumps(specs, ensure_ascii=False, separators=(",", ":")) + "\n")
+    specs.update({name: prior[name] for name in WEB_FILES if name in prior})
+    write_rules(files, root, specs)
     # Install after package/install, including builds that reused package archives.
     for name, mode in ((HELPER, 0o644), ("usr/share/terry-oaf/bark-check.uc", 0o644), (HOOK, 0o755)):
         files.write(root / name, (Path(__file__).resolve().parents[1] / "files" / name).read_bytes(), mode)

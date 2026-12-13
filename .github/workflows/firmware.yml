@@ -102,7 +102,6 @@ jobs:
       - name: Download matching compiled packages
         id: download
         if: (steps.packages.outputs.packages-id && steps.packages.outputs.backend || steps.partial.outputs.packages-id && steps.partial.outputs.backend) == 'artifact'
-        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
@@ -116,7 +115,6 @@ jobs:
       - name: Download compiled packages from the release
         id: download-release
         if: (steps.packages.outputs.packages-id && steps.packages.outputs.backend || steps.partial.outputs.packages-id && steps.partial.outputs.backend) == 'release'
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ steps.packages.outputs.packages-id || steps.partial.outputs.packages-id }}
@@ -125,62 +123,42 @@ jobs:
           python3 scripts/release-payload.py download "$RELEASE_ID" "$RUNNER_TEMP/prior-packages/state.tar.zst"
 
       - name: Restore the compiled packages
-        id: restore
-        if: steps.download.outcome == 'success' || steps.download-release.outcome == 'success'
-        continue-on-error: true
+        id: exact
+        if: steps.packages.outputs.packages-id != ''
         env:
           PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
-          PRIOR_SHA: ${{ steps.packages.outputs.sha || steps.partial.outputs.sha }}
-          PRIOR_RUN_ID: ${{ steps.packages.outputs.run-id || steps.partial.outputs.run-id }}
-          PRIOR_ATTEMPT: ${{ steps.packages.outputs.attempt || steps.partial.outputs.attempt }}
-          PRIOR_PACKAGES_KEY: ${{ steps.packages.outputs.candidate-key || steps.partial.outputs.candidate-key }}
-          RESTORE_MODE: ${{ steps.packages.outputs.packages-id && 'restore' || 'restore-partial' }}
-        run: /usr/bin/python3 scripts/package-checkpoint.py "$RESTORE_MODE" "$RUNNER_TEMP/prior-packages/state.tar.zst"
+          PRIOR_SHA: ${{ steps.packages.outputs.sha }}
+          PRIOR_RUN_ID: ${{ steps.packages.outputs.run-id }}
+          PRIOR_ATTEMPT: ${{ steps.packages.outputs.attempt }}
+        run: /usr/bin/python3 scripts/package-checkpoint.py try-restore "$RUNNER_TEMP/prior-packages/state.tar.zst"
+
+      # Capture the clean tree before applying any partial delta. An exact hit
+      # needs neither a second snapshot nor a new signing operation.
+      - name: Record the compiler tree before building packages
+        id: baseline
+        if: steps.exact.outputs.restored != 'true'
+        continue-on-error: true
+        run: /usr/bin/python3 scripts/package-checkpoint.py baseline
+
+      - name: Rebuild changed LuCI packages from a verified checkpoint
+        id: rebuilt
+        if: steps.partial.outputs.packages-id != ''
+        env:
+          PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
+          PRIOR_SHA: ${{ steps.partial.outputs.sha }}
+          PRIOR_RUN_ID: ${{ steps.partial.outputs.run-id }}
+          PRIOR_ATTEMPT: ${{ steps.partial.outputs.attempt }}
+          PRIOR_PACKAGES_KEY: ${{ steps.partial.outputs.candidate-key }}
+        run: /usr/bin/python3 scripts/package-checkpoint.py try-restore-partial "$RUNNER_TEMP/prior-packages/state.tar.zst"
 
       - name: Remove the downloaded packages archive
         if: steps.packages.outputs.packages-id != '' || steps.partial.outputs.packages-id != ''
         run: rm -rf -- "$RUNNER_TEMP/prior-packages"
 
-      - name: Assemble and verify with reused packages
-        id: warm
-        if: steps.restore.outcome == 'success'
-        continue-on-error: true
-        uses: ./.github/actions/assemble-firmware
-        with:
-          request-id: ${{ inputs.request_id }}
-          pppoe-credentials: ${{ secrets.PPPOE_CREDENTIALS }}
-          pppoe-provisioning-script: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
-
-      - name: Reset an unusable package build
-        id: reset
-        if: steps.restore.outcome == 'failure' || steps.warm.outcome == 'failure'
-        run: |
-          # A new source build still requires the same published APKs.
-          if [[ ${TERRY_APK_DOWNLOAD_FAILED:-} == 1 ]]; then
-            echo '稳定 APK 下载重试后仍失败，保留已有检查点，跳过整套重编。可在源恢复后重试失败的作业。' >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          [[ "$SOURCE_DIR" == "$GITHUB_WORKSPACE/.build/immortalwrt" ]]
-          chmod -R u+w -- "$SOURCE_DIR"
-          rm -rf -- "$SOURCE_DIR" "$RUNNER_TEMP/firmware-artifact"
-          rm -f -- "$RUNNER_TEMP/.terry-pppoe-checksum"
-          echo '软件包检查点未通过恢复或成品验收，使用干净工具链重编。' >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: ./.github/actions/restore-build
-        if: steps.reset.outcome == 'success'
-        with:
-          source-ref: ${{ inputs.source-ref }}
-          base-ref: ${{ inputs.base-ref }}
-          rust-ref: ${{ inputs.rust-ref }}
-
-      - name: Record the compiler tree before building packages
-        id: baseline
-        if: steps.warm.outcome != 'success'
-        continue-on-error: true
-        run: /usr/bin/python3 scripts/package-checkpoint.py baseline
-
       - name: Compile the firmware packages from source
-        if: steps.warm.outcome != 'success'
+        if: >-
+          (steps.packages.outputs.packages-id == '' && steps.partial.outputs.packages-id == '') ||
+          steps.exact.outputs.restored == 'false' || steps.rebuilt.outputs.restored == 'false'
         run: bash scripts/compile-firmware-packages.sh
 
       - name: Pack the compiled packages before provisioning
@@ -189,9 +167,10 @@ jobs:
         continue-on-error: true
         env:
           PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
+          SAVE_MODE: ${{ steps.rebuilt.outputs.restored == 'true' && 'save-refreshed' || 'save' }}
         run: |
           env -u PACKAGE_CHECKPOINT_KEY bash scripts/prepare-image-space.sh "$SOURCE_DIR" --prune-only
-          /usr/bin/python3 scripts/package-checkpoint.py save "$RUNNER_TEMP/state.tar.zst"
+          /usr/bin/python3 scripts/package-checkpoint.py "$SAVE_MODE" "$RUNNER_TEMP/state.tar.zst"
 
       - name: Save the compiled packages checkpoint
         id: save
@@ -204,7 +183,7 @@ jobs:
           partial-key: ${{ inputs.partial-key }}
 
       - name: Release the local packages archive
-        if: steps.warm.outcome != 'success'
+        if: steps.exact.outputs.restored != 'true'
         env:
           SAVED: ${{ steps.save.outcome }}
         run: |
@@ -215,7 +194,6 @@ jobs:
 
       - name: Validate and collect the firmware
         id: delivery
-        if: steps.warm.outcome != 'success'
         uses: ./.github/actions/assemble-firmware
         with:
           request-id: ${{ inputs.request_id }}
@@ -223,7 +201,7 @@ jobs:
           pppoe-provisioning-script: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
 
       - name: Report package reuse
-        if: steps.warm.outcome == 'success'
+        if: steps.exact.outputs.restored == 'true' || steps.rebuilt.outputs.restored == 'true'
         env:
           SOURCE_RUN: ${{ steps.packages.outputs.run-id || steps.partial.outputs.run-id }}
           REUSE: ${{ steps.packages.outputs.packages-id && '整套软件包已复用' || '已复用经校验的软件包，并从源码重编发生变更的 LuCI 包' }}
@@ -274,6 +252,6 @@ jobs:
           if [[ "$DOWNLOAD_URL" == */releases/tag/* ]]; then
             echo 'GitHub Release 只保留最新一份验收成功的固件。' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo '::warning::Release unavailable. The only firmware archive expires in 7 days.'
-            echo 'Release 发布失败，请在 7 天内下载唯一的 Actions 成品。' >> "$GITHUB_STEP_SUMMARY"
+            echo '::warning::Release unavailable. The temporary firmware artifact expires in 7 days.'
+            echo '本次固件已转存到 Actions，请在 7 天内下载。上一份已验证的 Release 会继续保留。' >> "$GITHUB_STEP_SUMMARY"
           fi

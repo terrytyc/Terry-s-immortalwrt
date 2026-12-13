@@ -99,16 +99,65 @@ const flow = { date_str: '2026-01-02', wan_bytes: 46, wan_start: '01:05:12', up_
 const requests = [];
 Object.assign(ui, {
 	wanFlow: flow, currentTrafficStatsType: 'days30', fetchHistoryTrafficData: type => requests.push(type),
+	historyDay: flow.date_str, historyRequest: 0, historyRetryAt: 0,
 	trafficHistory: { list: [day, { date_str: flow.date_str, up_bytes: 0, down_bytes: 0 }] }
 });
 vm.runInNewContext(source(dashboard, 'renderWanTraffic'), ui, { timeout: 1000 });
 ui.renderWanTraffic();
 assert.deepEqual(Array.from(ui.chart.series, s => s.data[1]), [17, 29]);
 assert.match(tip(1), /WAN/);
-ui.wanFlow = { ...flow, date_str: '2026-01-03' };
-ui.renderWanTraffic();
-assert.deepEqual(requests, ['days30']);
-assert.equal(ui.trafficHistory, null);
+if (controller.includes('luci.model.oaf.rates')) {
+	// Native OAF owns its rollover logic.
+	ui.wanFlow = { ...flow, date_str: '2026-01-03' };
+	ui.renderWanTraffic();
+	assert.deepEqual(requests, ['days30']);
+	assert.equal(ui.trafficHistory, null);
+} else {
+	assert.match(controller, /wan_fallback = true/);
+	let now = 1000;
+	ui.Date = { now: () => now, parse: Date.parse };
+	ui.XHR = function() {
+		this.get = (url, _, callback) => {
+			assert.match(url, /get_history_traffic_stats.*days=30/);
+			requests.push(data => callback(null, data));
+		};
+	};
+	vm.runInNewContext(source(dashboard, 'fetchHistoryTrafficData'), ui, { timeout: 1000 });
+	ui.wanFlow = { ...flow, date_str: '2026-01-03' };
+	ui.renderWanTraffic();
+	ui.renderWanTraffic();
+	assert.equal(requests.length, 1, 'rollover requests only one refresh');
+	assert.deepEqual(Array.from(ui.chart.series[0].data), [11, 17, 17]);
+	requests.shift()({ list: [day] });
+	ui.renderWanTraffic();
+	assert.equal(requests.length, 0, 'missing native today must not cause a request loop');
+	assert.deepEqual(Array.from(ui.chart.series[0].data), [11, 17]);
+	ui.trafficHistory = null;
+	ui.renderWanTraffic();
+	requests.shift()({ list: [] });
+	ui.renderWanTraffic();
+	assert.deepEqual(Array.from(ui.chart.series[0].data), [17]);
+	assert.equal(requests.length, 0);
+	ui.wanFlow = { ...flow, date_str: '2026-01-04' };
+	ui.renderWanTraffic();
+	const lost = requests.shift();
+	now += 29000;
+	ui.renderWanTraffic();
+	assert.equal(requests.length, 0);
+	now += 1000;
+	ui.renderWanTraffic();
+	requests.shift()({ wan_fallback: true, list: [day, day] });
+	lost({ list: [] });
+	ui.renderWanTraffic();
+	assert.deepEqual(Array.from(ui.chart.series[0].data), [11, 17, 17]);
+	assert.equal(requests.length, 0, 'fallback is rate limited');
+	now += 30000;
+	ui.renderWanTraffic();
+	requests.shift()({ list: [day, { ...flow, date_str: '2026-01-03' }] });
+	now += 60000;
+	ui.renderWanTraffic();
+	assert.equal(requests.length, 0, 'native success stops retries');
+}
 const format = vm.runInNewContext(source(dashboard, 'formatTraffic') + '\nformatTraffic', {}, { timeout: 1000 });
 assert.equal(format(123.75 * 1024 ** 3, true), '123.75 GB');
 console.log('OAF rates, polling, pagination, Lua integration, daily totals and chart sources passed');

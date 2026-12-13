@@ -298,21 +298,89 @@ class CheckpointTest(unittest.TestCase):
             self.assertEqual(resolver.api("repos/test/repo/releases", "releases"), [{"id": 10}, {"id": 22}])
             self.assertIn("--paginate", command.call_args.args[0])
 
-    def test_metadata_error_returns_empty_refs_for_a_clean_build(self):
+    def test_verified_partial_refresh_requires_the_rebuild_pack_save_and_delivery_steps(self):
+        h = History()
+        h.add_release("packages", 4, 40, domain=DOMAIN)
+        steps = h.jobs[4, 1][0]["steps"]
+        steps[0]["name"] = "Rebuild changed LuCI packages from a verified checkpoint"
+        steps.extend([dict(steps[0], name=name) for name in (
+            "Record the compiler tree before building packages", "Pack the compiled packages before provisioning")])
+        self.assertEqual(h.select("exact")["packages-id"], 40)
+        self.assertEqual(h.select("partial")["packages-id"], 40)
+        for step in steps:
+            with self.subTest(step=step["name"]), patch.dict(step, conclusion="skipped"):
+                self.assertFalse(h.select("exact"))
+        h.runs[4, 1]["conclusion"] = "failure"
+        self.assertFalse(h.select("exact"))
+        workflow = (path.parents[1] / ".github/workflows/firmware.yml").read_text(encoding="utf-8")
+        for step in steps:
+            self.assertIn("name: " + step["name"], workflow)
+
+    def test_single_assembly_after_checkpoint_save(self):
+        project = path.parents[1]
+        workflow = (project / ".github/workflows/firmware.yml").read_text(encoding="utf-8")
+        self.assertEqual(workflow.count("uses: ./.github/actions/assemble-firmware"), 1)
+        steps = ("package-checkpoint.py baseline", "package-checkpoint.py try-restore-partial",
+                 "Compile the firmware packages from source", "save-refreshed",
+                 "Save the compiled packages checkpoint", "uses: ./.github/actions/assemble-firmware")
+        offsets = [workflow.index(step) for step in steps]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertIn("steps.exact.outputs.restored == 'false' || steps.rebuilt.outputs.restored == 'false'", workflow)
+        self.assertNotIn("steps.warm.outcome", workflow)
+        assembly = (project / ".github/actions/assemble-firmware/action.yml").read_text(encoding="utf-8")
+        self.assertLess(assembly.index("test_prefer_stable_apks.py RealApk"), assembly.index("prefer-stable-apks.py"))
+        self.assertLess(assembly.index("prefer-stable-apks.py"), assembly.index("provision-pppoe.py"))
+
+    def test_queries_retry_transient_errors_but_ignore_a_deleted_attempt(self):
+        error = subprocess.CalledProcessError(1, ["gh"])
+        with patch.object(resolver.time, "sleep") as wait, patch.object(
+                resolver.subprocess, "check_output", side_effect=[error, b"truncated", b'{"id": 1}']) as query:
+            self.assertEqual(resolver.api("repos/test/repo"), {"id": 1})
+            self.assertEqual(query.call_count, 3)
+            self.assertEqual([c.args[0] for c in wait.call_args_list], [1, 2])
+        error.stderr = b"gh: Not Found (HTTP 404)"
+        with patch.object(resolver.subprocess, "check_output", side_effect=error) as query:
+            self.assertFalse(resolver.api("repos/test/repo/actions/runs/4/attempts/2"))
+            self.assertEqual(query.call_count, 1)
+
+    def test_query_failure_does_not_launch_a_clean_build(self):
         with tempfile.TemporaryDirectory() as temp:
             result = Path(temp) / "output"
+            summary = Path(temp) / "summary"
             env = {"CACHE_KEY": FULL, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "test/repo",
+                   "RUST_KEY": KEYS["rust"], "LLVM_KEY": KEYS["llvm"], "GITHUB_STEP_SUMMARY": str(summary),
                    "GITHUB_REPOSITORY_ID": REPO_ID, "GITHUB_RUN_ID": "99", "GITHUB_SHA": SHA, "GITHUB_OUTPUT": str(result)}
             for mode in ([], ["--packages"], ["--partial-packages"]):
                 with self.subTest(mode=mode), patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", *mode]), \
-                        patch.object(resolver, "api", side_effect=subprocess.CalledProcessError(1, ["gh"])) as api:
-                    result.write_text("")
+                        patch.object(resolver.time, "sleep"), patch.object(
+                            resolver.subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, ["gh"])) as api:
+                    with self.assertRaisesRegex(SystemExit, "查询不完整"):
+                        resolver.main()
+                    self.assertEqual(api.call_count, 6)
+                    self.assertFalse(result.exists())
+                    self.assertIn("查询不完整", summary.read_text(encoding="utf-8"))
+
+    def test_summary_distinguishes_no_match_metadata_failure_and_other_usable_backend(self):
+        h = History()
+        with tempfile.TemporaryDirectory() as temp:
+            result = Path(temp) / "output"
+            summary = Path(temp) / "summary"
+            env = {"CACHE_KEY": FULL, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": REPO,
+                   "GITHUB_REPOSITORY_ID": REPO_ID, "GITHUB_RUN_ID": "99", "GITHUB_SHA": SHA,
+                   "GITHUB_OUTPUT": str(result), "GITHUB_STEP_SUMMARY": str(summary)}
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", "--packages"]), \
+                    patch.object(resolver, "api", h.api), patch.object(resolver, "compatible_revision", return_value=True):
+                resolver.main()
+                self.assertIn("无匹配检查点", summary.read_text(encoding="utf-8"))
+                self.assertIn("packages-id=\n", result.read_text())
+                h.add("packages", 2, 30, domain=DOMAIN)
+                h.unavailable.add("jobs")
+                with self.assertRaisesRegex(SystemExit, "run 2/1"):
                     resolver.main()
-                    self.assertEqual(api.call_count, 2)
-                    values = dict(line.split("=", 1) for line in result.read_text().splitlines())
-                    self.assertTrue(values)
-                    self.assertTrue(all(value == "" for value in values.values()))
-                    self.assertIn("packages-id" if mode else "rust-ref", values)
+                h.unavailable = {"releases"}
+                resolver.main()
+                self.assertIn("packages-id=30", result.read_text())
+                self.assertIn("未能核实 release", summary.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

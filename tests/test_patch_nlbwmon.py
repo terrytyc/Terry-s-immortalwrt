@@ -1,6 +1,7 @@
 """Exercise the nlbwmon edits without needing a router or an external OUI server."""
 
 import importlib.util
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import luci_fixes as fixes
 SPEC = importlib.util.spec_from_file_location("patch_nlbwmon", SCRIPTS / "patch-nlbwmon.py")
 module = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(module)
@@ -85,10 +87,16 @@ class Nlbwmon(unittest.TestCase):
     def test_file_reuse_preserves_unsupported_sources(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / module.VIEW
+            plan = Path(folder) / fixes.RULES
+            plan.parent.mkdir(parents=True)
+            plan.write_bytes(b'{"pushbot.uc":{}}')
             path.parent.mkdir(parents=True)
             path.write_bytes(VIEW.encode())
             module.patch_file(path)
             self.assertEqual(path.read_bytes(), module.patch(VIEW).encode())
+            manifest = plan.read_bytes()
+            self.assertEqual(json.loads(manifest)["display.js"]["hashes"],
+                             {fixes.digest(VIEW): fixes.digest(module.patch(VIEW))})
             stamp = path.stat().st_mtime_ns
             module.patch_file(path)
             self.assertEqual(path.stat().st_mtime_ns, stamp)
@@ -96,6 +104,7 @@ class Nlbwmon(unittest.TestCase):
             with self.assertRaises(ValueError):
                 module.patch_file(path)
             self.assertEqual(path.read_bytes(), b"unknown upstream layout")
+            self.assertEqual(plan.read_bytes(), manifest)
 
     def test_patch_is_idempotent_and_rejects_drift_or_partial_install(self):
         patched = module.patch(VIEW)

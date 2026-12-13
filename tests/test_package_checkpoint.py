@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "package-checkpoint.py"
@@ -29,6 +30,9 @@ class PackageCheckpointTest(unittest.TestCase):
                         GITHUB_SHA="b" * 40, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
                         PRIOR_SHA="b" * 40, PRIOR_RUN_ID="123", PRIOR_ATTEMPT="1")
         self.env.pop("PACKAGE_CHECKPOINT_KEY", None)
+        self.env.pop("PARTIAL_KEY", None)
+        self.env["GITHUB_STEP_SUMMARY"] = str(self.temp / "fixture-summary")
+        self.env["GITHUB_OUTPUT"] = str(self.temp / "fixture-output")
         self.write(".config", "CONFIG_USE_APK=y\nCONFIG_SIGNED_PACKAGES=y\n")
         self.write(".terry-source-versions", "stable")
         self.write("staging_dir/host/bin/unchanged", "original host tool")
@@ -126,6 +130,41 @@ class PackageCheckpointTest(unittest.TestCase):
         self.write("files/etc/uci-defaults/99-terry-pppoe-local", "test data")
         self.run_step("save", self.archive, success=False)
         self.assertFalse(self.archive.exists())
+
+    def test_workflow_only_allows_fallback_for_rejected_candidate_before_merge(self):
+        self.compile()
+        self.run_step("save", self.archive)
+        result, summary = self.temp / "outputs", self.temp / "summary"
+        self.env.update(GITHUB_OUTPUT=str(result), GITHUB_STEP_SUMMARY=str(summary))
+        self.write("staging_dir/host/bin/apk", "clean tool")
+        self.write(self.kernel + ".vermagic", "different ABI")
+        self.run_step("try-restore", self.archive)
+        self.assertEqual(result.read_text(), "restored=false\n")
+        self.assertIn("kernel ABI", summary.read_text(encoding="utf-8"))
+        self.assertEqual((self.root / "staging_dir/host/bin/apk").read_text(), "clean tool")
+        result.unlink()
+        self.write(self.kernel + ".vermagic", ".vermagic")
+        self.run_step("try-restore", self.temp / "not-downloaded", success=False)
+        self.env["GITHUB_REPOSITORY_VISIBILITY"] = "public"
+        self.run_step("try-restore", self.archive, success=False)
+        self.assertFalse(result.exists())
+        self.env["GITHUB_REPOSITORY_VISIBILITY"] = "private"
+        self.run_step("try-restore", self.archive)
+        self.assertEqual(result.read_text(), "restored=true\n")
+        self.assertEqual((self.root / "staging_dir/host/bin/apk").read_text(), "staging_dir/host/bin/apk")
+
+    def test_disk_space_and_merge_errors_are_fatal(self):
+        self.compile()
+        self.run_step("save", self.archive)
+        with patch.dict(os.environ, self.env, clear=True):
+            tree = checkpoint.Tree()
+            with patch.object(checkpoint.shutil, "disk_usage") as disk:
+                disk.return_value.free = 0
+                with self.assertRaisesRegex(ValueError, "Insufficient space"):
+                    checkpoint.try_restore(tree, self.archive, partial=False)
+            with patch.object(checkpoint.os, "replace", side_effect=OSError("failed to merge")):
+                with self.assertRaisesRegex(OSError, "failed to merge"):
+                    checkpoint.try_restore(tree, self.archive, partial=False)
 
 
 if __name__ == "__main__":

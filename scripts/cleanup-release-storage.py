@@ -288,21 +288,26 @@ def firmware_rotation(releases, artifacts, repo_id, now):
 
     if not versions:
         return set()
-    # A retry can be newer than a build with a higher run number. For the
-    # winning attempt keep only the durable ZIP if both channels contain it.
-    newest = max(versions, key=lambda key: (versions[key], int(key[0]), int(key[1])))
-    keep = max((copy for copy, key in copies.items() if key == newest),
-               key=lambda copy: (copy[0] == "release", copy[1]))
-    backend, item_id = keep
-    print(f"Retaining firmware: {newest[0]}/{newest[1]} ({backend} {item_id})")
-    if len(copies) == 1:
-        return set()
-    items = releases if backend == "release" else artifacts
-    winner = next(item for item in items if item.get("id") == item_id)
-    if not unchanged_copy(backend, winner):
-        print("Skipping firmware rotation: replacement changed or disappeared.")
-        return set()
-    return set(copies) - {keep}
+    # A newer seven-day fallback must never displace the last durable ZIP.
+    # Prefer the Release if both backends contain the same run and attempt.
+    def rank(copy):
+        key = copies[copy]
+        return versions[key], int(key[0]), int(key[1]), copy[0] == "release", copy[1]
+
+    keep = {max(copies, key=rank)}
+    durable = max((c for c in copies if c[0] == "release"), key=rank, default=None)
+    if durable:
+        keep.add(durable)
+    for backend, item_id in sorted(keep):
+        number, attempt = copies[backend, item_id]
+        print(f"Retaining firmware: {number}/{attempt} ({backend} {item_id})")
+        if len(keep) < len(copies):
+            items = releases if backend == "release" else artifacts
+            winner = next(item for item in items if item.get("id") == item_id)
+            if not unchanged_copy(backend, winner):
+                print("Skipping firmware rotation: replacement changed or disappeared.")
+                return set()
+    return set(copies) - keep
 
 
 def cleanup(releases, repo_id, now, superseded=frozenset(), *, dry_run=False):

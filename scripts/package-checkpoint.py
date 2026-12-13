@@ -33,6 +33,15 @@ def require(ok, message):
         raise ValueError(message)
 
 
+class RejectedArchive(ValueError):
+    """A bad candidate detected before the first write to the compiler tree."""
+
+
+def check_archive(ok, message):
+    if not ok:
+        raise RejectedArchive(message)
+
+
 def checkpoint_cipher():
     # The archive contains OpenWrt signing keys. Never pass the wrapping key to build tools.
     key = os.environ.pop("PACKAGE_CHECKPOINT_KEY", "")
@@ -49,17 +58,17 @@ def open_archive(archive):
     length = archive.stat().st_size
     with archive.open("rb") as stream:
         if cipher is None:
-            require(0 < length <= MAX_ARCHIVE, "Invalid package archive size.")
+            check_archive(0 < length <= MAX_ARCHIVE, "Invalid package archive size.")
             yield stream
             return
         from cryptography.exceptions import InvalidTag
-        require(0 < length - NONCE_SIZE - TAG_SIZE <= MAX_ARCHIVE, "Invalid sealed package archive size.")
+        check_archive(0 < length - NONCE_SIZE - TAG_SIZE <= MAX_ARCHIVE, "Invalid sealed package archive size.")
         nonce = stream.read(NONCE_SIZE)
         with tempfile.TemporaryFile(dir=archive.parent) as decrypted:
             try:
                 decrypted.write(cipher.decrypt(nonce, stream.read(), ARCHIVE_CONTEXT))
             except InvalidTag:
-                raise ValueError("Package checkpoint authentication failed.") from None
+                raise RejectedArchive("Package checkpoint authentication failed.") from None
             decrypted.seek(0)
             yield decrypted
 
@@ -271,15 +280,15 @@ def produced_by(tree, target, packages, inventory):
 
 
 def changed_leaves(old, fresh):
-    require(fresh and old["schema"] == fresh["schema"] and old["partial_key"] == fresh["partial_key"]
-            and old["leaves"].keys() == fresh["leaves"].keys(), "Incompatible package inputs or leaf set.")
+    check_archive(fresh and old["schema"] == fresh["schema"] and old["partial_key"] == fresh["partial_key"]
+                  and old["leaves"].keys() == fresh["leaves"].keys(), "Incompatible package inputs or leaf set.")
     changed = {}
     for target, leaf in fresh["leaves"].items():
         previous = old["leaves"][target]
-        require(previous["packages"] == leaf["packages"], "LuCI package selection changed.")
+        check_archive(previous["packages"] == leaf["packages"], "LuCI package selection changed.")
         if previous["assets"] != leaf["assets"]:
             changed[target] = leaf["packages"]
-    require(changed, "No changed LuCI assets account for this partial candidate.")
+    check_archive(changed, "No changed LuCI assets account for this partial candidate.")
     return changed
 
 
@@ -332,7 +341,7 @@ def rebuild_leaves(tree, changed, inventory):
             print(message, file=f)
 
 
-def save(tree, archive, baseline):
+def save(tree, archive, baseline, *, refresh=False):
     cipher = checkpoint_cipher()
     before = json.loads(baseline.read_text())
     require(before["source"] == str(tree.root) and before["key"] == os.environ["PACKAGES_KEY"], "Stale package baseline.")
@@ -356,8 +365,20 @@ def save(tree, archive, baseline):
     try:
         receipt = source_receipt(tree)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        if refresh:
+            raise
         receipt = None
         print(f"::warning::Partial package inputs unavailable ({exc}); saving an exact checkpoint.")
+    if refresh:
+        # Never replace a usable signed parent with a partial build whose
+        # inputs or signing inventory cannot be verified.
+        require(tree.signed and receipt and receipt["leaves"], "Missing signed LuCI inputs for checkpoint refresh.")
+        material = json.dumps([receipt["partial_key"], receipt["leaves"]], sort_keys=True, separators=(",", ":"))
+        require(hashlib.sha256(material.encode()).hexdigest() == before["key"],
+                "Rebuilt LuCI inputs disagree with the current full package key.")
+        for name in (".config", ".terry-source-versions"):
+            require(file_digest(tree.root / name) == before["inputs"][name],
+                    "Build inputs changed during partial package reuse.")
     if receipt:
         header["package_inputs"] = receipt
         header["effective_config"] = effective_config(tree.root)
@@ -369,6 +390,8 @@ def save(tree, archive, baseline):
                 verify_manifest(signed, tree.root)
                 require(len(json.dumps(signed).encode()) < 4 * MIB, "Large signed inventory.")
             except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+                if refresh:
+                    raise
                 print(f"::warning::Partial package reuse unavailable ({exc}); saving an exact checkpoint.")
             else:
                 header = signed
@@ -414,36 +437,43 @@ def restore(tree, archive, partial=False):
         with subprocess.Popen(["zstd", "-qd", "-c"], stdin=compressed, stdout=subprocess.PIPE) as proc:
             with proc.stdout, tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
                 member = tar.next()
-                require(member and member.name == HEADER and member.isreg() and member.size < 4 * MIB, "Missing package identity.")
-                header = json.load(tar.extractfile(member))
+                check_archive(member and member.name == HEADER and member.isreg() and member.size < 4 * MIB,
+                              "Missing package identity.")
+                try:
+                    header = json.load(tar.extractfile(member))
+                except ValueError as exc:
+                    raise RejectedArchive("Unreadable package identity.") from exc
                 expected = os.environ["PRIOR_PACKAGES_KEY" if partial else "PACKAGES_KEY"]
-                require(HEX_KEY.fullmatch(expected) and header["key"] == expected and header["source"] == str(tree.root)
-                        and header["origin"] == origin(True), "Incompatible package key, origin or source directory.")
+                require(HEX_KEY.fullmatch(expected), "Invalid requested checkpoint key.")
+                check_archive(header["key"] == expected and header["source"] == str(tree.root)
+                              and header["origin"] == origin(True), "Incompatible package key, origin or source directory.")
                 fresh = source_receipt(tree) if partial or "package_inputs" in header else None
                 previous, identity = header["inputs"].copy(), tree.identity()
                 changed = {}
                 if partial:
-                    require(expected != os.environ["PACKAGES_KEY"] and "apks" in header,
-                            "Partial restore requires a different full key and an APK inventory.")
+                    check_archive(expected != os.environ["PACKAGES_KEY"] and "apks" in header,
+                                  "Partial restore requires a different full key and an APK inventory.")
                     changed = changed_leaves(header["package_inputs"], fresh)
                 if "package_inputs" in header:
-                    require(fresh and (partial or fresh == header["package_inputs"]), "Package input receipt changed.")
-                    require(header["effective_config"] == effective_config(tree.root), "Incompatible effective package configuration.")
+                    check_archive(fresh and (partial or fresh == header["package_inputs"]), "Package input receipt changed.")
+                    check_archive(header["effective_config"] == effective_config(tree.root),
+                                  "Incompatible effective package configuration.")
                     # The stage keys cover effective Kconfig and source inputs, excluding menu comments and unrelated feed tips.
                     for field in (".config", ".terry-source-versions"):
                         del previous[field], identity[field]
-                require(previous == identity, "Incompatible package configuration or kernel ABI.")
-                require(0 < header["files"] <= 100000 and 0 < header["size"] <= MAX_RAW, "Invalid package payload size.")
+                check_archive(previous == identity, "Incompatible package configuration or kernel ABI.")
+                check_archive(0 < header["files"] <= 100000 and 0 < header["size"] <= MAX_RAW, "Invalid package payload size.")
                 require(shutil.disk_usage(stage).free >= header["size"] + 512 * MIB, "Insufficient space to restore package payload.")
                 deleted = set(header["deleted"])
-                require(all(tree.allowed(n) and tree.delta_path(n) for n in deleted), "Invalid deletion in package checkpoint.")
+                check_archive(all(tree.allowed(n) and tree.delta_path(n) for n in deleted), "Invalid deletion in package checkpoint.")
                 names, links, total = set(), {}, 0
                 while (member := tar.next()) is not None:
                     name = member.name
-                    require(tree.allowed(name) and name not in names and (member.isreg() or member.issym()), "Unexpected package archive member.")
+                    check_archive(tree.allowed(name) and name not in names and (member.isreg() or member.issym()),
+                                  "Unexpected package archive member.")
                     names.add(name)
                     total += member.size
-                    require(total <= header["size"] and len(names) <= header["files"], "Invalid package payload.")
+                    check_archive(total <= header["size"] and len(names) <= header["files"], "Invalid package payload.")
                     if member.issym():
                         safe_link(tree, name, member.linkname)
                         links[name] = member.linkname
@@ -454,22 +484,28 @@ def restore(tree, archive, partial=False):
                         shutil.copyfileobj(src, dest)
                     p.chmod(member.mode & 0o777)
                     os.utime(p, (member.mtime, member.mtime))
-                require(len(names) == header["files"] and total == header["size"] and not names.intersection(deleted),
-                        "Incomplete package payload.")
+                check_archive(len(names) == header["files"] and total == header["size"] and not names.intersection(deleted),
+                              "Incomplete package payload.")
                 tree.check_complete(names)
                 # Consume the zstd frame checksum, including bytes past tar's end-of-archive.
                 while proc.stdout.read(1024 * 1024):
                     pass
-            require(proc.wait() == 0, "Corrupt compressed checkpoint.")
+            require(proc.wait() >= 0, "Checkpoint decompression was interrupted.")
+            check_archive(proc.returncode == 0, "Corrupt compressed checkpoint.")
         if "apks" in header:
             inventory = header["apks"]
-            verify_manifest(header, stage)
-            require({p for p in names if p.endswith(".apk") and any(p.startswith(d + "/") for d in tree.apk_trees)}
-                    == inventory.keys(), "Incomplete APK inventory.")
+            try:
+                verify_manifest(header, stage)
+            except (ValueError, subprocess.CalledProcessError) as exc:
+                if isinstance(exc, subprocess.CalledProcessError) and exc.returncode != 1:
+                    raise
+                raise RejectedArchive("Package checkpoint signature verification failed.") from exc
+            check_archive({p for p in names if p.endswith(".apk") and any(p.startswith(d + "/") for d in tree.apk_trees)}
+                          == inventory.keys(), "Incomplete APK inventory.")
             for name, record in inventory.items():
                 p = stage / name
-                require(name not in links and p.stat().st_size == record["size"] and file_digest(p) == record["sha256"],
-                        "Package archive size or hash mismatch.")
+                check_archive(name not in links and p.stat().st_size == record["size"] and file_digest(p) == record["sha256"],
+                              "Package archive size or hash mismatch.")
         for target, packages in changed.items():
             produced_by(tree, target, packages, inventory)
         # All input, provenance and checksums are validated before touching the base tree.
@@ -493,6 +529,22 @@ def restore(tree, archive, partial=False):
         rebuild_leaves(tree, changed, inventory)
 
 
+def try_restore(tree, archive, *, partial):
+    # Only an archive rejection before the merge permits a source build.
+    # I/O, missing tools/secrets, merge and make errors must stop the job.
+    try:
+        restore(tree, archive, partial=partial)
+    except (RejectedArchive, tarfile.ReadError) as exc:
+        reason = str(exc) if isinstance(exc, RejectedArchive) else "Corrupt package archive."
+        message = f"编译树未改动，软件包检查点不可用，回退到源码编译。{reason}"
+        print("::warning::" + message)
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with Path(summary).open("a", encoding="utf-8") as f:
+                print(message, file=f)
+        return False
+    return True
+
+
 def main():
     require(os.environ.get("GITHUB_REPOSITORY_VISIBILITY") in {"public", "private"}, "Unknown repository visibility.")
     require(re.fullmatch(r"[0-9a-f]{64}", os.environ.get("PACKAGES_KEY", "")), "Invalid package key.")
@@ -502,12 +554,16 @@ def main():
     if action == "baseline" and not args:
         baseline.write_text(json.dumps(dict(source=str(tree.root), key=os.environ["PACKAGES_KEY"],
                                             inputs=tree.identity(), state=tree.delta())))
-    elif action == "save" and len(args) == 1:
-        save(tree, Path(args[0]).resolve(), baseline)
+    elif action in {"save", "save-refreshed"} and len(args) == 1:
+        save(tree, Path(args[0]).resolve(), baseline, refresh=action == "save-refreshed")
+    elif action in {"try-restore", "try-restore-partial"} and len(args) == 1:
+        restored = try_restore(tree, Path(args[0]).resolve(), partial=action == "try-restore-partial")
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            print("restored=" + str(restored).lower(), file=output)
     elif action in {"restore", "restore-partial"} and len(args) == 1:
         restore(tree, Path(args[0]).resolve(), partial=action == "restore-partial")
     else:
-        raise ValueError("Expected baseline, save ARCHIVE, restore ARCHIVE or restore-partial ARCHIVE.")
+        raise ValueError("Expected baseline, save[-refreshed] ARCHIVE or [try-]restore[-partial] ARCHIVE.")
 
 
 if __name__ == "__main__":

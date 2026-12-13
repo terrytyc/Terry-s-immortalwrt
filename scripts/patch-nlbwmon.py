@@ -4,6 +4,7 @@
 import argparse
 from pathlib import Path
 
+from luci_fixes import add_web_repairs
 from luci_patch_files import PatchSet
 
 
@@ -61,9 +62,13 @@ def patch(source: str) -> str:
 def patch_file(path: Path):
     # A standalone display.js fixture can also be passed to the same CLI.
     path = path.absolute()
-    root = path.parents[len(VIEW.parts) - 1] if path.parts[-len(VIEW.parts):] == VIEW.parts else path.parent
+    in_root = path.parts[-len(VIEW.parts):] == VIEW.parts
+    root = path.parents[len(VIEW.parts) - 1] if in_root else path.parent
     files = PatchSet(root)
-    files.write(path, patch(files.read_text(path)))
+    output = patch(files.read_text(path))
+    files.write(path, output)
+    if in_root:
+        add_web_repairs(files, root, {path: output})
     files.commit()
 
 

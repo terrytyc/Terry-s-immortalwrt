@@ -15,9 +15,24 @@ local function read(path)
 	return assert(text)
 end
 
-local rules = assert(require("luci.jsonc").parse(read("/usr/share/terry-oaf/luci-fixes.json")))
+local manifest = "/usr/share/terry-oaf/luci-fixes.json"
+local rules = assert(require("luci.jsonc").parse(read(manifest)))
+local manager = "/usr/libexec/package-manager-call"
+local lock, suffix
+if not check then
+	-- lockf is released even on SIGKILL. The plan is never modified here.
+	lock = assert(nx.open(manifest, "r+"))
+	if not lock:lock("tlock") then
+		print("LuCI repair already running, skipped")
+		lock:close()
+		return
+	end
+	suffix = read("/proc/sys/kernel/random/uuid"):gsub("[-\n]", "")
+	assert(#suffix == 32 and suffix:match("^%x+$"), "invalid transaction ID")
+end
 local function hash(path)
-	-- All paths are constants below, not supplied by APK or the repair plan.
+	-- Only hardcoded destinations or their strictly validated sidecars.
+	assert(path:match("^/[%w_%.%-%/]+$"))
 	local p = assert(io.popen("/usr/bin/sha256sum " .. path))
 	local line = p:read("*l")
 	p:close()
@@ -31,15 +46,12 @@ local function replace(text, old, new, optional)
 	return text:sub(1,a-1) .. new .. text:sub(b+1)
 end
 
-local function oaf(path, spec, text)
+local function exact(path, spec, text)
 	local old = hash(path)
-	local expected = spec.hashes[old]
-	if not expected then
-		for _, fixed in pairs(spec.hashes) do
-			if fixed == old then return end
-		end
-		error("unrecognized OAF file, keeping installed version: " .. path)
+	for _, fixed in pairs(spec.hashes) do
+		if fixed == old then return nil, old end
 	end
+	local expected = assert(spec.hashes[old], "unrecognized file, keeping installed version: " .. path)
 	for _, edit in ipairs(spec.optional) do text = replace(text, edit[1], edit[2], true) end
 	for _, edit in ipairs(spec.edits) do text = replace(text, edit[1], edit[2]) end
 	return text, expected
@@ -66,11 +78,13 @@ local function bark(path, spec, text)
 end
 
 local function stage(file)
-	local fd = assert(nx.open(file.tmp, nx.open_flags("creat","excl","wronly"), 420))
+	-- nixio uses octal digits, not POSIX mode values converted to decimal.
+	local fd = assert(nx.open(file.tmp, nx.open_flags("creat","excl","wronly"), 600))
 	file.created = true
 	local n = fd:write(file.text)
-	assert(fd:close() and n == #file.text, "short write")
-	assert(fs.chmod(file.tmp, 420))
+	local synced = n == #file.text and fd:sync()
+	assert(fd:close() and synced, "short write or sync failure")
+	assert(fs.chmod(file.tmp, file.mode))
 	if file.expected then
 		assert(hash(file.tmp) == file.expected, "unexpected patched hash")
 	else
@@ -114,59 +128,100 @@ local function integrated(contents, quiet)
 	return complete
 end
 
-local function matches(path, text)
-	local st = fs.lstat(path)
-	return st and st.type == "reg" and st.uid == 0 and st.gid == 0 and read(path) == text
+local function owned(st)
+	return st and st.type == "reg" and st.uid == 0 and st.gid == 0
 end
 
-local function apply(label, paths, transform)
-	local pending, originals, contents = {}, {}, {}
+local function matches(path, text, mode)
+	local st = fs.lstat(path)
+	return owned(st) and (not mode or st.modedec == mode) and read(path) == text
+end
+
+local function rule(path)
+	return rules[path:match("[^/]+$")]
+end
+
+-- A previous process may have stopped between two atomic renames. Complete
+-- the package first using the verified installed files, never by blindly
+-- restoring a sidecar. Only remove a proven copy or exact predecessor.
+local function reconcile(path, text)
+	for candidate in fs.glob(path .. ".terry-*") do
+		local tag = candidate:sub(#path+1)
+		local kind, id = tag:match("^%.terry%-(%a+)%.(%x+)$")
+		if not id then kind = tag:match("^%.terry%-(%a+)$") end
+		if (kind == "new" or kind == "before") and (not id or #id == 32) then
+			local st = fs.lstat(candidate)
+			local old = owned(st) and read(candidate)
+			local proven = old == text
+			local spec = rule(path)
+			if old and not proven and kind == "before" and spec then
+				if spec.hashes then
+					proven = spec.hashes[hash(candidate)] == hash(path)
+				elseif spec.bad and old:find(spec.guard, 1, true) then
+					local ok, fixed = pcall(replace, old, spec.bad, spec.good)
+					proven = ok and fixed == text
+				end
+			end
+			if proven and matches(path, text) and matches(candidate, old) and fs.unlink(candidate) then
+				print("cleared verified interrupted repair: " .. candidate)
+			else
+				print("unverified repair file retained: " .. candidate)
+			end
+		end
+	end
+end
+
+local function apply(label, paths, transform, validate)
+	local pending, originals, contents, modes = {}, {}, {}, {}
 	local ok, err = pcall(function()
 		for i, path in ipairs(paths) do
 			local st = fs.lstat(path)
-			if not st then
-				if check then verified = false; report(label .. " file missing: " .. path) end
-				return
-			end
-			assert(st.type == "reg" and st.uid == 0 and st.gid == 0, "unexpected owner or file type")
+			assert(owned(st), "missing or unsafe file: " .. path)
 			originals[i] = read(path)
-			contents[i] = originals[i]
+			contents[i], modes[i] = originals[i], st.modedec
 		end
-		if transform == oaf and integrated(contents) then return end
+		if validate and validate(contents) then return end
 		for i, path in ipairs(paths) do
-			local spec = assert(rules[path:match("[^/]+$")], "no repair plan for " .. path)
+			local spec = assert(rule(path), "no repair plan for " .. path)
 			local text, expected = transform(path, spec, originals[i])
-			if text then
-				contents[i] = text
-				table.insert(pending, {path=path, text=text, original=originals[i], expected=expected,
-					tmp=path..".terry-new", backup=path..".terry-before"})
+			local mode = path == manager and 755 or 644
+			if text or (expected and modes[i] ~= mode) then
+				contents[i] = text or originals[i]
+				table.insert(pending, {path=path, text=contents[i], original=originals[i],
+					expected=expected, mode=mode, previous=modes[i]})
+				modes[i] = mode
 			end
 		end
-		if transform == oaf then assert(integrated(contents, true), "incomplete OAF repair") end
+		if validate then assert(validate(contents, true), "incomplete " .. label .. " repair") end
 		if check then
-			if #pending > 0 or transform == oaf then verified = false end
-			report(label .. " pending files: " .. #pending)
+			if #pending > 0 then verified = false end
+			report(label .. (#pending > 0 and " pending files: " .. #pending or " already fixed"))
 			return
 		end
 		if #pending == 0 then return end
 		-- Validate every output before touching a single installed file.
-		for _, file in ipairs(pending) do stage(file) end
+		for _, file in ipairs(pending) do
+			file.tmp = file.path .. ".terry-new." .. suffix
+			file.backup = file.path .. ".terry-before." .. suffix
+			stage(file)
+		end
 		for _, file in ipairs(pending) do
 			assert(fs.link(file.path, file.backup))
 			file.linked = true
 		end
-		-- Recheck even unchanged controllers: the views and controllers are one set.
+		-- Recheck even unchanged files: the whole package must be compatible.
 		for i, path in ipairs(paths) do
 			assert(matches(path, originals[i]), "changed during repair: " .. path)
 		end
 		for _, file in ipairs(pending) do
-			assert(matches(file.path, file.original) and matches(file.backup, file.original)
-				and matches(file.tmp, file.text), "changed before replacement: " .. file.path)
+			assert(matches(file.path, file.original, file.previous)
+				and matches(file.backup, file.original, file.previous)
+				and matches(file.tmp, file.text, file.mode), "changed before replacement: " .. file.path)
 			assert(fs.rename(file.tmp, file.path))
 			file.done = true
 		end
 		for i, path in ipairs(paths) do
-			assert(matches(path, contents[i]), "changed after replacement: " .. path)
+			assert(matches(path, contents[i], modes[i]), "changed after replacement: " .. path)
 		end
 		print(label .. " applied (" .. #pending .. " files)")
 	end)
@@ -174,16 +229,24 @@ local function apply(label, paths, transform)
 		if not ok and file.done then
 			-- Never roll back over a concurrent install or restore a modified backup.
 			local safe, restored = pcall(function()
-				return matches(file.path, file.text) and matches(file.backup, file.original)
+				return matches(file.path, file.text, file.mode) and matches(file.backup, file.original, file.previous)
 					and fs.rename(file.backup, file.path)
 			end)
 			if not safe or not restored then print("rollback needed: "..file.backup) end
-		elseif file.linked then
+		elseif file.linked and matches(file.backup, file.original, file.previous) then
 			fs.unlink(file.backup)
 		end
-		if file.created and not file.done then fs.unlink(file.tmp) end
+		if file.created and not file.done and matches(file.tmp, file.text) then fs.unlink(file.tmp) end
 	end
-	if not ok then verified = false; print(label .. " skipped: " .. tostring(err)) end
+	if not ok then
+		verified = false
+		print(label .. " skipped: " .. tostring(err))
+	elseif not check then
+		for i, path in ipairs(paths) do
+			local cleaned, why = pcall(reconcile, path, contents[i])
+			if not cleaned then print("repair cleanup skipped: " .. tostring(why)) end
+		end
+	end
 end
 
 apply("PushBot Bark", {"/usr/share/ucode/luci/controller/pushbot.uc"}, bark)
@@ -192,5 +255,18 @@ apply("OAF", {
 	"/usr/lib/lua/luci/controller/oaf_user.lua",
 	"/usr/lib/lua/luci/view/oaf/dashboard.htm",
 	"/usr/lib/lua/luci/view/oaf/user_status.htm"
-}, oaf)
+}, exact, integrated)
+apply("LuCI package manager", {
+	manager,
+	"/usr/share/rpcd/acl.d/luci-app-package-manager.json",
+	"/www/luci-static/resources/view/package-manager.js"
+}, exact)
+local hosts = fs.lstat("/www/luci-static/resources/tools/terryhosts.js")
+if owned(hosts) and hosts.size > 0 then
+	apply("nlbwmon", {"/www/luci-static/resources/view/nlbw/display.js"}, exact)
+else
+	verified = false
+	print("nlbwmon skipped: missing or unsafe terryhosts.js")
+end
+if lock then lock:close() end
 if check and not verified then os.exit(1) end

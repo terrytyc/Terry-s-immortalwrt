@@ -2,16 +2,22 @@
 # Runs once before compilation. Tests that need an installed rootfs stay in assembly.
 set -euo pipefail
 cd "$(dirname -- "$0")/.."
-export BUSYBOX="${BUSYBOX:-$(command -v busybox)}"
-for script in files/etc/uci-defaults/* files/etc/init.d/terry_* scripts/check-guest-defaults.sh; do
+export BUSYBOX="${BUSYBOX:-busybox}"
+for script in files/etc/uci-defaults/* files/etc/init.d/terry_* files/etc/board.d/* \
+              files/lib/preinit/* files/lib/apk/commit_hooks.d/* scripts/check-guest-defaults.sh; do
     "$BUSYBOX" ash -n "$script"
 done
-for suite in firstboot_network provision_pppoe normalize_image_gpt nlbwmon_boot \
-             luci_patch_files luci_fixes patch_nlbwmon patch_package_manager \
-             terry_performance prefer_stable_apks third_party_releases; do
-    echo "Checking $suite"
-    python3 -B "tests/test_$suite.py"
+for script in scripts/*.sh tests/*.sh; do
+    bash -n "$script"
 done
-lua5.1 tests/test_luci_fixes.lua
+# Isolate environment variables, working directories and Python module caches.
+for suite in tests/test_*.py; do
+    echo "Checking $suite"
+    "${PYTHON:-python3}" -B "$suite"
+done
+bash tests/stage-state.sh
+for suite in tests/test_*.lua; do
+    lua5.1 "$suite"
+done
 node tests/test_onliner.js
 node tests/test_terry_performance.js

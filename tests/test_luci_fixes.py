@@ -38,6 +38,42 @@ class LuCIRepairs(unittest.TestCase):
             old = old.replace(before, after)
         self.assertEqual(old, new)
 
+    def test_appending_web_plans_preserves_original_contexts_across_assemblies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = "installed\r\ntext\r\n"
+            patched = "patched\ntext\n"
+            files = PatchSet(root)
+            files.write(root / fixes.PUSHBOT, fixes.GUARD + "\n\t" + fixes.GOOD + "\n}\n")
+            for name in fixes.WEB_FILES:
+                files.write(root / name, original)
+            files.commit()
+            prior = None
+            for _ in range(2):
+                # Assemble OAF/PushBot, nlbwmon, and the package manager in that order.
+                files = PatchSet(root)
+                fixes.prepare(files, root, {}, {})
+                files.commit()
+                for names in (("display.js",), fixes.WEB_FILES[1:]):
+                    files = PatchSet(root)
+                    outputs = {root / name: patched for name in names}
+                    for path, text in outputs.items():
+                        files.write(path, text)
+                    fixes.add_web_repairs(files, root, outputs)
+                    files.commit()
+                rules = json.loads((root / fixes.RULES).read_bytes())
+                self.assertEqual(set(rules), {"pushbot.uc", *fixes.WEB_FILES})
+                for name in fixes.WEB_FILES:
+                    entry = rules[name]
+                    self.assertEqual(entry["hashes"], {fixes.digest(original): fixes.digest(patched)})
+                    replay = original
+                    for before, after in entry["edits"]:
+                        replay = replay.replace(before, after)
+                    self.assertEqual(replay, patched)
+                if prior is not None:
+                    self.assertEqual(rules, prior)
+                prior = rules
+
     def test_native_detection_requires_modules_and_all_integrations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
