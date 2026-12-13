@@ -18,6 +18,7 @@ end
 local manifest = "/usr/share/terry-oaf/luci-fixes.json"
 local rules = assert(require("luci.jsonc").parse(read(manifest)))
 local manager = "/usr/libexec/package-manager-call"
+local dashboard = "/usr/lib/lua/luci/view/oaf/dashboard.htm"
 local lock, suffix
 if not check then
 	-- lockf is released even on SIGKILL. The plan is never modified here.
@@ -48,6 +49,7 @@ end
 
 local function exact(path, spec, text)
 	local old = hash(path)
+	if path == dashboard and spec.axis_output == old then return nil, old end
 	for _, fixed in pairs(spec.hashes) do
 		if fixed == old then return nil, old end
 	end
@@ -77,6 +79,14 @@ local function bark(path, spec, text)
 	return replace(text, spec.bad, spec.good)
 end
 
+local function wan_axis(_, _, text)
+	local fit = dofile("/usr/share/terry-oaf/wan-axis.lua")
+	local fitted = assert(fit(text))
+	if fitted == text then return end
+	assert(fit(fitted) == fitted, "WAN layout did not validate")
+	return fitted
+end
+
 local function stage(file)
 	-- nixio uses octal digits, not POSIX mode values converted to decimal.
 	local fd = assert(nx.open(file.tmp, nx.open_flags("creat","excl","wronly"), 600))
@@ -87,6 +97,8 @@ local function stage(file)
 	assert(fs.chmod(file.tmp, file.mode))
 	if file.expected then
 		assert(hash(file.tmp) == file.expected, "unexpected patched hash")
+	elseif file.path == dashboard then
+		assert(read(file.tmp) == file.text, "WAN layout changed during staging")
 	else
 		assert(probe(file.tmp) == "ok", "patched Bark URL test failed")
 	end
@@ -182,9 +194,10 @@ local function apply(label, paths, transform, validate)
 		end
 		if validate and validate(contents) then return end
 		for i, path in ipairs(paths) do
-			local spec = assert(rule(path), "no repair plan for " .. path)
+			local spec = rule(path)
+			assert(spec or transform == wan_axis, "no repair plan for " .. path)
 			local text, expected = transform(path, spec, originals[i])
-			local mode = path == manager and 755 or 644
+			local mode = transform == wan_axis and modes[i] or (path == manager and 755 or 644)
 			if text or (expected and modes[i] ~= mode) then
 				contents[i] = text or originals[i]
 				table.insert(pending, {path=path, text=contents[i], original=originals[i],
@@ -253,9 +266,11 @@ apply("PushBot Bark", {"/usr/share/ucode/luci/controller/pushbot.uc"}, bark)
 apply("OAF", {
 	"/usr/lib/lua/luci/controller/oaf_dashboard.lua",
 	"/usr/lib/lua/luci/controller/oaf_user.lua",
-	"/usr/lib/lua/luci/view/oaf/dashboard.htm",
+	dashboard,
 	"/usr/lib/lua/luci/view/oaf/user_status.htm"
 }, exact, integrated)
+-- A native or unrecognised OAF release can still have the old mobile layout.
+apply("OAF WAN axis", {dashboard}, wan_axis)
 apply("LuCI package manager", {
 	manager,
 	"/usr/share/rpcd/acl.d/luci-app-package-manager.json",

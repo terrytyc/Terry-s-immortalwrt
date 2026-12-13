@@ -12,13 +12,38 @@ local tools = "/www/luci-static/resources/tools/terryhosts.js"
 local plan = "/usr/share/terry-oaf/luci-fixes.json"
 local id = "1234567890abcdef1234567890abcdef"
 local broken = "validate_bark() {\n\tbad\n}\n"
+local wan = [[
+    lineWan.setOption({
+        backgroundColor: 'transparent',
+        grid: {
+            left: '8%',
+            right: '3%',
+            top: '15%',
+            bottom: '3%',
+            containLabel: false
+        },
+        xAxis:{ type:'category', data:x },
+        yAxis:{ type:'value', axisLabel:{formatter:function(v){return formatRate(v);}} },
+        series:[{data:up},{data:down}]
+    });
+]]
+local fitted = wan:gsub("left: '8%%'", "left: 8"):gsub("containLabel: false", "containLabel: true")
+local function dashboard(chart)
+	return [[<div id="line-wan"></div>
+<script>
+    function fetchActiveUsers() {}
+    function renderWanTraffic() { return flow.wan_bytes; }
+    var lineWanEl = $('#line-wan')[0];
+    var lineWan = lineWanEl ? echarts.init(lineWanEl, null, { renderer: FWX_ECHART_RENDERER }) : null;
+]] .. chart .. wan:gsub("lineWan", "historyTraffic") .. "</script>"
+end
 local fixed = {
 	[manager]="solver", [acl]="read ACL", [packages]="upgrades", [display]="aliases",
 	[bot] = "validate_bark() {\n\tgood\n}\n",
 	[d] = "luci.terry_oaf_rates.dashboard(resp_obj.data) .active(resp_obj.data, limit) " ..
 		".names(resp_obj.data.users) luci.terry_oaf_traffic.hourly(resp_obj.data) .history(resp_obj.data)",
 	[u] = "luci.terry_oaf_rates.users(resp_obj.data.list) .names({resp_obj.data})",
-	[view] = 'id="line-wan" function fetchActiveUsers() flow.wan_bytes function renderWanTraffic(',
+	[view] = dashboard(fitted),
 	[list] = "getAllUsersData(cur_page);\n}, 2000);"
 }
 
@@ -97,6 +122,10 @@ local function sandbox()
 		assert(name == "luci.jsonc")
 		return {parse=function() return rules end}
 	end
+	function environment.dofile(path)
+		assert(path == "/usr/share/terry-oaf/wan-axis.lua")
+		return setfenv(assert(loadfile("files"..path)), environment)()
+	end
 	function environment.print(line) outputs[#outputs+1] = line end
 	setmetatable(environment, {__index=_G})
 	local function run(option, expected)
@@ -119,8 +148,42 @@ assert(run() == 5 and run("--check") == 5)
 for _, path in ipairs({d, u}) do files[path] = fixed[path]:gsub("luci%.terry_oaf_", "luci.model.oaf.") end
 files[base.."model/oaf/rates.lua"], files[base.."model/oaf/traffic.lua"] = "native", "native"
 assert(run("--check") == 5)
+-- Upstream integrated traffic and names, but retained the clipped WAN axis.
+-- The unrelated history grid and package edits must survive the repair.
+local extra = "\n<!-- unrelated upstream changes -->"
+files[view], fs.modes[view] = dashboard(wan)..extra, 755
+assert(run("--check", 1) == 5 and files[view] == dashboard(wan)..extra)
+assert(run() == 6 and files[view] == dashboard(fitted)..extra and fs.modes[view] == 755)
+assert(run("--check") == 6 and run() == 6)
 files[list] = "getAllUsersData(cur_page);\n}, 3000); /* unrelated 2000 */"
-assert(run("--check", 1) == 5)
+assert(run("--check", 1) == 6)
+
+-- An unfamiliar controller must not block a recognisable, independent axis fix.
+files, run = sandbox()
+files[d], files[view] = "unrecognised controller", dashboard(wan)
+assert(run() == 1 and files[view] == dashboard(fitted))
+assert(files[d] == "unrecognised controller" and files[u] == "source2" and files[list] == "source4")
+assert(run("--check", 1) == 1 and run() == 1)
+
+-- When only the axis is unknown, the integration markers cannot mask the warning.
+for _, chart in ipairs({wan..wan, wan:gsub("%s+$", "") .. wan, "/*\n"..wan.."*/\n",
+	"const example = `\n"..wan.."`;\n", (wan:gsub("grid:", "unknownGrid:")),
+	(wan:gsub("left: '8%%'", "left: '15%%'")), (wan:gsub("left:", "left: 4, left:"))}) do
+	files, run = sandbox()
+	for path, text in pairs(fixed) do files[path] = text end
+	files[view] = dashboard(chart)
+	assert(run("--check", 1) == 0)
+	local count, log = run()
+	assert(count == 0 and files[view] == dashboard(chart))
+	assert(log:find("OAF WAN axis skipped", 1, true))
+end
+
+-- Respect a native fix even if upstream chose another left margin.
+files, run = sandbox()
+for path, text in pairs(fixed) do files[path] = text end
+local upstream = dashboard((fitted:gsub("left: 8", "left: '3%%'")))
+files[view] = upstream
+assert(run("--check") == 0 and run() == 0 and files[view] == upstream)
 
 files, run = sandbox()
 files[bot] = "validate_bark() {\n}\n\tbad\n"

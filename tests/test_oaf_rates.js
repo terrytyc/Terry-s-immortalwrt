@@ -34,13 +34,10 @@ assert.match(users, /list_display_name = nickname \|\| hostname/);
 
 const markup = dashboard.replace(/<!--[\s\S]*?-->/g, '');
 // Inspect the live rate grid, not the separate historical and ranking charts.
-const wanInit = markup.match(/lineWan\.setOption\(\{\s*backgroundColor:[\s\S]*?\n        \}\);/);
-assert.ok(wanInit, 'Missing WAN chart options');
-const wanGrid = wanInit[0].match(/\bgrid:\s*(\{[^{}]+\})/);
-assert.ok(wanGrid, 'Missing WAN grid');
-const grid = vm.runInNewContext('(' + wanGrid[1] + ')', {}, { timeout: 1000 });
-assert.equal(grid.containLabel, true, 'WAN rate labels must fit on narrow screens');
-assert.ok(Number.isFinite(grid.left) && grid.left >= 0 && grid.left <= 12);
+const wanCalls = markup.match(/\blineWan\s*\.\s*setOption\s*\(\s*\{[\s\S]*?\}\s*\)\s*;/g) || [];
+const wanGrids = wanCalls.flatMap(call => call.match(/\bgrid\s*:\s*\{[^{}]+\}/g) || []);
+assert.equal(wanGrids.length, 1, 'Expected one WAN grid');
+assert.match(wanGrids[0], /\bcontainLabel\s*:\s*true\b/, 'WAN rate labels must fit on narrow screens');
 assert.match(markup, /historyTraffic\s*=\s*echarts\.init\(\$\('#history-traffic-chart'\)\[0\], null, \{ renderer: 'canvas' \}\)/);
 for (const id of ['line-wan', 'wan-up-rate', 'wan-down-rate', 'mini-traffic', 'mini-traffic-label'])
 	assert.ok(markup.includes('id="' + id + '"'), 'Missing visible WAN element ' + id);

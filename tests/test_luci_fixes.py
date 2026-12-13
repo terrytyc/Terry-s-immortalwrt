@@ -14,6 +14,15 @@ spec = importlib.util.spec_from_file_location("patch_oaf", Path(fixes.__file__).
 oaf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oaf)
 
+WAN = """<div id="line-wan"></div>
+<script>
+    lineWan.setOption({
+        grid: {containLabel : false, top: 24, left : "8%", right: "2%"},
+        xAxis: {}, yAxis: {}, series: []
+    });
+</script>"""
+FITTED = WAN.replace("Label : false", "Label : true").replace('left : "8%"', 'left : 8')
+
 
 class LuCIRepairs(unittest.TestCase):
     def test_fix_only_the_bark_server_validator(self):
@@ -103,6 +112,18 @@ class LuCIRepairs(unittest.TestCase):
             for name in ("rates.lua", "traffic.lua"):
                 (modules / name).write_text("return {}")
             self.assertTrue(fixes.upstream_ready(root, *args))
+            view = root / oaf.VIEWS / "dashboard.htm"
+            files = PatchSet(root)
+            files.write(root / oaf.CONTROLLERS / "oaf_dashboard.lua", args[0])
+            files.write(root / oaf.CONTROLLERS / "oaf_user.lua", args[1])
+            files.write(view, args[2] + WAN)
+            files.write(root / oaf.VIEWS / "user_status.htm", args[3])
+            files.write(root / fixes.PUSHBOT, fixes.GOOD)
+            files.commit()
+            for _ in range(2):
+                oaf.patch(root, install_hook=True)
+                self.assertEqual(view.read_text(), args[2] + FITTED)
+                self.assertTrue((root / fixes.WAN_AXIS).is_file())
             for i in range(len(args)):
                 changed = args.copy()
                 changed[i] = "unverified"
@@ -114,7 +135,7 @@ class LuCIRepairs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             patched = {
-                root / oaf.VIEWS / "dashboard.htm": 'function fetchActiveUsers() id="traffic-source"',
+                root / oaf.VIEWS / "dashboard.htm": 'function fetchActiveUsers() id="traffic-source"' + WAN,
                 root / oaf.VIEWS / "user_status.htm": "toFixed(2) + ' KB/s'",
                 root / oaf.CONTROLLERS / "oaf_dashboard.lua": oaf.MARK * 3 + oaf.TRAFFIC * 2,
                 root / oaf.CONTROLLERS / "oaf_user.lua": oaf.MARK * 2,
@@ -137,7 +158,13 @@ class LuCIRepairs(unittest.TestCase):
             (root / fixes.HELPER).unlink()
             bot.write_text(original)
             oaf.patch(root, install_hook=True)
-            self.assertEqual((root / fixes.RULES).read_bytes(), plan)
+            view = root / oaf.VIEWS / "dashboard.htm"
+            self.assertEqual(view.read_text(), patched[view].replace(WAN, FITTED))
+            expected = json.loads(plan)
+            expected[view.name]["axis_output"] = fixes.digest(view.read_text())
+            self.assertEqual(json.loads((root / fixes.RULES).read_bytes()), expected)
+            oaf.patch(root, install_hook=True)
+            self.assertEqual(json.loads((root / fixes.RULES).read_bytes()), expected)
             self.assertIn(fixes.GOOD, bot.read_text())
             self.assertTrue((root / fixes.HELPER).is_file())
 

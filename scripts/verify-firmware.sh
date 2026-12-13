@@ -72,6 +72,7 @@ sudo e2fsck -fn "$loop"
 for file in www/luci-static/resources/view/status/terry-onliner.js \
     etc/init.d/terry_nlbwmon \
     lib/apk/commit_hooks.d/95-terry-luci usr/libexec/terry-luci-fixes usr/share/terry-oaf/bark-check.uc \
+    usr/share/terry-oaf/wan-axis.lua \
     etc/init.d/terry_oaf_rates usr/libexec/terry-oaf-rates \
     usr/lib/lua/luci/terry_oaf_rates.lua usr/lib/lua/luci/terry_oaf_traffic.lua \
     usr/share/terry-oaf/rates.nft; do

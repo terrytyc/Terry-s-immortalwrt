@@ -5,6 +5,7 @@ import argparse
 import re
 from pathlib import Path
 
+from luci_fixes import fit_wan_axis, prepare, upstream_ready
 from luci_patch_files import PatchSet
 
 VIEWS = "usr/lib/lua/luci/view/oaf/"
@@ -75,15 +76,6 @@ def patch_history_renderer(text):
 
 def patch_traffic(text):
     text = patch_history_renderer(text)
-    # Let ECharts measure the WAN rate labels again after a scale change or resize.
-    grid = """            grid: {
-                left: '8%',
-                right: '3%',
-                top: '15%',
-                bottom: '3%',
-                containLabel: false
-            },"""
-    text = change(text, grid, grid.replace("'8%'", "8").replace("containLabel: false", "containLabel: true"))
     text = change(text, '<span class="stat-label"><%:Today Traffic%></span>',
                   '<span class="stat-label" id="mini-traffic-label"><%:Today Traffic%></span>')
     title = '                <div id="history-traffic-chart" class="chart-container"></div>'
@@ -245,19 +237,17 @@ def patch(root, install_hook=False):
     files = PatchSet(root)
     data = {path: files.read_text(path) for path in (dashboard, users, ctrl, user)}
     original = data.copy()
-    if install_hook:
-        from luci_fixes import prepare, upstream_ready
-        if upstream_ready(root, data[ctrl], data[user], data[dashboard], data[users], files=files):
-            prepare(files, root, {}, {})
-            files.commit()
-            return
+    native = upstream_ready(root, data[ctrl], data[user], data[dashboard], data[users], files=files)
     markers = [MARK in data[ctrl], MARK in data[user], "function fetchActiveUsers()" in data[dashboard],
                "toFixed(2) + ' KB/s'" in data[users]]
     base = all(markers) and data[ctrl].count(MARK) == 3 and data[user].count(MARK) == 2
-    if base and data[ctrl].count(TRAFFIC) == 2 and 'id="traffic-source"' in data[dashboard]:
+    if native or (base and data[ctrl].count(TRAFFIC) == 2 and 'id="traffic-source"' in data[dashboard]):
+        data[dashboard] = fit_wan_axis(data[dashboard])
         if install_hook:
-            prepare(files, root, {}, data, reuse=True)
-            files.commit()
+            prepare(files, root, {}, {} if native else data, reuse=not native)
+        if data[dashboard] != original[dashboard]:
+            files.write(dashboard, data[dashboard])
+        files.commit()
         return
     if (any(markers) and not base) or TRAFFIC in data[ctrl] or 'id="traffic-source"' in data[dashboard]:
         raise ValueError("Partially patched OAF installation")
@@ -269,7 +259,7 @@ def patch(root, install_hook=False):
         data[ctrl] = hook(data[ctrl], "get_daily_top_users", "names(resp_obj.data.users)")
         data[user] = hook(data[user], "get_user_basic_info", "names({resp_obj.data})")
         data[user] = hook(data[user], "get_all_users", "users(resp_obj.data.list)")
-    data[dashboard] = patch_traffic(data[dashboard])
+    data[dashboard] = fit_wan_axis(patch_traffic(data[dashboard]))
     data[ctrl] = hook(data[ctrl], "get_global_traffic_stats", "hourly(resp_obj.data)", TRAFFIC)
     data[ctrl] = hook(data[ctrl], "get_history_traffic_stats", "history(resp_obj.data)", TRAFFIC)
     if install_hook:

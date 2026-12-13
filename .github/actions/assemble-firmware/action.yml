@@ -16,7 +16,7 @@ runs:
     - name: Prepare sparse firmware image assembly
       shell: bash
       run: |
-        sudo apt-get install -y --no-install-recommends e2fsprogs qemu-system-x86 qemu-utils ovmf python3-pexpect
+        sudo apt-get install -y --no-install-recommends e2fsprogs qemu-system-x86 qemu-utils ovmf python3-pexpect lua5.1
         bash scripts/prepare-image-space.sh "$SOURCE_DIR"
 
     - name: Exercise the actual APK solver on isolated packages

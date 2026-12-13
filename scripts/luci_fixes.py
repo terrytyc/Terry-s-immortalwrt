@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 
 from luci_patch_files import PatchSet
 
@@ -13,6 +14,7 @@ PUSHBOT = "usr/share/ucode/luci/controller/pushbot.uc"
 RULES = "usr/share/terry-oaf/luci-fixes.json"
 HOOK = "lib/apk/commit_hooks.d/95-terry-luci"
 HELPER = "usr/libexec/terry-luci-fixes"
+WAN_AXIS = "usr/share/terry-oaf/wan-axis.lua"
 WEB_FILES = ("display.js", "package-manager.js", "package-manager-call", "luci-app-package-manager.json")
 BAD = r"let parsed = type(server) == 'string' && match(server, /^(https?):\/\/([^\/@%\s?#]+)(\/[^?#]*)?$/);"
 GOOD = BAD.replace(r"\s", "[:space:]")
@@ -42,6 +44,12 @@ VIEWS = {
 
 def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def fit_wan_axis(text):
+    script = Path(__file__).resolve().parents[1] / "files" / WAN_AXIS
+    return subprocess.run(["lua5.1", str(script), "--filter"], input=text.encode("utf-8"),
+                          stdout=subprocess.PIPE, check=True).stdout.decode("utf-8")
 
 
 def edits(before, after):
@@ -141,8 +149,19 @@ def prepare(files, root, originals, patched, *, reuse=False):
         specs = {}
         for path, text in patched.items():
             spec = prior.get(path.name)
-            if spec and digest(text) in spec["hashes"].values():
+            if not spec:
+                continue
+            known = spec["hashes"].values()
+            if digest(text) in known:
                 specs[path.name] = spec
+            elif path.name == "dashboard.htm":
+                # A reused tree can predate the axis fix. Preserve the original
+                # APK edits and only accept the independently fitted successor.
+                previous = files.read_text(path)
+                if digest(text) == spec.get("axis_output"):
+                    specs[path.name] = spec
+                elif digest(previous) in known and fit_wan_axis(previous) == text:
+                    specs[path.name] = dict(spec, axis_output=digest(text))
         if len(specs) != len(patched):
             raise ValueError("Already patched OAF requires its original repair plan or a clean package install")
     else:
@@ -156,5 +175,5 @@ def prepare(files, root, originals, patched, *, reuse=False):
     specs.update({name: prior[name] for name in WEB_FILES if name in prior})
     write_rules(files, root, specs)
     # Install after package/install, including builds that reused package archives.
-    for name, mode in ((HELPER, 0o644), ("usr/share/terry-oaf/bark-check.uc", 0o644), (HOOK, 0o755)):
+    for name, mode in ((HELPER, 0o644), (WAN_AXIS, 0o644), ("usr/share/terry-oaf/bark-check.uc", 0o644), (HOOK, 0o755)):
         files.write(root / name, (Path(__file__).resolve().parents[1] / "files" / name).read_bytes(), mode)
