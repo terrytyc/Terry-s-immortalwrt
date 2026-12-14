@@ -20,6 +20,8 @@ if (directory) {
     const script = fs.readFileSync(path.join(target, helper), 'utf8');
     assert.equal(script.match(/\n\tlist-upgradable\)/g)?.length, 1);
     assert(script.includes("run('apk --simulate --no-progress upgrade 2>&1')"));
+    assert.equal(script.split('apk:add:*://*)').length, 2);
+    assert(script.includes('apk verify "$file"'));
     if (process.platform !== 'win32') {
         assert.equal(fs.statSync(path.join(target, helper)).mode & 0o7777, 0o755);
         assert.equal(fs.statSync(aclPath).mode & 0o7777, 0o644);

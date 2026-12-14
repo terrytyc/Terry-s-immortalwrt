@@ -303,6 +303,9 @@ check nlbwmon-aliases grep -Fq 'terryhosts.reservations()' /www/luci-static/reso
 check nlbwmon-startup nlbwmon_ready
 check package-manager-call test -x /usr/libexec/package-manager-call
 check package-manager-plan grep -Fq 'list-upgradable)' /usr/libexec/package-manager-call
+check package-manager-url grep -Fq 'apk:add:*://*)' /usr/libexec/package-manager-call
+check package-manager-shell sh -n /usr/libexec/package-manager-call
+check package-manager-curl command -v curl
 for tool in ethtool ss tcpdump drill htop fstrim sslocal; do
     check "tool-$tool" command -v "$tool"
 done

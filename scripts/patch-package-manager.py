@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Align LuCI's update list with APK's upgrade plan in an assembled rootfs."""
+"""Patch LuCI's APK upgrade list and URL installs in an assembled rootfs."""
 
 import argparse
 import json
@@ -13,6 +13,35 @@ from luci_patch_files import PatchSet
 HELPER = "usr/libexec/package-manager-call"
 ACL = "usr/share/rpcd/acl.d/luci-app-package-manager.json"
 VIEW = "www/luci-static/resources/view/package-manager.js"
+
+# The LuCI manual-install dialog passes the URL as a single argument. Keep
+# upstream option parsing, locking and JSON output for all operations.
+RUN_PACKAGE = r'''				$cmd $action "$@" </dev/null >/tmp/ipkg.out 2>/tmp/ipkg.err'''
+RUN_WITH_URL = r'''				case "$ipkg_bin:$action:$1" in
+					apk:add:*://*)
+						pkmcmd="$cmd add [URL]"
+						(
+							# apk add only recognises an existing local file.
+							[ "$#" -eq 1 ] || { echo "Expected a single APK URL" >&2; exit 1; }
+							case "$1" in
+								https://*) redirects='=https' ;;
+								http://*) redirects='=http,https' ;;
+								*) echo "Only HTTP and HTTPS APK URLs are supported" >&2; exit 1 ;;
+							esac
+							dir=$(mktemp -d /tmp/luci-apk.XXXXXX) || exit 1
+							file="$dir/package.apk"
+							trap 'rm -f "$file"; rmdir "$dir"' EXIT
+							trap 'exit 1' HUP INT TERM
+							curl -q -fsSL --globoff --disallow-username-in-url \
+								--proto '=http,https' --proto-redir "$redirects" \
+								--connect-timeout 10 --max-time 90 --max-redirs 8 \
+								--max-filesize 134217728 -o "$file" -- "$1" || exit 1
+							apk verify "$file" || { echo "APK verification failed" >&2; exit 1; }
+							$cmd add "$file"
+						)
+						;;
+					*) $cmd $action "$@" ;;
+				esac </dev/null >/tmp/ipkg.out 2>/tmp/ipkg.err'''
 
 PLAN = r"""	list-upgradable)
 		if [ $ipkg_bin = "apk" ]; then
@@ -121,6 +150,7 @@ def patch_helper(text):
     if re.search(r"(?m)^[ \t]*list-upgradable[ \t]*\)", text.replace(PLAN, "")):
         raise ValueError("Unexpected existing list-upgradable implementation")
     text = replace_once(text, anchor, PLAN + anchor)
+    text = replace_once(text, RUN_PACKAGE, RUN_WITH_URL)
     return replace_once(text, "list-installed|list-available|update", "list-installed|list-available|list-upgradable|update")
 
 
@@ -199,7 +229,7 @@ def patch_root(root):
         files.write(path, outputs[path], mode)
     add_web_repairs(files, root, outputs)
     files.commit()
-    print("Verified LuCI APK upgrade plan, read ACL and view.")
+    print("Verified LuCI APK URL installation, upgrade plan, read ACL and view.")
 
 
 if __name__ == "__main__":

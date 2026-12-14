@@ -2,7 +2,10 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,7 +19,11 @@ SPEC = importlib.util.spec_from_file_location("package_manager", SCRIPTS / "patc
 manager = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manager)
 
-HELPER = "\tinstall|update|upgrade|remove)\n\t;;\nlist-installed|list-available|update\n"
+HELPER = """	install|update|upgrade|remove)
+				$cmd $action "$@" </dev/null >/tmp/ipkg.out 2>/tmp/ipkg.err
+	;;
+list-installed|list-available|update
+"""
 ACL = """{
     "luci-app-package-manager": {
         "read": {"file": {
@@ -54,9 +61,40 @@ class PackageManager(unittest.TestCase):
         patched = manager.patch_helper(HELPER)
         self.assertEqual(manager.patch_helper(patched), patched)
         self.assertEqual(patched.count(manager.PLAN), 1)
-        for text in (HELPER + HELPER, "  list-upgradable )\n" + HELPER, patched + "list-upgradable)\n"):
+        self.assertEqual(patched.count(manager.RUN_WITH_URL), 1)
+        for text in (HELPER + HELPER, "  list-upgradable )\n" + HELPER, patched + "list-upgradable)\n",
+                     HELPER.replace(manager.RUN_PACKAGE, ""), patched + manager.RUN_PACKAGE):
             with self.assertRaises(ValueError):
                 manager.patch_helper(text)
+
+    def test_reused_plan_replays_both_fixes_on_stock_apk(self):
+        new = manager.patch_helper(HELPER)
+        legacy = new.replace(manager.RUN_WITH_URL, manager.RUN_PACKAGE)
+        spec = fixes.plan("package-manager-call", HELPER, legacy)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper, rules = root / manager.HELPER, root / fixes.RULES
+            for path in (helper, rules):
+                path.parent.mkdir(parents=True, exist_ok=True)
+            helper.write_bytes(legacy.encode())
+            for valid in (True, False):
+                if not valid:
+                    spec["hashes"] = {"0" * 64: fixes.digest(legacy)}
+                rules.write_text(json.dumps({helper.name: spec}))
+                files = fixes.PatchSet(root)
+                if not valid:
+                    with self.assertRaisesRegex(ValueError, "Unverified original"):
+                        fixes.add_web_repairs(files, root, {helper: new})
+                    continue
+                fixes.add_web_repairs(files, root, {helper: new})
+                files.commit()
+                rebuilt = json.loads(rules.read_bytes())[helper.name]
+                self.assertEqual(rebuilt, fixes.plan(helper.name, HELPER, new))
+                output = HELPER
+                for old, replacement in rebuilt["edits"]:
+                    self.assertEqual(output.count(old), 1)
+                    output = output.replace(old, replacement)
+                self.assertEqual(output, new)
 
     def test_read_acl_is_unique_and_preserves_equivalent_formats(self):
         patched = manager.patch_acl(ACL)
@@ -83,6 +121,71 @@ class PackageManager(unittest.TestCase):
                 manager.patch_root(root)
             for rel, text in initial.items():
                 self.assertEqual((root / rel).read_bytes(), text.encode())
+
+
+BUSYBOX = os.environ.get("BUSYBOX", "busybox")
+
+
+@unittest.skipUnless(shutil.which(BUSYBOX), "requires BusyBox ash")
+class UrlInstall(unittest.TestCase):
+    # Exercise the actual shell fragment with no network or host package access.
+    URL = "https://example.invalid/pkg.apk?name=[1-3]&key=a%2Bb"
+    STUBS = r"""
+ipkg_bin=$1; action=$2; cmd=$3; failure=$4; shift 4
+curl() {
+    printf 'curl %s\n' "$*" >>calls
+    while [ "$1" != -o ]; do shift; done
+    [ "$3" = -- ] && [ "$#" = 4 ] || return 12
+    printf apk >"$2"
+    [ "$failure" != curl ]
+}
+apk() {
+    printf 'apk %s\n' "$*" >>calls
+    if [ "$1" = verify ]; then
+        [ -s "$2" ] && [ "$failure" != verify ]
+    elif [ "$failure" = add ]; then
+        return 17
+    else
+        echo installed
+    fi
+}
+opkg() { printf 'opkg %s\n' "$*" >>calls; }
+"""
+
+    def execute(self, *args, package="apk", action="add", flags="", failure="", status=0):
+        command = self.STUBS + manager.RUN_WITH_URL.replace("/tmp/", "./")
+        with tempfile.TemporaryDirectory() as cwd:
+            result = subprocess.run([BUSYBOX, "ash", "-c", command, "test", package, action,
+                                     package + flags, failure, *args], cwd=cwd, capture_output=True)
+            self.assertEqual(result.returncode, status, result.stderr)
+            root = Path(cwd)
+            self.assertFalse(list(root.glob("luci-apk.*")))
+            trace = root / "calls"
+            return trace.read_text().splitlines() if trace.exists() else []
+
+    def test_url_verifies_before_adding_and_keeps_flags(self):
+        download, verify, add = self.execute(self.URL, flags=" --force-overwrite")
+        self.assertIn("--globoff", download)
+        self.assertIn("--proto-redir =https ", download)
+        self.assertTrue(download.endswith(" -- " + self.URL))
+        self.assertRegex(verify, r"^apk verify \./luci-apk\.\w{6}/package\.apk$")
+        self.assertEqual(add, verify.replace("verify", "--force-overwrite add"))
+        self.assertIn("--proto-redir =http,https ", self.execute("http://example.invalid/a.apk")[0])
+
+    def test_errors_stop_the_transaction_and_clean_up(self):
+        for error, calls, status in (("curl", 1, 1), ("verify", 2, 1), ("add", 3, 17)):
+            with self.subTest(error=error):
+                self.assertEqual(len(self.execute(self.URL, failure=error, status=status)), calls)
+        self.assertEqual(self.execute("file:///tmp/test.apk", status=1), [])
+        self.assertEqual(self.execute(self.URL, "second", status=1), [])
+
+    def test_non_url_actions_unchanged(self):
+        self.assertEqual(self.execute("luci", "curl"), ["apk add luci curl"])
+        self.assertEqual(self.execute("/tmp/upload.apk"), ["apk add /tmp/upload.apk"])
+        self.assertEqual(self.execute("luci", action="upgrade"), ["apk upgrade luci"])
+        self.assertEqual(self.execute(action="update"), ["apk update"])
+        self.assertEqual(self.execute(self.URL, package="opkg", action="install"),
+                         ["opkg install " + self.URL])
 
 
 if __name__ == "__main__":

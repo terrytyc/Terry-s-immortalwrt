@@ -114,15 +114,21 @@ def plan(name, before, after):
     return {"hashes": hashes, "optional": optional, "edits": exact + edits(before, after)}
 
 
-def renew_dashboard_plan(spec, previous, updated):
-    """Rebuild a reused legacy plan only if we can prove the exact APK input and output."""
+def undo_edits(spec, previous):
+    """Recover the package input when extending an already patched image."""
     stock = previous
     for old, new in reversed(spec["optional"] + spec["edits"]):
         if new not in stock and [old, new] in spec["optional"]:
             continue
         if not new or stock.count(new) != 1:
-            raise ValueError("Ambiguous legacy dashboard repair plan")
+            raise ValueError("Ambiguous legacy LuCI repair plan")
         stock = stock.replace(new, old)
+    return stock
+
+
+def renew_dashboard_plan(spec, previous, updated):
+    """Rebuild a reused legacy plan only if we can prove the exact APK input and output."""
+    stock = undo_edits(spec, previous)
     if VIEWS["dashboard.htm"].get(digest(stock)) != digest(updated):
         raise ValueError("Unverified OAF dashboard upgrade")
     return plan("dashboard.htm", stock, updated)
@@ -149,8 +155,15 @@ def add_web_repairs(files, root, outputs):
             raise ValueError(f"Unexpected LuCI repair destination: {path}")
         original = files.read_bytes(path).decode("utf-8")
         prior = specs.get(path.name)
-        if original == text and prior and digest(text) in prior["hashes"].values():
-            continue  # Keep the original APK contexts across repeated assembly.
+        if prior and digest(original) in prior["hashes"].values():
+            if original == text:
+                continue
+            # A reused tree can already contain the upgrade-list patch. The
+            # post-commit hook still needs to recognise the unmodified APK.
+            stock = undo_edits(prior, original)
+            if prior["hashes"].get(digest(stock)) != digest(original):
+                raise ValueError(f"Unverified original LuCI file: {path.name}")
+            original = stock
         specs[path.name] = plan(path.name, original, text)
     write_rules(files, root, specs)
 
