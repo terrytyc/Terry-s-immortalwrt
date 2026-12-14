@@ -43,7 +43,7 @@ RUN_WITH_URL = r'''				case "$ipkg_bin:$action:$1" in
 					*) $cmd $action "$@" ;;
 				esac </dev/null >/tmp/ipkg.out 2>/tmp/ipkg.err'''
 
-PLAN = r"""	list-upgradable)
+PLAN_V1 = r"""	list-upgradable)
 		if [ $ipkg_bin = "apk" ]; then
 			# Reuse the upgrade solver. A newer repository version can be pinned out.
 			LC_ALL=C ucode - <<'PLAN'
@@ -125,7 +125,7 @@ function parseApkUpgradable(rows)
 
 # Older assembled trees contain the original parser. Upgrade only that exact
 # implementation, and reject ambiguous or malformed rows before rendering.
-PARSE_PLAN = PARSE_PLAN_V1.replace(
+PARSE_PLAN_V2 = PARSE_PLAN_V1.replace(
     "const inst = row && packages.installed.pkgs[row.name];",
     """if (!row || typeof row.name !== 'string' || !row.name || row.name in changes ||
 			    typeof row.from !== 'string' || typeof row.version !== 'string' ||
@@ -134,6 +134,17 @@ PARSE_PLAN = PARSE_PLAN_V1.replace(
 				break;
 			}
 			const inst = packages.installed.pkgs[row.name];""")
+
+
+def plan_source(name):
+    return Path(__file__).with_name(name).read_text(encoding="utf-8").rstrip() + "\n"
+
+
+# Existing installations can have either parser. Match only known versions,
+# including the enclosing shell syntax for the old ucode here-document.
+PLAN = (PLAN_V1[:PLAN_V1.index("import { popen }")] + plan_source("package-upgrades.uc")
+        + PLAN_V1[PLAN_V1.index("PLAN\n\t\telse"):])
+PARSE_PLAN = plan_source("package-upgrades.js") + "\n"
 
 
 def replace_once(text, old, new):
@@ -147,6 +158,7 @@ def replace_once(text, old, new):
 
 def patch_helper(text):
     anchor = "\tinstall|update|upgrade|remove)\n"
+    text = text.replace(PLAN_V1, PLAN)
     if re.search(r"(?m)^[ \t]*list-upgradable[ \t]*\)", text.replace(PLAN, "")):
         raise ValueError("Unexpected existing list-upgradable implementation")
     text = replace_once(text, anchor, PLAN + anchor)
@@ -180,12 +192,22 @@ def patch_acl(text):
 def patch_view(text):
     # The installed view is minified. Keep upstream updates outside these exact expressions.
     anchor = "function display(pattern)\n"
-    text = text.replace(PARSE_PLAN_V1, PARSE_PLAN)
+    for parser in (PARSE_PLAN_V1, PARSE_PLAN_V2):
+        text = text.replace(parser, PARSE_PLAN)
     if "function parseApkUpgradable(" in text.replace(PARSE_PLAN, ""):
         raise ValueError("Unexpected existing upgrade parser")
     edits = [
         ("installed:{providers:{},pkgs:{}}", "installed:{providers:{},pkgs:{}},upgradable:{}"),
         (anchor, PARSE_PLAN + anchor),
+        ("E('h2',{},_('Software')),", "E('h2',{},_('Software')),E('div',{'id':'apk-plan-status','aria-live':'polite'}),"),
+        ("if(pkgname!==pkg.name&&pkgname.match(i18n_filter))",
+         "if(pkgname!==pkg.name&&!apkBroken.has(pkgname)&&pkgname.match(i18n_filter))"),
+        ("argv,'json').then(function(res){dlg.removeChild(dlg.lastChild);",
+         "argv,'json').then(res=>verifyApkUpgrade(res,argv)).then(function(res){dlg.removeChild(dlg.lastChild);"),
+        ("if(res.code!==0)\ndlg.appendChild(E('p',_('The <em>",
+         "if(res.verified)dlg.appendChild(E('p',{},[_('已核实所选软件包均已升级到目标版本。APK 仍报告此前的异常。')]));"
+         "if(res.notice)dlg.appendChild(res.notice);if(res.code!==0&&!res.verified)\ndlg.appendChild(E('p',_('The <em>"),
+        ("updateLists();if(res.code!==0)\nrejectFn", "updateLists();if(res.code!==0&&!res.verified)\nrejectFn"),
         ("const pkg=src.pkgs[name];let desc=pkg.description||'';let altsize=null;if(!pkg.size&&packages.available.pkgs[name])\n"
          "altsize=packages.available.pkgs[name].size;if(!desc&&packages.available.pkgs[name])\n"
          "desc=packages.available.pkgs[name].description||'';",

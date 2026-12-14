@@ -31,6 +31,8 @@ const view = directory ? path.join(target, 'www/luci-static/resources/view/packa
 if (process.platform !== 'win32')
     assert.equal(fs.statSync(view).mode & 0o7777, 0o644);
 const source = fs.readFileSync(view, 'utf8');
+assert(source.includes("'id':'apk-plan-status'"));
+assert(source.includes('.then(res=>verifyApkUpgrade(res,argv))'));
 const end = source.indexOf('return view.extend({load()');
 assert(end > 0, 'Unexpected LuCI module structure');
 
@@ -51,6 +53,11 @@ String.prototype.format = function(...args) {
     return this.replace(/%[0-9.]*[hsdm]/g, () => String(args[i++]));
 };
 let warnings = 0, submission = null, nodes = [], modal = null;
+const panel = {
+    children: [],
+    replaceChildren() { this.children = []; },
+    appendChild(child) { warnings++; this.children.push(child); }
+};
 const _ = s => s;
 const L = {hasViewPermission: () => true, hasSystemFeature: n => n === 'apk', toArray: a => a};
 const rpc = {declare: () => () => Promise.resolve([])};
@@ -79,6 +86,7 @@ const pager = {
 const document = {
     querySelectorAll() { return [pager]; }, createTextNode: s => s,
     querySelector(s) {
+        if (s === '#apk-plan-status') return panel;
         if (s.includes('filter_i18n')) return {value: 'lang'};
         if (s.includes('name="filter"')) return {value: ''};
         if (s === '.cbi-progressbar') return {firstElementChild: {style: {}}, setAttribute() {}};
@@ -88,7 +96,7 @@ const document = {
 const cbi_update_table = () => {};
 `;
 
-async function check(plan, rejectPlan = false) {
+async function check(plan, rejectPlan = false, packages = installed, recovery = null) {
     const code = mock + source.slice(0, end) + `
     (async () => {
         currentDisplayMode = 'updates';
@@ -102,12 +110,31 @@ async function check(plan, rejectPlan = false) {
             const confirm = nodes.find(n => n.attrs['data-command'] === 'upgrade');
             confirm.attrs.click({target: confirm});
         }
-        return JSON.stringify({visible, warnings, submission, details});
+        const message = JSON.stringify(panel.children);
+        if (recovery) {
+            installed = recovery;
+            plan = [];
+            await updateLists();
+        }
+        return JSON.stringify({visible, warnings, submission, details, message, remaining: panel.children.length});
     })()
     `;
-    return JSON.parse(await vm.runInNewContext(code, {installed, available, plan, rejectPlan}, {
+    return JSON.parse(await vm.runInNewContext(code, {installed: packages, available, plan, rejectPlan, recovery}, {
         timeout: 5000, contextCodeGeneration: {strings: false, wasm: false}
     }));
+}
+
+async function verify(before, after, response, argv = ['upgrade', name]) {
+    const code = mock + source.slice(0, end) + `
+    (async () => {
+        await updateLists();
+        installed = after;
+        const result = await verifyApkUpgrade(response, argv);
+        return JSON.stringify({ verified: !!result.verified, code: result.code, notice: result.notice });
+    })()`;
+    return JSON.parse(await vm.runInNewContext(code, {
+        installed: before, available, plan: {errors: 1, rows: [row]}, rejectPlan: false, after, response, argv
+    }, {timeout: 5000, contextCodeGeneration: {strings: false, wasm: false}}));
 }
 
 (async () => {
@@ -134,5 +161,55 @@ async function check(plan, rejectPlan = false) {
     const failed = await check(null, true);
     assert.equal(failed.visible.length, 0);
     assert.equal(failed.warnings, 1);
+    const broken = (key, ...flags) => installed.map(pkg => pkg.name === key ?
+        {...pkg, status: ['installed', ...flags]} : pkg);
+    const badLang = broken(lang, 'broken-script', 'broken-files');
+    const langRow = {name: lang, from: '3.3.0-r3', version: '3.3.0-r5', tag: '@project'};
+    const partial = await check({errors: 1, rows: [langRow, row]}, false, badLang, installed);
+    assert.equal(partial.visible.length, 1);
+    assert.deepEqual(partial.submission, [helper, 'upgrade', name]);
+    assert.equal(partial.warnings, 1);
+    assert(partial.message.includes('apk fix ' + lang));
+    assert(partial.message.includes('脚本执行失败') && partial.message.includes('文件不完整'));
+    assert.equal(partial.remaining, 0, 'repair and reload must clear the old warning');
+    const badApp = broken(name, 'broken-script');
+    const other = await check({errors: 1, rows: [row, langRow]}, false, badApp);
+    assert.equal(other.visible.length, 1);
+    assert.deepEqual(other.submission, [helper, 'upgrade', lang]);
+    assert(other.message.includes('apk fix ' + name));
+    const noOther = await check({errors: 1, rows: []}, false, badApp);
+    assert.equal(noOther.visible.length, 0);
+    assert(noOther.message.includes('apk fix ' + name));
+    const attr = await check([row], false, broken(lang, 'broken-xattr'));
+    assert.equal(attr.visible.length, 1);
+    assert(attr.message.includes('扩展属性'));
+    assert.deepEqual(attr.submission, [helper, 'upgrade', name]);
+    for (const bad of [{errors: 2, rows: [row]}, {errors: '1', rows: [row]}, {errors: 1, rows: null},
+        {errors: 1, rows: [row, row]}, {error: 'dependency', errors: 1, rows: [row]},
+        {error: 'incomplete'}, {error: 'metadata'}, {error: 'warning'}]) {
+        const blocked = await check(bad, false, badLang);
+        assert.equal(blocked.visible.length, 0);
+        assert.equal(blocked.submission, null);
+        assert(blocked.message.includes('apk --simulate') && blocked.message.includes('apk fix ' + lang));
+        assert(!blocked.message.includes('仍可使用'));
+    }
+    assert.equal((await check({errors: 1, rows: [row]})).submission, null);
+    assert((await check({error: 'dependency'})).message.includes('依赖冲突'));
+    assert(!(await check({error: 'private-output'})).message.includes('private-output'));
+    const after = badLang.map(pkg => pkg.name === name ? inst(name, row.version) : pkg);
+    const response = {code: 1, stdout: '(1/1) Upgrading ' + name + ' (3.3.0-r4 -> 3.3.0-r5)\n1 error; 10 MiB in 6 packages\n'};
+    const receipt = await verify(badLang, after, response);
+    assert(receipt.verified && receipt.code === 1 && JSON.stringify(receipt.notice).includes('apk fix ' + lang));
+    for (const failure of [{...response, code: 2}, {...response, stderr: 'script failed'},
+        {...response, stdout: 'ERROR: dependency\n' + response.stdout}, {...response, stdout: 'incomplete'}])
+        assert(!(await verify(badLang, after, failure)).verified);
+    assert(!(await verify(badLang, badLang, response)).verified);
+    assert(!(await verify(badLang, after, response, ['upgrade', name, lang])).verified);
+    const unrelated = broken('appfilter', 'broken-script');
+    const success = unrelated.map(pkg => pkg.name === name ? inst(name, row.version) : pkg);
+    assert((await verify(unrelated, success, response, ['upgrade', lang, name])).verified);
+    const newFailure = after.map(pkg => pkg.name === name ? {...pkg, status: ['installed', 'broken-script']} : pkg);
+    const rejected = await verify(badLang, newFailure, response);
+    assert(!rejected.verified && JSON.stringify(rejected.notice).includes('apk fix ' + name));
     console.log('PASS LuCI package manager, tagged upgrades, pinned versions, empty and failed plans');
 })().catch(e => { console.error(e.stack); process.exitCode = 1; });

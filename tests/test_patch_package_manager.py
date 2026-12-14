@@ -67,6 +67,15 @@ class PackageManager(unittest.TestCase):
             with self.assertRaises(ValueError):
                 manager.patch_helper(text)
 
+    def test_previous_solver_upgrades_without_replacing_other_package_edits(self):
+        original = "# package maintainer change\n" + HELPER
+        new = manager.patch_helper(original)
+        previous = new.replace(manager.PLAN, manager.PLAN_V1)
+        self.assertNotEqual(new, previous)
+        self.assertEqual(manager.patch_helper(previous), new)
+        with self.assertRaises(ValueError):
+            manager.patch_helper(previous.replace("let plan =", "let local_change ="))
+
     def test_reused_plan_replays_both_fixes_on_stock_apk(self):
         new = manager.patch_helper(HELPER)
         legacy = new.replace(manager.RUN_WITH_URL, manager.RUN_PACKAGE)

@@ -14,6 +14,39 @@ check() {
     failed=1
 }
 eq() { [ "$(uci -q get "$1")" = "$2" ]; }
+apk_plan_probe() (
+    # Run the installed ucode parser against a local stub, never a live upgrade.
+    sandbox=$(mktemp -d /tmp/terry-plan.XXXXXX) || exit 1
+    trap 'rm -f "$sandbox/apk"; rmdir "$sandbox"' EXIT
+    cat > "$sandbox/apk" <<'STUB'
+#!/bin/sh
+case "$1" in
+    query) echo '[{"name":"demo","version":"2"}]'; exit 0 ;;
+    --simulate) ;;
+    *) exit 9 ;;
+esac
+case "$sample" in
+    conflict) echo 'ERROR: unable to select packages:'; exit 1 ;;
+    missing) echo '(2/2) Upgrading demo (1 -> 2)'; echo 'OK: 1 MiB in 4 packages'; exit 0 ;;
+esac
+echo '(1/1) Upgrading demo@project (1 -> 2)'
+echo '1 error; 1 MiB in 4 packages'
+exit 1
+STUB
+    chmod 755 "$sandbox/apk" || exit 1
+    PATH="$sandbox:$PATH"
+    export PATH sample
+    for sample in partial conflict missing; do
+        result=$(/usr/libexec/package-manager-call list-upgradable) || exit 1
+        case "$sample" in
+            partial)
+                [ "$(jsonfilter -s "$result" -e '@.errors')" = 1 ] &&
+                [ "$(jsonfilter -s "$result" -e '@.rows[0].tag')" = '@project' ] || exit 1 ;;
+            conflict) [ "$(jsonfilter -s "$result" -e '@.error')" = dependency ] || exit 1 ;;
+            missing) [ "$(jsonfilter -s "$result" -e '@.error')" = incomplete ] || exit 1 ;;
+        esac
+    done
+)
 lan_bridge_section() {
     local i=0 section
     while eq "network.@device[$i]" device; do
@@ -303,6 +336,7 @@ check nlbwmon-aliases grep -Fq 'terryhosts.reservations()' /www/luci-static/reso
 check nlbwmon-startup nlbwmon_ready
 check package-manager-call test -x /usr/libexec/package-manager-call
 check package-manager-plan grep -Fq 'list-upgradable)' /usr/libexec/package-manager-call
+check package-manager-plan-status apk_plan_probe
 check package-manager-url grep -Fq 'apk:add:*://*)' /usr/libexec/package-manager-call
 check package-manager-shell sh -n /usr/libexec/package-manager-call
 check package-manager-curl command -v curl
