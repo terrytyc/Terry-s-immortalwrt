@@ -13,6 +13,7 @@ import tempfile
 from urllib.parse import quote
 
 from luci_patch_files import PatchSet
+import ucode_uloop
 
 
 OFFICIAL = "https://downloads.immortalwrt.org/releases"
@@ -458,6 +459,9 @@ def prefer(root):
 
         def lookup(pkg):
             name = pkg.meta["name"]
+            if name == ucode_uloop.MODULE and ucode_uloop.backported(root):
+                pkg.reason = ucode_uloop.REASON
+                return None
             if name in passwall:
                 return passwall[name]
             if protected(pkg.meta):

@@ -14,6 +14,32 @@ check() {
     failed=1
 }
 eq() { [ "$(uci -q get "$1")" = "$2" ]; }
+uloop_task_probe() {
+    # Check only the file held by the callback. Task pipe cleanup may finish later.
+    timeout 10 ucode -e '
+    import * as fs from "fs";
+    import * as uloop from "uloop";
+    uloop.init();
+    gc("stop");
+    let hits = 0;
+    function probe() {
+        let held = fs.open("/dev/null", "r");
+        let path = "/proc/self/fd/" + held.fileno();
+        if (fs.readlink(path) != "/dev/null") exit(2);
+        let t = uloop.task(() => 42, (v) => {
+            if (held && v == 42) hits++;
+        }, () => null);
+        if (!t) exit(3);
+        for (let n = 0; n < 40 && !t.finished(); n++) uloop.run(50);
+        if (!t.finished()) exit(4);
+        return path;
+    }
+    let fd = probe();
+    for (let n = 0; n < 25 && fs.readlink(fd); n++) uloop.run(10);
+    if (hits != 1 || fs.readlink(fd)) exit(1);
+    uloop.done();
+    '
+}
 apk_plan_probe() (
     # Run the installed ucode parser against a local stub, never a live upgrade.
     sandbox=$(mktemp -d /tmp/terry-plan.XXXXXX) || exit 1
@@ -337,6 +363,7 @@ check nlbwmon-startup nlbwmon_ready
 check package-manager-call test -x /usr/libexec/package-manager-call
 check package-manager-plan grep -Fq 'list-upgradable)' /usr/libexec/package-manager-call
 check package-manager-plan-status apk_plan_probe
+check uloop-task-callback-release uloop_task_probe
 check package-manager-url grep -Fq 'apk:add:*://*)' /usr/libexec/package-manager-call
 check package-manager-shell sh -n /usr/libexec/package-manager-call
 check package-manager-curl command -v curl

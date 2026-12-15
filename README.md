@@ -18,6 +18,8 @@
 
 组装固件时优先采用官方稳定仓库和指定上游 Release 中兼容的 APK。流程校验官方签名索引、文件哈希、架构和实际依赖。定制的系统文件、与本机内核 ABI 绑定的模块、缺少兼容发布包的软件使用对应稳定源码构建。首次冷编会同时准备本地包，供依赖校验与回退使用。镜像验收会读取 ext4 分区里的 APK 安装数据库；归档中的 `apk-origins.json` 列出每个已安装包的版本、来源和 SHA-256。
 
+编译时会在发行版补丁应用后检查 [ucode 的 uloop.task() 回调引用修复](https://github.com/ucode-lang/ucode/commit/1294001ec6cbeea038b15d3a023efd7a6293e81d)。仍有多余引用时，只为 `ucode-mod-uloop` 保留本次修复后的源码包，避免同版本官方 APK 覆盖。上游已修复时恢复正常选包，无法识别的代码会停止编译并提示复核。虚拟机验收会检查回调能否正常执行并及时释放持有的文件。固件不锁定这个包，刷机后手动重装旧版官方 APK 可能丢失修复。
+
 OpenAppFilter 随固件更新。组装镜像时，流程将 [destan19/OpenAppFilter](https://github.com/destan19/OpenAppFilter) 的 `appfilter`、`kmod-oaf`、`luci-app-oaf` 和中文翻译包按本次实际版本锁入 `/etc/apk/world`，避免日常 `apk upgrade` 用官方源中按日期编号的旧版覆盖。首次启动测试会逐一核对版本锁。
 
 每次组装镜像时，流程按固件主次版本和 x86_64 架构读取 [PassWall 稳定发布源](https://sourceforge.net/projects/openwrt-passwall-build/files/releases/)，即使复用编译缓存也会重新比对。优先使用项目发布的 `luci-app-passwall`、`sing-box`、`v2ray-plugin`、`shadowsocks-rust-sslocal`、`simple-obfs-client`、`ipt2socks` 和 `dns2socks`。项目版本低于现有候选时保留较新版本。校验签名索引、包内容、接口和依赖失败会中止组装。

@@ -114,6 +114,35 @@ class Transfers(unittest.TestCase):
 
 
 class Policy(unittest.TestCase):
+    def test_only_backported_uloop_avoids_same_version_official_replacement(self):
+        fix = stable.ucode_uloop
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
+            sources = dict.fromkeys(stable.THIRD.values(), {})
+            (root / ".terry-third-party-releases.json").write_text(json.dumps(dict(schema=1, sources=sources)))
+            marker = root / "staging_dir/target-x86_64_musl/pkginfo" / fix.MARKER
+            marker.parent.mkdir(parents=True)
+            local, catalog = {}, {}
+            for name in (fix.MODULE, "ucode-mod-fs"):
+                path = root / "bin/packages/x86_64/base" / (name + ".apk")
+                local[name] = stable.Package(pkg(name), path, "source", "", "")
+                download = root / path.name
+                download.touch()
+                catalog["packages/x86_64", "base", name] = stable.Package(pkg(name), download, "official", "", "")
+            with (patch.object(stable, "world", return_value=(list(local), set(local))),
+                  patch.object(stable, "local_packages", return_value=local),
+                  patch.object(stable, "official_catalog", return_value=catalog),
+                  patch.object(stable, "passwall_candidates", return_value={}),
+                  patch.object(stable, "apply") as apply):
+                marker.write_text(fix.COMMIT)
+                stable.prefer(root)
+                self.assertEqual(set(apply.call_args.args[4]), {"ucode-mod-fs"})
+                self.assertIn(fix.COMMIT, local[fix.MODULE].reason)
+                marker.write_text("upstream")
+                stable.prefer(root)
+                self.assertEqual(set(apply.call_args.args[4]), set(local))
+
     def test_oaf_world_tracks_the_selected_release_and_rejects_other_providers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

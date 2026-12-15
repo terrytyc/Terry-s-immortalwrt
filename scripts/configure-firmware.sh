@@ -6,6 +6,9 @@ cd -- "${1:?Usage: configure-firmware.sh SOURCE-DIR}"
 test -f include/toplevel.mk
 test -f feeds/luci/luci.mk
 
+# Include the prepare hook and its implementation in the package checkpoint inputs.
+python3 "$project/scripts/ucode_uloop.py" --install package/utils/ucode
+
 # Rust's matching LLVM CI archive can expire. Build the bundled LLVM for x86 instead.
 rust_recipe=feeds/packages/lang/rust/Makefile
 if grep -Fq -- '--set=llvm.download-ci-llvm=true' "$rust_recipe"; then
