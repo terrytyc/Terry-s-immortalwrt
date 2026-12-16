@@ -283,34 +283,37 @@ performance_defaults() {
         test -s /usr/share/rpcd/acl.d/luci-app-terry-performance.json &&
         test -s /www/luci-static/resources/view/network/terry-performance.js &&
         eq terry_performance.main.congestion cubic && eq terry_performance.main.qdisc fq_codel &&
-        eq terry_performance.main.tcp_wmem auto && eq terry_performance.main.tcp_rmem auto &&
+        eq terry_performance.main.tcp_wmem 6 && eq terry_performance.main.tcp_rmem 16 &&
         eq terry_performance.main.shaper off && eq terry_performance.main.upload 110 &&
         eq terry_performance.main.download 0 || return 1
     status=$(ubus call luci.terry_performance status '{}') || return 1
     [ "$(jsonfilter -s "$status" -e '@.state')" = off ] &&
         [ "$(jsonfilter -s "$status" -e '@.congestion')" = cubic ] &&
         [ "$(jsonfilter -s "$status" -e '@.qdisc')" = fq_codel ] &&
-        [ "$(jsonfilter -s "$status" -e '@.tcp_wmem')" = "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem)" ] &&
-        [ "$(jsonfilter -s "$status" -e '@.tcp_rmem')" = "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem)" ] &&
+        [ "$(jsonfilter -s "$status" -e '@.tcp_wmem')" = 6291456 ] &&
+        [ "$(jsonfilter -s "$status" -e '@.tcp_rmem')" = 16777216 ] &&
+        [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem)" = 6291456 ] &&
+        [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem)" = 16777216 ] &&
         [ ! -e /sys/class/net/ifb-terry-net ] && [ ! -e /var/run/terry-net-shape.state ]
 }
 # Use a private UCI directory in the disposable guest. No changes to saved settings.
 performance_buffers() (
-    local work old_w old_r
+    local work old_w old_r baseline
     work=$(mktemp -d /tmp/terry-buffers.XXXXXX) || exit 1
     trap 'rm -f "$work/terry_performance"; rmdir "$work"; /usr/libexec/terry-net-performance apply' EXIT
     old_w=$(sysctl -n net.ipv4.tcp_wmem) || exit 1
     old_r=$(sysctl -n net.ipv4.tcp_rmem) || exit 1
-    sed -e "s/option tcp_wmem 'auto'/option tcp_wmem '6'/" \
-        -e "s/option tcp_rmem 'auto'/option tcp_rmem '32'/" \
+    baseline=$(cat /var/run/terry-performance.buffers) || exit 1
+    sed -e "s/option tcp_wmem '6'/option tcp_wmem '4'/" \
+        -e "s/option tcp_rmem '16'/option tcp_rmem '32'/" \
         /etc/config/terry_performance > "$work/terry_performance" || exit 1
     UCI_CONFIG_DIR="$work" /usr/libexec/terry-net-performance apply || exit 1
-    [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem)" = 6291456 ] &&
+    [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem)" = 4194304 ] &&
         [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem)" = 33554432 ] || exit 1
     /usr/libexec/terry-net-performance apply &&
         [ "$(sysctl -n net.ipv4.tcp_wmem)" = "$old_w" ] &&
         [ "$(sysctl -n net.ipv4.tcp_rmem)" = "$old_r" ] &&
-        [ ! -e /var/run/terry-performance.buffers ]
+        [ "$(cat /var/run/terry-performance.buffers)" = "$baseline" ]
 )
 # Exercise tc on a disposable device in the isolated guest, never on its WAN or LAN.
 performance_queues() (

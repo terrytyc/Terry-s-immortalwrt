@@ -70,17 +70,26 @@ class Performance(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["sh", "-e"], input=(FUNCTIONS + MOCKS + script).encode(), cwd=tmp, check=True)
 
-    def test_defaults_only_report_live_state(self):
+    def test_firmware_and_missing_options_default_to_6_and_16_mib(self):
+        config = (OVERLAY / "etc/config/terry_performance").read_text(encoding="utf-8")
+        self.assertEqual(dict(re.findall(r"option (tcp_[wr]mem) '([^']+)'", config)),
+                         {"tcp_wmem": "6", "tcp_rmem": "16"})
         self.exercise("""
+echo '4096 131072 8388608' > tcp_rmem
 apply_settings
-[ "$writes/$calls" = 0/0 ]
+apply_settings
+[ "$writes/$calls" = 2/0 ]
 report_status > result
 grep -Fxq state=off result
 grep -Fxq root=noqueue result
 grep -Fxq congestion=cubic result
 grep -Fxq qdisc=fq_codel result
-grep -Fxq tcp_wmem=4194304 result
+grep -Fxq tcp_wmem=6291456 result
 grep -Fxq tcp_rmem=16777216 result
+request_send=auto request_receive=auto
+apply_settings
+[ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
+[ "$(read_buffer tcp_rmem)" = '4096 131072 8388608' ]
 [ ! -e "$buffer_file" ]
 """)
 
@@ -112,11 +121,14 @@ apply_settings
 [ ! -e "$buffer_file" ]
 """)
 
-    def test_auto_tracks_external_changes_and_old_config_without_defaults(self):
+    def test_explicit_auto_tracks_external_changes(self):
         self.exercise("""
+request_send=auto request_receive=auto
 echo '8192 32768 7777777' > tcp_wmem
+echo '4096 131072 8388608' > tcp_rmem
 apply_settings
 [ "$writes" = 0 ]
+[ ! -e "$buffer_file" ]
 request_send=32
 apply_settings
 echo '8192 65536 8888888' > tcp_wmem

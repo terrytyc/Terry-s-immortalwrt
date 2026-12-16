@@ -28,8 +28,8 @@ load_settings() {
 	[ "$kind" = settings ] || return 1
 	config_get cc main congestion
 	config_get queue main qdisc
-	config_get send main tcp_wmem auto
-	config_get receive main tcp_rmem auto
+	config_get send main tcp_wmem 6
+	config_get receive main tcp_rmem 16
 	config_get mode main shaper
 	config_get up main upload 110
 	config_get down main download 0

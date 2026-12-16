@@ -8,7 +8,7 @@ const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/network/terry-performance.js'), 'utf8');
 const loadView = new Function('view', 'form', 'rpc', 'poll', 'uci', 'L', 'E', source);
 const legacy = { congestion: 'cubic', qdisc: 'fq_codel', shaper: 'off', upload: '110', download: '0' };
-const defaults = { ...legacy, tcp_wmem: 'auto', tcp_rmem: 'auto' };
+const defaults = { ...legacy, tcp_wmem: '6', tcp_rmem: '16' };
 const status = { available: 'reno cubic bbr', congestion: 'cubic', qdisc: 'fq_codel', state: 'off',
 	device: 'pppoe-wan', root: 'noqueue', shaper: 'off', upload: 0, download: 0 };
 
@@ -100,7 +100,7 @@ test('presets fill only the five fields, support editing, saving and resetting',
 	assert.match(text(root), /已保存方案 · 自定义/);
 });
 
-test('TCP buffer limits default to system values on old configs and stay independent of presets', async () => {
+test('missing TCP limits default to 6/16 MiB and stay independent of presets', async () => {
 	const { fields, values, saved, buttons, root, formNode, view } = await page(status, legacy);
 	assert.deepEqual(saved, legacy);
 	assert.deepEqual(values, defaults);
@@ -111,26 +111,36 @@ test('TCP buffer limits default to system values on old configs and stay indepen
 		assert.deepEqual(fields[key].choices, [ 'auto', '4', '6', '16', '32' ]);
 		assert.deepEqual(fields[key].labels, [ '跟随系统', '4 MiB', '6 MiB', '16 MiB', '32 MiB' ]);
 	}
-	values.tcp_wmem = '6';
+	values.tcp_wmem = '4';
 	values.tcp_rmem = '32';
 	formNode.change();
 	assert.match(text(root), /待保存方案 · 日常均衡/);
 	for (const button of buttons) {
 		button.attrs.click();
-		assert.equal(values.tcp_wmem, '6');
+		assert.equal(values.tcp_wmem, '4');
 		assert.equal(values.tcp_rmem, '32');
 		assert.equal(button.attrs['aria-pressed'], 'true');
 	}
 	await view.handleSave();
-	assert.equal(saved.tcp_wmem, '6');
+	assert.equal(saved.tcp_wmem, '4');
 	assert.equal(saved.tcp_rmem, '32');
 	assert.match(text(root), /已保存方案 · 代理与多人/);
 	values.tcp_wmem = 'auto';
 	await view.handleReset();
-	assert.equal(values.tcp_wmem, '6');
+	assert.equal(values.tcp_wmem, '4');
 	values.tcp_rmem = 'auto';
 	await view.handleSave();
-	assert.equal(saved.tcp_wmem, '6');
+	assert.equal(saved.tcp_wmem, '4');
+	assert.equal(saved.tcp_rmem, 'auto');
+});
+
+test('explicit system limits survive loading, selecting a preset and saving', async () => {
+	const { values, saved, buttons, view } = await page(status, { ...legacy, tcp_wmem: 'auto', tcp_rmem: 'auto' });
+	assert.equal(values.tcp_wmem, 'auto');
+	assert.equal(values.tcp_rmem, 'auto');
+	buttons[3].attrs.click();
+	await view.handleSave();
+	assert.equal(saved.tcp_wmem, 'auto');
 	assert.equal(saved.tcp_rmem, 'auto');
 });
 
