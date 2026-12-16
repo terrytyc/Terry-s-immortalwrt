@@ -15,12 +15,14 @@ const grid = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%
 const algorithms = { cubic: 'CUBIC', reno: 'Reno', bbr: 'BBR' };
 const queues = { fq_codel: 'FQ-CoDel', fq: 'FQ', codel: 'CoDel', sfq: 'SFQ', pfifo_fast: 'pfifo_fast' };
 const shapers = { off: '关闭', cake: 'CAKE', htb: 'HTB', tbf: 'TBF' };
-const defaults = { congestion: 'cubic', qdisc: 'fq_codel', shaper: 'off', upload: '110', download: '0' };
-const proxy = { ...defaults, congestion: 'bbr', qdisc: 'fq' };
+const daily = { congestion: 'cubic', qdisc: 'fq_codel', shaper: 'off', upload: '110', download: '0' };
+const defaults = { ...daily, tcp_wmem: 'auto', tcp_rmem: 'auto' };
+const presetKeys = Object.keys(daily);
+const proxy = { ...daily, congestion: 'bbr', qdisc: 'fq' };
 const presets = [
-	{ name: '日常均衡', hint: '网页与影音，恢复默认', values: defaults },
+	{ name: '日常均衡', hint: '网页与影音，恢复默认', values: daily },
 	{ name: '代理优先', hint: '适合代理长连接', values: proxy },
-	{ name: '多人低延迟', hint: '上传时兼顾游戏和通话', values: { ...defaults, shaper: 'cake' } },
+	{ name: '多人低延迟', hint: '上传时兼顾游戏和通话', values: { ...daily, shaper: 'cake' } },
 	{ name: '代理与多人', hint: '使用代理且多人上传', values: { ...proxy, shaper: 'cake' } }
 ];
 
@@ -32,12 +34,16 @@ function showStatus(node, data) {
 	const states = { off: '已关闭', active: '运行中', pending: '等待 WAN 拨号', idle: '空闲' };
 	const shaper = shapers[data.shaper] || '未知';
 	const rate = n => n === 0 ? '不限速' : n > 0 ? n + ' Mbps' : '—';
+	const buffer = bytes => Number.isSafeInteger(bytes) && bytes > 0
+		? Number((bytes / 1048576).toFixed(2)) + ' MiB' : '—';
 	const metric = (label, value) => E('div', { style: 'overflow-wrap:anywhere' }, [
 		E('div', { class: 'cbi-value-description' }, [ label ]), E('strong', {}, [ value || '—' ])
 	]);
 	const items = [
 		metric('TCP 拥塞控制', algorithms[data.congestion] || data.congestion),
 		metric('全局默认队列', queues[data.qdisc] || data.qdisc),
+		metric('TCP 发送缓冲区上限', buffer(data.tcp_wmem)),
+		metric('TCP 接收缓冲区上限', buffer(data.tcp_rmem)),
 		metric('WAN 接口 / 根队列', (data.device || '—') + ' / ' + (data.root || '—')),
 		metric('WAN 整形', data.state === 'error' ? '当前 · ' + shaper :
 			data.state === 'active' ? shaper + ' · 运行中' : states[data.state] || '未知')
@@ -88,6 +94,14 @@ return view.extend({
 		}
 		choices('global', 'qdisc', '默认队列',
 			'用于新建的默认队列。已有队列和多队列网卡的 mq 根队列会保留。', queues);
+		for (const [ key, title, help ] of [
+			[ 'tcp_wmem', 'TCP 发送缓冲区上限', '用于路由器本机和代理的 TCP 连接。普通转发连接的缓冲区由通信两端控制。' ],
+			[ 'tcp_rmem', 'TCP 接收缓冲区上限', '收发上限按每条连接计算，内核按需分配内存。要限制带宽，请使用「WAN 整形」。' ]
+		]) {
+			const option = choices('global', key, title, help, { auto: '跟随系统' });
+			for (const size of [ 4, 6, 16, 32 ])
+				option.value(String(size), size + ' MiB');
+		}
 		choices('wan', 'shaper', '整形方式',
 			'未拨号时自动等待 WAN 上线。请勿与 SQM 同时接管同一接口。关闭时保留下面的速率设置。', shapers);
 
@@ -120,7 +134,7 @@ return view.extend({
 						type: 'button', class: 'cbi-button', disabled: !enabled || map.readonly || null,
 						style: 'width:100% !important;margin:0 0 .6rem',
 						click: () => {
-							for (const key of keys)
+							for (const key of presetKeys)
 								fields[key].getUIElement('main').setValue(values[key]);
 							map.checkDepends();
 							refresh();
@@ -132,7 +146,7 @@ return view.extend({
 				]);
 			});
 			function refresh() {
-				const match = presets.findIndex(p => keys.every(k => fields[k].formvalue('main') === p.values[k]));
+				const match = presets.findIndex(p => presetKeys.every(k => fields[k].formvalue('main') === p.values[k]));
 				const dirty = keys.some(k => fields[k].formvalue('main') !== (fields[k].cfgvalue('main') ?? defaults[k]));
 				caption.textContent = (dirty ? '待保存方案 · ' : '已保存方案 · ') + (match < 0 ? '自定义' : presets[match].name);
 				cards.forEach((card, i) => {
@@ -154,7 +168,7 @@ return view.extend({
 				E('div', { class: 'cbi-section' }, [
 					E('h3', {}, [ '推荐搭配' ]),
 					E('div', { class: 'cbi-section-descr' }, [ caption,
-						'。选择方案后可微调，点击「保存并应用」生效。' ]),
+						'。切换方案会保留 TCP 缓冲区设置。点击「保存并应用」生效。' ]),
 					E('div', { style: grid }, cards),
 					E('div', { class: 'cbi-section-descr' }, [
 						'整形方案仅限制上传。110 Mbps 是本线路的参考值，其他宽带请按实测上行的 90% 左右调整。'

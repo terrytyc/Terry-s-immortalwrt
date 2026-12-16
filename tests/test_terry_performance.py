@@ -15,6 +15,9 @@ HELPER = (OVERLAY / "usr/libexec/terry-net-performance").read_text(encoding="utf
 FUNCTIONS = re.sub(r"^[ \t]*\. /.*$", "", HELPER.split('\ncase "$1" in\n')[0], flags=re.M)
 MOCKS = r"""
 error_file=./last-error
+buffer_file=./buffers
+printf '4096\t16384\t4194304\n' > tcp_wmem
+printf '4096\t131072\t16777216\n' > tcp_rmem
 current_cc=cubic current_q=fq_codel available="reno cubic bbr"
 requested_cc=cubic requested_q=fq_codel requested_shape=off upload=110 download=0
 device=pppoe-wan managed='' calls=0 writes=0
@@ -23,6 +26,7 @@ config_load() { [ "$1" = terry_performance ]; }
 config_get() {
     case "$3" in
         TYPE) kind=settings ;; congestion) cc=$requested_cc ;; qdisc) queue=$requested_q ;;
+        tcp_wmem) send=${request_send:-$4} ;; tcp_rmem) receive=${request_receive:-$4} ;;
         shaper) mode=$requested_shape ;; upload) up=$upload ;; download) down=$download ;;
         *) exit 90 ;;
     esac
@@ -33,9 +37,15 @@ sysctl() {
         "-n $cc_key") echo "$current_cc" ;;
         "-n $queue_key") echo "$current_q" ;;
         "-n net.ipv4.tcp_available_congestion_control") echo "$available" ;;
+        "-n net.ipv4.tcp_wmem"|"-n net.ipv4.tcp_rmem") cat "${2##*.}" ;;
         "-qw $cc_key="*) current_cc=${2#*=}; writes=$((writes+1));;
         "-qw $queue_key="*) [ "$reject_q" != "${2#*=}" ] || return 1
             current_q=${2#*=}; writes=$((writes+1));;
+        "-qw net.ipv4.tcp_wmem="*|"-qw net.ipv4.tcp_rmem="*)
+            key=${2%%=*}; key=${key##*.}
+            [ "$key" != "$reject_buffer" ] || return 1
+            printf '%s\n' "${2#*=}" > "$key"
+            writes=$((writes+1));;
         *) exit 91 ;;
     esac
 }
@@ -69,6 +79,93 @@ grep -Fxq state=off result
 grep -Fxq root=noqueue result
 grep -Fxq congestion=cubic result
 grep -Fxq qdisc=fq_codel result
+grep -Fxq tcp_wmem=4194304 result
+grep -Fxq tcp_rmem=16777216 result
+[ ! -e "$buffer_file" ]
+""")
+
+    def test_buffers_preserve_minimum_initial_and_restore_each_direction(self):
+        self.exercise("""
+requested_cc=bbr requested_q=fq requested_shape=cake
+for request_send in 4 6 16 32; do
+    for request_receive in 32 16 6 4; do
+        apply_settings
+        [ "$(read_buffer tcp_wmem)" = "4096 16384 $((request_send * 1048576))" ]
+        [ "$(read_buffer tcp_rmem)" = "4096 131072 $((request_receive * 1048576))" ]
+        [ "$managed" = 'pppoe-wan cake 110 0' ]
+        before=$writes
+        apply_settings
+        [ "$writes" = "$before" ]
+        report_status > result
+        grep -Fxq state=active result
+        grep -Fxq tcp_wmem=$((request_send * 1048576)) result
+        grep -Fxq tcp_rmem=$((request_receive * 1048576)) result
+    done
+done
+request_send=auto device=''
+apply_settings
+[ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
+[ "$(read_buffer tcp_rmem)" = '4096 131072 4194304' ]
+request_receive=auto
+apply_settings
+[ "$(read_buffer tcp_rmem)" = '4096 131072 16777216' ]
+[ ! -e "$buffer_file" ]
+""")
+
+    def test_auto_tracks_external_changes_and_old_config_without_defaults(self):
+        self.exercise("""
+echo '8192 32768 7777777' > tcp_wmem
+apply_settings
+[ "$writes" = 0 ]
+request_send=32
+apply_settings
+echo '8192 65536 8888888' > tcp_wmem
+report_status | grep -Fxq state=error
+apply_settings
+request_send=auto
+apply_settings
+[ "$(read_buffer tcp_wmem)" = '8192 65536 8888888' ]
+request_send=6
+apply_settings
+echo '4096 32768 9999999' > tcp_wmem
+request_send=auto
+apply_settings
+[ "$(read_buffer tcp_wmem)" = '4096 32768 9999999' ]
+""")
+
+    def test_buffer_validation_and_rollback(self):
+        self.exercise("""
+requested_cc=bbr requested_q=fq requested_shape=cake
+for invalid in 0 1 04 8 64 6.0 32m '4;echo' '4 6'; do
+    request_send=$invalid request_receive=auto
+    if apply_settings; then exit 1; fi
+    request_send=auto request_receive=$invalid
+    if apply_settings; then exit 1; fi
+done
+request_send=6 request_receive=4
+echo '4096 8388608 16777216' > tcp_rmem
+if apply_settings; then exit 1; fi
+[ "$writes/$calls" = 0/0 ]
+echo '4096 131072 16777216' > tcp_rmem
+reject_buffer=tcp_rmem
+if apply_settings; then exit 1; fi
+[ "$current_cc/$current_q/$calls" = cubic/fq_codel/0 ]
+[ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
+[ ! -e "$buffer_file" ]
+reject_buffer='' reject_shape=cake
+if apply_settings; then exit 1; fi
+[ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
+[ "$(read_buffer tcp_rmem)" = '4096 131072 16777216' ]
+reject_shape=''
+apply_settings
+request_send=32 request_receive=32 reject_buffer=tcp_rmem
+if apply_settings; then exit 1; fi
+[ "$(read_buffer tcp_wmem)" = '4096 16384 6291456' ]
+[ "$(read_buffer tcp_rmem)" = '4096 131072 4194304' ]
+reject_buffer='' request_send=auto request_receive=auto
+apply_settings
+[ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
+[ "$(read_buffer tcp_rmem)" = '4096 131072 16777216' ]
 """)
 
     def test_wan_reconnect_reset_and_one_direction_limits(self):

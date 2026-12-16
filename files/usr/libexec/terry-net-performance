@@ -5,6 +5,7 @@
 . /usr/libexec/terry-net-shape
 
 error_file=/var/run/terry-performance.error
+buffer_file=/var/run/terry-performance.buffers
 cc_key=net.ipv4.tcp_congestion_control
 queue_key=net.core.default_qdisc
 
@@ -27,11 +28,15 @@ load_settings() {
 	[ "$kind" = settings ] || return 1
 	config_get cc main congestion
 	config_get queue main qdisc
+	config_get send main tcp_wmem auto
+	config_get receive main tcp_rmem auto
 	config_get mode main shaper
 	config_get up main upload 110
 	config_get down main download 0
 	case "$cc" in cubic|reno|bbr) ;; *) return 1 ;; esac
 	case "$queue" in fq_codel|fq|codel|sfq|pfifo_fast) ;; *) return 1 ;; esac
+	case "$send" in auto|4|6|16|32) ;; *) return 1 ;; esac
+	case "$receive" in auto|4|6|16|32) ;; *) return 1 ;; esac
 	case "$mode" in off|cake|htb|tbf) ;; *) return 1 ;; esac
 	valid_rate "$up" && valid_rate "$down" || return 1
 	[ "$mode" = off ] || [ "$up" != 0 ] || [ "$down" != 0 ]
@@ -48,24 +53,83 @@ set_default() {
 	sysctl -qw "$1=$2" && [ "$(sysctl -n "$1")" = "$2" ]
 }
 
+read_buffer() {
+	local raw minimum initial limit extra
+	# BusyBox read may fetch one byte at a time, which breaks proc_dointvec.
+	raw=$(sysctl -n "net.ipv4.$1") || return 1
+	read -r minimum initial limit extra <<EOF
+$raw
+EOF
+	case "$minimum:$initial:$limit" in :*|*::*|*:|*[!0-9:]*) return 1 ;; esac
+	[ -z "$extra" ] && printf '%s %s %s\n' "$minimum" "$initial" "$limit"
+}
+
+# Each direction remembers its pre-override limit and our last setting for this boot.
+# If another service has changed the limit, take its new value as the baseline.
+plan_buffer() {
+	local vector="$1" choice="$2" previous="$3" baseline limit
+	baseline=${vector##* }
+	if [ "$baseline" = "${previous#*:}" ]; then
+		baseline=${previous%:*}
+	fi
+	case "$baseline" in ''|*[!0-9]*) return 1 ;; esac
+	if [ "$choice" = auto ]; then
+		limit=$baseline
+		remember=-
+	else
+		limit=$((choice * 1048576))
+		remember="$baseline:$limit"
+	fi
+	set -- $vector
+	[ "$limit" -ge "$1" ] && [ "$limit" -ge "$2" ] || return 1
+	planned="$1 $2 $limit"
+}
+
+set_buffer() {
+	[ "$(read_buffer "$1")" = "$2" ] && return 0
+	sysctl -qw "net.ipv4.$1=$2" && [ "$(read_buffer "$1")" = "$2" ]
+}
+
+save_buffers() {
+	if [ "$1 $2" = "- -" ]; then
+		rm -f "$buffer_file"
+	else
+		printf '%s %s\n' "$1" "$2" > "$buffer_file.tmp" && mv -f "$buffer_file.tmp" "$buffer_file"
+	fi
+}
+
 apply_settings() {
 	local dev old_cc old_queue old_shape old_dev old_mode old_up old_down message
-	load_settings || { failed '配置无效，请检查算法和带宽。'; return 1; }
+	local old_w old_r prev_w=- prev_r=- planned remember new_w new_r next_w next_r
+	load_settings || { failed '配置无效，请检查算法、TCP 缓冲区和带宽。'; return 1; }
 	case " $(sysctl -n net.ipv4.tcp_available_congestion_control) " in
 		*" $cc "*) ;;
 		*) failed '内核不支持所选 TCP 拥塞算法。'; return 1 ;;
 	esac
 	dev=$(wan_device)
-	old_cc=$(sysctl -n "$cc_key") && old_queue=$(sysctl -n "$queue_key") || {
+	old_cc=$(sysctl -n "$cc_key") && old_queue=$(sysctl -n "$queue_key") &&
+		old_w=$(read_buffer tcp_wmem) && old_r=$(read_buffer tcp_rmem) || {
 		failed '无法读取当前内核参数。'; return 1
 	}
+	if [ -f "$buffer_file" ]; then
+		read -r prev_w prev_r < "$buffer_file" || { failed '无法读取原有 TCP 缓冲区上限。'; return 1; }
+	fi
+	plan_buffer "$old_w" "$send" "$prev_w" || { failed '发送上限低于系统初始值。'; return 1; }
+	new_w=$planned next_w=$remember
+	plan_buffer "$old_r" "$receive" "$prev_r" || { failed '接收上限低于系统初始值。'; return 1; }
+	new_r=$planned next_r=$remember
 	old_shape=$(shape_status) || old_shape=
 	if ! set_default "$cc_key" "$cc" || ! set_default "$queue_key" "$queue"; then
 		message='内核拒绝所选算法，请检查内核模块。'
+	elif ! set_buffer tcp_wmem "$new_w" || ! set_buffer tcp_rmem "$new_r"; then
+		message='无法应用 TCP 缓冲区上限。'
 	elif [ "$mode" = off ] || [ -z "$dev" ]; then
 		shape_clear || message='未能安全移除原有整形规则，请检查 WAN 队列。'
 	elif ! shape_apply "$dev" "$mode" "$up" "$down"; then
 		message=${shape_error:-'WAN 整形未生效，请检查队列冲突和所需模块。'}
+	fi
+	if [ -z "$message" ] && [ "$next_w $next_r" != "$prev_w $prev_r" ]; then
+		save_buffers "$next_w" "$next_r" || message='无法保存 TCP 缓冲区的恢复值。'
 	fi
 	if [ -z "$message" ]; then
 		rm -f "$error_file"
@@ -75,7 +139,11 @@ apply_settings() {
 	# Keep the requested UCI values visible, but roll back the live settings on failure.
 	set_default "$cc_key" "$old_cc" || message="$message TCP 参数回退失败。"
 	set_default "$queue_key" "$old_queue" || message="$message 默认队列回退失败。"
-	if [ -n "$old_shape" ] && [ "$(shape_status)" != "$old_shape" ]; then
+	set_buffer tcp_wmem "$old_w" || message="$message 发送缓冲区回退失败。"
+	set_buffer tcp_rmem "$old_r" || message="$message 接收缓冲区回退失败。"
+	if [ -z "$old_shape" ] && [ -n "$(shape_status)" ]; then
+		shape_clear || message="$message 新增整形规则未能移除。"
+	elif [ -n "$old_shape" ] && [ "$(shape_status)" != "$old_shape" ]; then
 		read -r old_dev old_mode old_up old_down <<EOF
 $old_shape
 EOF
@@ -87,8 +155,10 @@ EOF
 }
 
 report_status() {
-	local dev root current applied_dev applied_mode applied_up applied_down state error
+	local dev root current applied_dev applied_mode applied_up applied_down state error wmem rmem
 	. /usr/share/libubox/jshn.sh
+	wmem=$(read_buffer tcp_wmem) || wmem=
+	rmem=$(read_buffer tcp_rmem) || rmem=
 	dev=$(wan_device)
 	if [ -n "$dev" ]; then
 		root=$(tc qdisc show dev "$dev" 2>/dev/null | awk '$1=="qdisc" && $4=="root" { print $2; exit }')
@@ -104,6 +174,11 @@ EOF
 		read -r error < "$error_file"
 	elif ! load_settings; then
 		error='无法读取有效的性能配置。'
+	elif [ -z "$wmem" ] || [ -z "$rmem" ]; then
+		error='无法读取 TCP 缓冲区上限。'
+	elif { [ "$send" != auto ] && [ "${wmem##* }" != "$((send * 1048576))" ]; } ||
+	     { [ "$receive" != auto ] && [ "${rmem##* }" != "$((receive * 1048576))" ]; }; then
+		error='TCP 缓冲区实际上限与设置不一致，请检查其他系统配置或重新应用。'
 	elif [ "$mode" != off ]; then
 		if [ -z "$dev" ]; then
 			state=pending
@@ -116,6 +191,8 @@ EOF
 	json_add_string available "$(sysctl -n net.ipv4.tcp_available_congestion_control)"
 	json_add_string congestion "$(sysctl -n "$cc_key")"
 	json_add_string qdisc "$(sysctl -n "$queue_key")"
+	json_add_int tcp_wmem "${wmem##* }"
+	json_add_int tcp_rmem "${rmem##* }"
 	json_add_string device "$dev"
 	json_add_string root "$root"
 	json_add_string state "$state"

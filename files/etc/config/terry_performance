@@ -1,6 +1,8 @@
 config settings 'main'
 	option congestion 'cubic'
 	option qdisc 'fq_codel'
+	option tcp_wmem 'auto'
+	option tcp_rmem 'auto'
 	option shaper 'off'
 	option upload '110'
 	option download '0'
