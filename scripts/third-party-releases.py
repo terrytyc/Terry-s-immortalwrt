@@ -23,6 +23,7 @@ PROJECTS = {
     "adguardhome": ("terrytyc/luci-app-adguardhome", r"v\d+(?:\.\d+)+(?:-r\d+)?"),
     "oaf": ("destan19/OpenAppFilter", r"v\d+(?:\.\d+)+(?:-r\d+)?"),
     "pushbot": ("zzsj0928/luci-app-pushbot", r"luci-app-pushbot-v\d+(?:\.\d+)+(?:-r\d+)?"),
+    "pushbot-bark-crypto": ("zzsj0928/pushbot-bark-crypto", r"pushbot-bark-crypto-v\d+(?:\.\d+)+(?:-r\d+)?"),
 }
 API = "https://api.github.com/repos/"
 SAFE_NAME = r"[A-Za-z0-9][A-Za-z0-9_.+~-]*"
@@ -48,11 +49,16 @@ def safe_tag(tag):
 
 
 def packages(key):
+    if key == "pushbot-bark-crypto":
+        return (key,)
     names = ("luci-app-" + key, "luci-i18n-" + key + "-zh-cn")
     return (*names, "appfilter") if key == "oaf" else names
 
 
 def apk_name(package, name):
+    if package == "pushbot-bark-crypto":
+        # The standalone release contains several native APKs and IPKs.
+        return match(r"pushbot-bark-crypto-\d+(?:\.\d+)+(?:-r\d+)?_x86_64\.apk", name)
     return match(re.escape(package) + r"(?:[-_]\d[A-Za-z0-9.+~_-]*)?\.apk", name)
 
 

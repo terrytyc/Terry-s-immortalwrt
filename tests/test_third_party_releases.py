@@ -35,10 +35,31 @@ def receipt():
     for key, tag in {"adguardhome": "v3.3.0-r3", "oaf": "v7.0.2", "pushbot": "luci-app-pushbot-v6.01-r26"}.items():
         name = f"luci-app-{key}-1-r1.apk"
         sources[key] = dict(releases.release_source(key, release(key, tag, name)), commit=SHA)
+    key = "pushbot-bark-crypto"
+    helper = release(key, f"{key}-v1.0-r1", f"{key}-1.0-r1_x86_64.apk")
+    sources[key] = dict(releases.release_source(key, helper), commit=SHA)
     return {"schema": 1, "sources": sources}
 
 
 class ThirdPartyReleases(unittest.TestCase):
+    def test_bark_crypto_selects_only_the_standalone_x86_64_apk(self):
+        key = "pushbot-bark-crypto"
+        tag = f"{key}-v1.0-r1"
+        native = f"{key}-1.0-r1_x86_64.apk"
+        other = (f"{key}-1.0-r1_aarch64_generic.apk", f"{key}-1.0-r1_x86_64.ipk", f"{key}-1.0-r1.apk")
+        source = releases.release_source(key, release(key, tag, *other, native))
+        self.assertEqual(set(source["assets"]), {key})
+        self.assertEqual(source["assets"][key]["name"], native)
+        for names in (other, (native, native)):
+            fallback = releases.release_source(key, release(key, tag, *names))
+            self.assertEqual(fallback["assets"], {})
+            self.assertEqual(fallback["tag"], tag)
+        data = releases.validate(receipt())
+        record = data["sources"][key]
+        record["assets"][key].update(name=other[0], url=releases.public_url(record["repo"], tag, other[0]))
+        with self.assertRaises(ValueError):
+            releases.validate(data)
+
     def test_resolves_annotated_stable_tag_never_head_or_ipk(self):
         tag = "luci-app-pushbot-v6.01-r26"
         wrong = release("pushbot", "luci-app-misc", "luci-app-pushbot-6.01-r26.apk")

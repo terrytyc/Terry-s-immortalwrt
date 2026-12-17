@@ -33,6 +33,7 @@ THIRD = {
     "luci-app-adguardhome": "adguardhome", "luci-i18n-adguardhome-zh-cn": "adguardhome",
     "luci-app-oaf": "oaf", "luci-i18n-oaf-zh-cn": "oaf", "appfilter": "oaf", "kmod-oaf": "oaf",
     "luci-app-pushbot": "pushbot", "luci-i18n-pushbot-zh-cn": "pushbot",
+    "pushbot-bark-crypto": "pushbot-bark-crypto",
 }
 PROTECTED = {"kernel", "base-files", "libc", "openwrt-keyring"}
 RELATIONS = ("provides", "replaces", "install-if", "recommends", "tags", "provider-priority", "replaces-priority", "layer")

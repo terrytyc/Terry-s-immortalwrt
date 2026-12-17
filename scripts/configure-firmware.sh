@@ -44,6 +44,7 @@ cat .terry-source-versions
 
 # Use one provider for each package name from the specified upstreams.
 rm -f -- package/feeds/packages/open-app-filter \
+    package/feeds/packages/pushbot-bark-crypto \
     package/feeds/luci/luci-app-appfilter \
     package/feeds/luci/luci-app-adguardhome
 for recipe in \
@@ -52,8 +53,12 @@ for recipe in \
     test -f "$scratch/$recipe/Makefile"
     cp -a -- "$scratch/$recipe" "$custom_packages/"
 done
-mkdir -p -- "$custom_packages/luci-app-pushbot"
-git -C "$scratch/pushbot" archive FETCH_HEAD | tar -xf - -C "$custom_packages/luci-app-pushbot"
+for recipe in luci-app-pushbot pushbot-bark-crypto; do
+    source_dir="$scratch/${recipe#luci-app-}"
+    test -s "$source_dir/Makefile"
+    mkdir -p -- "$custom_packages/$recipe"
+    git -C "$source_dir" archive FETCH_HEAD | tar -xf - -C "$custom_packages/$recipe"
+done
 
 install -D -m 0644 "$project/files/etc/board.d/98-terry-network" files/etc/board.d/98-terry-network
 install -D -m 0644 "$project/files/lib/preinit/81-terry-network" files/lib/preinit/81-terry-network

@@ -14,6 +14,16 @@ check() {
     failed=1
 }
 eq() { [ "$(uci -q get "$1")" = "$2" ]; }
+pushbot_bark_crypto() {
+    # Offline probe: a two-byte payload plus a 16-byte GCM tag encodes to 24 characters.
+    local reply iv ciphertext
+    [ -x /usr/bin/pushbot-bark-crypto ] || return 1
+    reply=$(printf '%s\n%s' '0123456789abcdef' '{}' | /usr/bin/pushbot-bark-crypto) || return 1
+    iv=$(jsonfilter -s "$reply" -e '@.iv') || return 1
+    ciphertext=$(jsonfilter -s "$reply" -e '@.ciphertext') || return 1
+    printf '%s\n' "$iv" | grep -Eq '^[A-Za-z0-9_-]{12}$' &&
+        printf '%s\n' "$ciphertext" | grep -Eq '^[A-Za-z0-9+/]{24}$'
+}
 uloop_task_probe() {
     # Check only the file held by the callback. Task pipe cleanup may finish later.
     timeout 10 ucode -e '
@@ -372,6 +382,7 @@ check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os
 check official-stable-apk official_feeds
 check oaf-version-locks oaf_pins
 check luci-apk-repairs luci_repairs
+check pushbot-bark-crypto pushbot_bark_crypto
 if [ "$ports" = 2 ]; then
     check luci-apk-post-commit luci_apk_post_commit 3>&1
 fi

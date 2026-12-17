@@ -114,6 +114,16 @@ class Transfers(unittest.TestCase):
 
 
 class Policy(unittest.TestCase):
+    def test_pushbot_crypto_requires_a_matching_native_release(self):
+        name = "pushbot-bark-crypto"
+        self.assertEqual(stable.THIRD[name], name)
+        local = pkg(name, "1.0-r1", origin="package/terry/" + name, depends=["libc", "libopenssl3"])
+        upstream = dict(local, origin="feeds/base/" + name)
+        self.assertEqual(stable.compatible(local, upstream, set()), "")
+        for change in ({"arch": "aarch64_generic"}, {"version": "1.1-r1"}, {"depends": ["libc"]}):
+            with self.subTest(change=change):
+                self.assertTrue(stable.compatible(local, dict(upstream, **change), set()))
+
     def test_only_backported_uloop_avoids_same_version_official_replacement(self):
         fix = stable.ucode_uloop
         with tempfile.TemporaryDirectory() as directory:
