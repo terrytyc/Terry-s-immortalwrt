@@ -112,12 +112,20 @@ bridge_ports() {
     done
 }
 no_v6() { [ "$(cat "/proc/sys/net/ipv6/conf/$1/disable_ipv6")" = 1 ] && ! ip -6 addr show dev "$1" | grep -q 'inet6 '; }
-official_feeds() {
-    urls=$(grep -hsE '^[[:space:]]*https?://' /etc/apk/repositories /etc/apk/repositories.d/*.list)
-    [ -n "$urls" ] || return 1
+stable_feeds() {
+    local dir=${1:-/etc/apk} pw2 urls url official=0 found=0
+    pw2="https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-${release%.*}/x86_64/passwall2/packages.adb"
+    [ "$(cat "$dir/repositories.d/passwall2.list")" = "$pw2" ] || return 1
+    echo "52802b143489214e13b78f96599a147a638205cc22d9dd6d71229504e38ddc00  $dir/keys/openwrt-passwall-build.pem" | sha256sum -c - || return 1
+    urls=$(grep -hsE '^[[:space:]]*https?://' "$dir/repositories" "$dir"/repositories.d/*.list)
     for url in $urls; do
-        case "$url" in "https://downloads.immortalwrt.org/releases/$release/"*/packages.adb) ;; *) return 1 ;; esac
+        case "$url" in
+            "https://downloads.immortalwrt.org/releases/$release/"*/packages.adb) official=1 ;;
+            "$pw2") found=$((found + 1)) ;;
+            *) return 1 ;;
+        esac
     done
+    [ "$official" = 1 ] && [ "$found" = 1 ]
 }
 oaf_pins() {
     awk '
@@ -379,7 +387,7 @@ for i in $(seq 1 90); do
 done
 check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
-check official-stable-apk official_feeds
+check stable-apk-feeds stable_feeds
 check oaf-version-locks oaf_pins
 check luci-apk-repairs luci_repairs
 check pushbot-bark-crypto pushbot_bark_crypto

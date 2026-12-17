@@ -112,6 +112,13 @@ grep -Fxq "DISTRIB_DESCRIPTION='%D %V by Terry'" "$openwrt_release"
 release_tag=$(git describe --tags --exact-match HEAD)
 [[ $release_tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo 'Expected a stable ImmortalWrt release tag.' >&2; exit 1; }
 release=${BASH_REMATCH[1]}
+
+# Keep this feed separate from customfeeds.list, which can be restored after flashing.
+install -D -m 0644 "$project/scripts/openwrt-passwall-build.pub" files/etc/apk/keys/openwrt-passwall-build.pem
+install -d files/etc/apk/repositories.d
+printf 'https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-%s/x86_64/passwall2/packages.adb\n' \
+    "${release%.*}" > files/etc/apk/repositories.d/passwall2.list
+
 seed="$scratch/x86-64.config"
 cp -- "$project/configs/x86-64.config" "$seed"
 printf 'CONFIG_VERSION_NUMBER="%s"\nCONFIG_VERSION_REPO="https://downloads.immortalwrt.org/releases/%s"\n' \
