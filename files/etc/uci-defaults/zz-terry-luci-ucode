@@ -1,0 +1,30 @@
+#!/bin/sh
+# Keep CGI available. Only take over the stock LuCI entry, never custom routes.
+entry=/usr/share/terry-luci/uhttpd.uc
+stock=/usr/share/ucode/luci/uhttpd.uc
+prefix=/cgi-bin/luci
+legacy=$prefix=/usr/lib/lua/luci/sgi/uhttpd.lua
+[ -f /usr/lib/uhttpd_ucode.so ] && [ -s "$stock" ] &&
+    [ -x /www/cgi-bin/luci ] && [ -s "$entry" ] || exit 0
+[ "$(uci -q get uhttpd.main)" = uhttpd ] || exit 0
+
+set -f
+for mapping in $(uci -q get uhttpd.main.lua_prefix); do
+    case "$mapping" in
+        "$legacy") ;;
+        "$prefix="*|"$prefix/"*) exit 0 ;;
+    esac
+done
+for mapping in $(uci -q get uhttpd.main.ucode_prefix); do
+    case "$mapping" in
+        "$prefix=$entry") exit 0 ;;
+        "$prefix=$stock") ;;
+        "$prefix="*|"$prefix/"*) exit 0 ;;
+    esac
+done
+
+# Compiling the wrapper also compiles the installed LuCI entry point.
+ucode -T "$entry" >/dev/null || exit 1
+uci -q del_list "uhttpd.main.lua_prefix=$legacy" || :
+uci -q del_list "uhttpd.main.ucode_prefix=$prefix=$stock" || :
+uci add_list "uhttpd.main.ucode_prefix=$prefix=$entry" && uci commit uhttpd

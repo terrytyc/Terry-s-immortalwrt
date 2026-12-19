@@ -63,10 +63,12 @@ done
 install -D -m 0644 "$project/files/etc/board.d/98-terry-network" files/etc/board.d/98-terry-network
 install -D -m 0644 "$project/files/lib/preinit/81-terry-network" files/lib/preinit/81-terry-network
 install -D -m 0644 "$project/files/etc/uci-defaults/98-terry-gpt" files/etc/uci-defaults/98-terry-gpt
+install -D -m 0644 "$project/files/etc/uci-defaults/zz-terry-luci-ucode" files/etc/uci-defaults/zz-terry-luci-ucode
 install -D -m 0644 "$project/files/etc/uci-defaults/zz-terry-network-defaults" files/etc/uci-defaults/zz-terry-network-defaults
 
 # Copy only the public controls and views, never the local PPPoE provisioning file.
 for path in etc/config/terry_performance usr/libexec/terry-net-shape \
+    usr/share/terry-luci/uhttpd.uc \
     usr/lib/lua/luci/terry_oaf_rates.lua usr/lib/lua/luci/terry_oaf_traffic.lua \
     usr/libexec/terry-oaf-rates usr/share/terry-oaf/rates.nft \
     usr/share/luci/menu.d/terry-onliner.json usr/share/rpcd/acl.d/terry-onliner.json \

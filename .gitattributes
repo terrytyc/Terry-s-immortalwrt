@@ -3,6 +3,7 @@
 *.sh text eol=lf
 *.py text eol=lf
 *.lua text eol=lf
+*.uc text eol=lf
 *.js text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf

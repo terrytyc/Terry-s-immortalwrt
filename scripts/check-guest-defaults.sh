@@ -357,6 +357,34 @@ performance_queues() (
 luci_request() {
     curl --noproxy '*' --silent --show-error --insecure --connect-timeout 3 --max-time 15 "$@"
 }
+luci_handler() {
+    local pid map=/cgi-bin/luci=/usr/share/terry-luci/uhttpd.uc
+    [ -x /www/cgi-bin/luci ] && [ -s /usr/share/ucode/luci/uhttpd.uc ] || return 1
+    [ "$(uci -q get uhttpd.main.ucode_prefix)" = "$map" ] || return 1
+    for pid in $(pidof uhttpd); do
+        grep -q '/uhttpd_ucode.so' "/proc/$pid/maps" &&
+            tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq "${map#*=}" && return 0
+    done
+    return 1
+}
+luci_parallel() (
+    # Exercise the ubus connection in several workers and check login isolation.
+    base=$1
+    jar=$2
+    pids=
+    for page in status/overview status/onliner services/oaf/dashboard services/oaf/users/list; do
+        (
+            code=$(luci_request -b "$jar" -o /dev/null -w '%{http_code}' "$base/admin/$page") &&
+                [ "$code" = 200 ]
+        ) &
+        pids="$pids $!"
+    done
+    failed=0
+    code=$(luci_request -o /dev/null -w '%{http_code}' "$base/admin/status/overview") || failed=1
+    [ "$code" = 403 ] || failed=1
+    for pid in $pids; do wait "$pid" || failed=1; done
+    exit "$failed"
+)
 luci_empty_login() {
     local overview url code jar=/tmp/terry-luci-cookies
     overview=http://127.0.0.1/cgi-bin/luci/admin/status/overview
@@ -377,7 +405,8 @@ luci_empty_login() {
     grep -Fq 'function renderWanTraffic(' /tmp/terry-oaf-view || return 1
     code=$(luci_request -b "$jar" -o /tmp/terry-oaf-view -w '%{http_code}' \
         "${url%/admin/status/overview}/admin/services/oaf/users/list") || return 1
-    [ "$code" = 200 ] && grep -Fq "toFixed(2) + ' MB/s'" /tmp/terry-oaf-view
+    [ "$code" = 200 ] && grep -Fq "toFixed(2) + ' MB/s'" /tmp/terry-oaf-view || return 1
+    luci_parallel "${url%/admin/status/overview}" "$jar"
 }
 # netifd, the firewall and dnsmasq start asynchronously after UCI defaults have run.
 printf '\nTERRY_CHECK service-startup\n'
@@ -485,6 +514,7 @@ check software-offload eq 'firewall.@defaults[0].flow_offloading' 0
 check hardware-offload eq 'firewall.@defaults[0].flow_offloading_hw' 0
 check firewall nft list table inet fw4
 check luci pidof uhttpd
+check luci-ucode-handler luci_handler
 check root-password-empty awk -F: '$1=="root" {found++; empty=($2=="")} END {exit !(found==1 && empty)}' /etc/shadow
 umask 077
 printf '\nTERRY_CHECK luci-empty-login\n'

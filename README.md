@@ -34,6 +34,16 @@ PassWall 默认保留 Shadowsocks 客户端，关闭 SmartDNS、HAProxy 和 Shad
 
 ## LuCI 页面
 
+LuCI 使用 `uhttpd-mod-ucode`。独立入口 `/usr/share/terry-luci/uhttpd.uc` 在服务启动时预编译官方入口，每个请求在自己的工作进程里初始化 LuCI，避免共享 ubus 连接导致并发卡住。固件验收检查模块加载、登录及并发访问。官方 CGI 和 Lua 应用兼容组件均保留。
+
+需要恢复 CGI 时，用 SSH 执行以下命令。只有管理页面会短暂断开。
+
+```sh
+uci del_list uhttpd.main.ucode_prefix='/cgi-bin/luci=/usr/share/terry-luci/uhttpd.uc'
+uci commit uhttpd
+/etc/init.d/uhttpd restart
+```
+
 - 「状态 → 在线设备」每 5 秒读取 `br-lan` 的 IPv4 邻居表，按 MAC 合并地址。页面在最近 5 分钟内观察到 `REACHABLE` 时显示「在线」，其余设备处于 `PROBE` 时显示「探测中」，否则显示「空闲」。没有有效邻居记录的设备在下次刷新列表时立即移除。状态历史仅保存在当前页面，重新打开后清空。页面不主动发包探测。
   名称优先使用 DHCP 静态绑定名称，缺少别名时使用租约主机名。列表显示观测到的 IP、绑定地址和剩余租约。永久绑定没有活动租约时也标明「永久」。地址不一致只作提示，页面没有写入权限。
 - 「服务 → 带宽监控」按同一套规则识别静态绑定名称，厂商表在后台加载。读取失败时仍可查看流量。
