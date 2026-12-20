@@ -8,7 +8,7 @@ const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/network/terry-performance.js'), 'utf8');
 const loadView = new Function('view', 'form', 'rpc', 'poll', 'uci', 'L', 'E', source);
 const legacy = { congestion: 'cubic', qdisc: 'fq_codel', shaper: 'off', upload: '110', download: '0' };
-const defaults = { ...legacy, tcp_wmem: '6', tcp_rmem: '16', wmem_default: 'max', rmem_default: 'max' };
+const defaults = { ...legacy, tcp_wmem: '32', tcp_rmem: '32', wmem_default: 'max', rmem_default: 'max' };
 const status = { available: 'reno cubic bbr', congestion: 'cubic', qdisc: 'fq_codel', state: 'off',
 	device: 'pppoe-wan', root: 'noqueue', shaper: 'off', upload: 0, download: 0 };
 
@@ -100,7 +100,7 @@ test('presets fill only the five fields, support editing, saving and resetting',
 	assert.match(text(root), /已保存方案 · 自定义/);
 });
 
-test('missing TCP limits default to 6/16 MiB and stay independent of presets', async () => {
+test('missing TCP limits default to 32 MiB each and stay independent of presets', async () => {
 	const { fields, values, saved, buttons, root, formNode, view } = await page(status, legacy);
 	assert.deepEqual(saved, legacy);
 	assert.deepEqual(values, defaults);
@@ -108,34 +108,35 @@ test('missing TCP limits default to 6/16 MiB and stay independent of presets', a
 	for (const key of [ 'tcp_wmem', 'tcp_rmem' ]) {
 		assert.equal(fields[key].tab, 'global');
 		assert.equal(fields[key].type, 'list');
-		assert.deepEqual(fields[key].choices, [ 'auto', '4', '6', '16', '32' ]);
-		assert.deepEqual(fields[key].labels, [ '跟随系统', '4 MiB', '6 MiB', '16 MiB', '32 MiB' ]);
+		assert.deepEqual(fields[key].choices, [ 'auto', '4', '6', '8', '12', '16', '24', '32', '48', '64' ]);
+		assert.deepEqual(fields[key].labels, [ '跟随系统', '4 MiB', '6 MiB', '8 MiB', '12 MiB',
+			'16 MiB', '24 MiB', '32 MiB', '48 MiB', '64 MiB' ]);
 	}
-	values.tcp_wmem = '4';
-	values.tcp_rmem = '32';
+	values.tcp_wmem = '48';
+	values.tcp_rmem = '64';
 	formNode.change();
 	assert.match(text(root), /待保存方案 · 日常均衡/);
 	for (const button of buttons) {
 		button.attrs.click();
-		assert.equal(values.tcp_wmem, '4');
-		assert.equal(values.tcp_rmem, '32');
+		assert.equal(values.tcp_wmem, '48');
+		assert.equal(values.tcp_rmem, '64');
 		assert.equal(button.attrs['aria-pressed'], 'true');
 	}
 	await view.handleSave();
-	assert.equal(saved.tcp_wmem, '4');
-	assert.equal(saved.tcp_rmem, '32');
+	assert.equal(saved.tcp_wmem, '48');
+	assert.equal(saved.tcp_rmem, '64');
 	assert.match(text(root), /已保存方案 · 代理与多人/);
 	values.tcp_wmem = 'auto';
 	await view.handleReset();
-	assert.equal(values.tcp_wmem, '4');
+	assert.equal(values.tcp_wmem, '48');
 	values.tcp_rmem = 'auto';
 	await view.handleSave();
-	assert.equal(saved.tcp_wmem, '4');
+	assert.equal(saved.tcp_wmem, '48');
 	assert.equal(saved.tcp_rmem, 'auto');
 });
 
 test('socket defaults load on older configurations and are independent of presets and TCP limits', async () => {
-	const previous = { ...legacy, tcp_wmem: '4', tcp_rmem: '32' };
+	const previous = { ...legacy, tcp_wmem: '6', tcp_rmem: '16' };
 	const { fields, values, saved, buttons, root, formNode, view } = await page(status, previous);
 	assert.deepEqual(saved, previous);
 	assert.deepEqual(values, { ...previous, wmem_default: 'max', rmem_default: 'max' });
@@ -156,8 +157,8 @@ test('socket defaults load on older configurations and are independent of preset
 		button.attrs.click();
 		assert.equal(values.wmem_default, '6144');
 		assert.equal(values.rmem_default, 'auto');
-		assert.equal(values.tcp_wmem, '4');
-		assert.equal(values.tcp_rmem, '32');
+		assert.equal(values.tcp_wmem, '6');
+		assert.equal(values.tcp_rmem, '16');
 	}
 	await view.handleSave();
 	assert.equal(saved.wmem_default, '6144');
@@ -206,12 +207,12 @@ test('explicit system limits survive loading, selecting a preset and saving', as
 test('live TCP buffer limits show kernel bytes as MiB without overwriting pending edits', async () => {
 	const { values, root, poll } = await page({ ...status, tcp_wmem: 4194304, tcp_rmem: 16777216 });
 	assert.match(text(root), /TCP 发送缓冲区上限 4 MiB TCP 接收缓冲区上限 16 MiB/);
-	values.tcp_rmem = '32';
+	values.tcp_rmem = '24';
 	await poll({ ...status, tcp_wmem: 6291456, tcp_rmem: 1572864 });
 	assert.match(text(root), /TCP 发送缓冲区上限 6 MiB TCP 接收缓冲区上限 1.5 MiB/);
 	await poll({ ...status, tcp_wmem: 0 });
 	assert.match(text(root), /TCP 发送缓冲区上限 — TCP 接收缓冲区上限 —/);
-	assert.equal(values.tcp_rmem, '32');
+	assert.equal(values.tcp_rmem, '24');
 });
 
 test('bandwidth is an integer and shaping requires at least one positive limit', async () => {

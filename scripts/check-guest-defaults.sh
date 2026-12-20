@@ -313,7 +313,7 @@ performance_defaults() {
         test -s /usr/share/rpcd/acl.d/luci-app-terry-performance.json &&
         test -s /www/luci-static/resources/view/network/terry-performance.js &&
         eq terry_performance.main.congestion cubic && eq terry_performance.main.qdisc fq_codel &&
-        eq terry_performance.main.tcp_wmem 6 && eq terry_performance.main.tcp_rmem 16 &&
+        eq terry_performance.main.tcp_wmem 32 && eq terry_performance.main.tcp_rmem 32 &&
         eq terry_performance.main.wmem_default max && eq terry_performance.main.rmem_default max &&
         eq terry_performance.main.shaper off && eq terry_performance.main.upload 110 &&
         eq terry_performance.main.download 0 || return 1
@@ -321,14 +321,14 @@ performance_defaults() {
     [ "$(jsonfilter -s "$status" -e '@.state')" = off ] &&
         [ "$(jsonfilter -s "$status" -e '@.congestion')" = cubic ] &&
         [ "$(jsonfilter -s "$status" -e '@.qdisc')" = fq_codel ] &&
-        [ "$(jsonfilter -s "$status" -e '@.tcp_wmem')" = 6291456 ] &&
-        [ "$(jsonfilter -s "$status" -e '@.tcp_rmem')" = 16777216 ] &&
+        [ "$(jsonfilter -s "$status" -e '@.tcp_wmem')" = 33554432 ] &&
+        [ "$(jsonfilter -s "$status" -e '@.tcp_rmem')" = 33554432 ] &&
         [ "$(jsonfilter -s "$status" -e '@.wmem_default')" = "$(sysctl -n net.core.wmem_max)" ] &&
         [ "$(jsonfilter -s "$status" -e '@.rmem_default')" = "$(sysctl -n net.core.rmem_max)" ] &&
         [ "$(sysctl -n net.core.wmem_default)" = "$(sysctl -n net.core.wmem_max)" ] &&
         [ "$(sysctl -n net.core.rmem_default)" = "$(sysctl -n net.core.rmem_max)" ] &&
-        [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem)" = 6291456 ] &&
-        [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem)" = 16777216 ] &&
+        [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem)" = 33554432 ] &&
+        [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem)" = 33554432 ] &&
         [ ! -e /sys/class/net/ifb-terry-net ] && [ ! -e /var/run/terry-net-shape.state ]
 }
 # Use a private UCI directory in the disposable guest. No changes to saved settings.
@@ -341,16 +341,16 @@ performance_buffers() (
     old_dw=$(sysctl -n net.core.wmem_default) || exit 1
     old_dr=$(sysctl -n net.core.rmem_default) || exit 1
     baseline=$(cat /var/run/terry-performance.buffers) || exit 1
-    sed -e "s/option tcp_wmem '6'/option tcp_wmem '4'/" \
-        -e "s/option tcp_rmem '16'/option tcp_rmem '32'/" \
+    sed -e "s/option tcp_wmem '32'/option tcp_wmem '8'/" \
+        -e "s/option tcp_rmem '32'/option tcp_rmem '48'/" \
         -e "s/option wmem_default 'max'/option wmem_default '6144'/" \
         -e "s/option rmem_default 'max'/option rmem_default '1024'/" \
         /etc/config/terry_performance > "$work/terry_performance" || exit 1
     UCI_CONFIG_DIR="$work" /usr/libexec/terry-net-performance apply || exit 1
     [ "$(sysctl -n net.core.wmem_default)" = 6291456 ] &&
         [ "$(sysctl -n net.core.rmem_default)" = 1048576 ] || exit 1
-    [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem)" = 4194304 ] &&
-        [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem)" = 33554432 ] || exit 1
+    [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem)" = 8388608 ] &&
+        [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem)" = 50331648 ] || exit 1
     /usr/libexec/terry-net-performance apply &&
         [ "$(sysctl -n net.ipv4.tcp_wmem)" = "$old_w" ] &&
         [ "$(sysctl -n net.ipv4.tcp_rmem)" = "$old_r" ] &&

@@ -16,7 +16,7 @@ const algorithms = { cubic: 'CUBIC', reno: 'Reno', bbr: 'BBR' };
 const queues = { fq_codel: 'FQ-CoDel', fq: 'FQ', codel: 'CoDel', sfq: 'SFQ', pfifo_fast: 'pfifo_fast' };
 const shapers = { off: '关闭', cake: 'CAKE', htb: 'HTB', tbf: 'TBF' };
 const daily = { congestion: 'cubic', qdisc: 'fq_codel', shaper: 'off', upload: '110', download: '0' };
-const defaults = { ...daily, tcp_wmem: '6', tcp_rmem: '16', wmem_default: 'max', rmem_default: 'max' };
+const defaults = { ...daily, tcp_wmem: '32', tcp_rmem: '32', wmem_default: 'max', rmem_default: 'max' };
 const presetKeys = Object.keys(daily);
 const proxy = { ...daily, congestion: 'bbr', qdisc: 'fq' };
 const presets = [
@@ -105,7 +105,7 @@ return view.extend({
 			[ 'tcp_rmem', 'TCP 接收缓冲区上限', '收发上限按每条连接计算，内核按需分配内存。要限制带宽，请使用「WAN 整形」。' ]
 		]) {
 			const option = choices('global', key, title, help, { auto: '跟随系统' });
-			for (const size of [ 4, 6, 16, 32 ])
+			for (const size of [ 4, 6, 8, 12, 16, 24, 32, 48, 64 ])
 				option.value(String(size), size + ' MiB');
 		}
 		for (const [ key, title, help ] of [

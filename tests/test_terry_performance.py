@@ -79,10 +79,10 @@ class Performance(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["sh", "-e"], input=(FUNCTIONS + MOCKS + script).encode(), cwd=tmp, check=True)
 
-    def test_firmware_and_missing_options_default_to_6_and_16_mib(self):
+    def test_firmware_and_missing_tcp_limits_default_to_32_mib_both_ways(self):
         config = (OVERLAY / "etc/config/terry_performance").read_text(encoding="utf-8")
         self.assertEqual(dict(re.findall(r"option (tcp_[wr]mem) '([^']+)'", config)),
-                         {"tcp_wmem": "6", "tcp_rmem": "16"})
+                         {"tcp_wmem": "32", "tcp_rmem": "32"})
         self.exercise("""
 echo '4096 131072 8388608' > tcp_rmem
 apply_settings
@@ -93,8 +93,10 @@ grep -Fxq state=off result
 grep -Fxq root=noqueue result
 grep -Fxq congestion=cubic result
 grep -Fxq qdisc=fq_codel result
-grep -Fxq tcp_wmem=6291456 result
-grep -Fxq tcp_rmem=16777216 result
+grep -Fxq tcp_wmem=33554432 result
+grep -Fxq tcp_rmem=33554432 result
+[ "$(read_buffer tcp_wmem)" = '4096 16384 33554432' ]
+[ "$(read_buffer tcp_rmem)" = '4096 131072 33554432' ]
 request_send=auto request_receive=auto
 apply_settings
 [ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
@@ -108,6 +110,7 @@ apply_settings
                          {"wmem_default": "max", "rmem_default": "max"})
         self.exercise("""
 unset request_default_send request_default_receive
+request_send=6 request_receive=16
 echo '4096 16384 6291456' > tcp_wmem
 echo '4194304:6291456 8388608:16777216' > "$buffer_file"
 apply_settings
@@ -252,14 +255,14 @@ request_default_receive=2048
 apply_settings
 saved=$(cat "$buffer_file")
 requested_cc=bbr requested_q=fq requested_shape=cake
-request_send=4 request_receive=32 request_default_send=max request_default_receive=4096
+request_send=48 request_receive=64 request_default_send=max request_default_receive=4096
 for failure in kernel shaper; do
     reject_buffer='' reject_shape=''
     case "$failure" in kernel) reject_buffer=rmem_default ;; shaper) reject_shape=cake ;; esac
     if apply_settings; then exit 1; fi
     [ "$current_cc/$current_q/$managed" = cubic/fq_codel/ ]
-    [ "$(read_buffer tcp_wmem)" = '4096 16384 6291456' ]
-    [ "$(read_buffer tcp_rmem)" = '4096 131072 16777216' ]
+    [ "$(read_buffer tcp_wmem)" = '4096 16384 33554432' ]
+    [ "$(read_buffer tcp_rmem)" = '4096 131072 33554432' ]
     [ "$(cat wmem_default)" = 212992 ]
     [ "$(cat rmem_default)" = 2097152 ]
     [ "$(cat "$buffer_file")" = "$saved" ]
@@ -268,6 +271,8 @@ for failure in kernel shaper; do
 done
 reject_shape=''
 apply_settings
+[ "$(read_buffer tcp_wmem)" = '4096 16384 50331648' ]
+[ "$(read_buffer tcp_rmem)" = '4096 131072 67108864' ]
 [ "$(cat wmem_default)" = 7340032 ]
 [ "$(cat rmem_default)" = 4194304 ]
 [ "$managed" = 'pppoe-wan cake 110 0' ]
@@ -277,21 +282,31 @@ apply_settings
     def test_buffers_preserve_minimum_initial_and_restore_each_direction(self):
         self.exercise("""
 requested_cc=bbr requested_q=fq requested_shape=cake
-for request_send in 4 6 16 32; do
-    for request_receive in 32 16 6 4; do
-        apply_settings
-        [ "$(read_buffer tcp_wmem)" = "4096 16384 $((request_send * 1048576))" ]
-        [ "$(read_buffer tcp_rmem)" = "4096 131072 $((request_receive * 1048576))" ]
-        [ "$managed" = 'pppoe-wan cake 110 0' ]
-        before=$writes
-        apply_settings
-        [ "$writes" = "$before" ]
-        report_status > result
-        grep -Fxq state=active result
-        grep -Fxq tcp_wmem=$((request_send * 1048576)) result
-        grep -Fxq tcp_rmem=$((request_receive * 1048576)) result
+check_pair() {
+    request_send=$1 request_receive=$2
+    apply_settings
+    [ "$(read_buffer tcp_wmem)" = "4096 16384 $((request_send * 1048576))" ]
+    [ "$(read_buffer tcp_rmem)" = "4096 131072 $((request_receive * 1048576))" ]
+    [ "$managed" = 'pppoe-wan cake 110 0' ]
+    before=$writes
+    apply_settings
+    [ "$writes" = "$before" ]
+    report_status > result
+    grep -Fxq state=active result
+    grep -Fxq tcp_wmem=$((request_send * 1048576)) result
+    grep -Fxq tcp_rmem=$((request_receive * 1048576)) result
+}
+for send_size in 4 6 16 32; do
+    for receive_size in 32 16 6 4; do
+        check_pair "$send_size" "$receive_size"
     done
 done
+check_pair 8 64
+check_pair 12 48
+check_pair 24 12
+check_pair 48 8
+check_pair 64 24
+check_pair 32 4
 request_send=auto device=''
 apply_settings
 [ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
@@ -329,7 +344,7 @@ apply_settings
     def test_buffer_validation_and_rollback(self):
         self.exercise("""
 requested_cc=bbr requested_q=fq requested_shape=cake
-for invalid in 0 1 04 8 64 6.0 32m '4;echo' '4 6'; do
+for invalid in 0 1 04 7 10 20 40 63 65 128 max 6.0 32m '4;echo' '4 6'; do
     request_send=$invalid request_receive=auto
     if apply_settings; then exit 1; fi
     request_send=auto request_receive=$invalid

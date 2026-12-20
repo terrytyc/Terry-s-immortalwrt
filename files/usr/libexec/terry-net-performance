@@ -28,8 +28,8 @@ load_settings() {
 	[ "$kind" = settings ] || return 1
 	config_get cc main congestion
 	config_get queue main qdisc
-	config_get send main tcp_wmem 6
-	config_get receive main tcp_rmem 16
+	config_get send main tcp_wmem 32
+	config_get receive main tcp_rmem 32
 	config_get default_send main wmem_default max
 	config_get default_receive main rmem_default max
 	config_get mode main shaper
@@ -37,8 +37,9 @@ load_settings() {
 	config_get down main download 0
 	case "$cc" in cubic|reno|bbr) ;; *) return 1 ;; esac
 	case "$queue" in fq_codel|fq|codel|sfq|pfifo_fast) ;; *) return 1 ;; esac
-	case "$send" in auto|4|6|16|32) ;; *) return 1 ;; esac
-	case "$receive" in auto|4|6|16|32) ;; *) return 1 ;; esac
+	for size in "$send" "$receive"; do
+		case "$size" in auto|4|6|8|12|16|24|32|48|64) ;; *) return 1 ;; esac
+	done
 	for size in "$default_send" "$default_receive"; do
 		case "$size" in auto|1024|2048|4096|6144|max) ;; *) return 1 ;; esac
 	done
