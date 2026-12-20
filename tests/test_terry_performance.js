@@ -8,7 +8,7 @@ const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/network/terry-performance.js'), 'utf8');
 const loadView = new Function('view', 'form', 'rpc', 'poll', 'uci', 'L', 'E', source);
 const legacy = { congestion: 'cubic', qdisc: 'fq_codel', shaper: 'off', upload: '110', download: '0' };
-const defaults = { ...legacy, tcp_wmem: '6', tcp_rmem: '16', wmem_default: 'auto', rmem_default: '2048' };
+const defaults = { ...legacy, tcp_wmem: '6', tcp_rmem: '16', wmem_default: 'max', rmem_default: 'max' };
 const status = { available: 'reno cubic bbr', congestion: 'cubic', qdisc: 'fq_codel', state: 'off',
 	device: 'pppoe-wan', root: 'noqueue', shaper: 'off', upload: 0, download: 0 };
 
@@ -138,28 +138,29 @@ test('socket defaults load on older configurations and are independent of preset
 	const previous = { ...legacy, tcp_wmem: '4', tcp_rmem: '32' };
 	const { fields, values, saved, buttons, root, formNode, view } = await page(status, previous);
 	assert.deepEqual(saved, previous);
-	assert.deepEqual(values, { ...previous, wmem_default: 'auto', rmem_default: '2048' });
+	assert.deepEqual(values, { ...previous, wmem_default: 'max', rmem_default: 'max' });
 	assert.match(text(root), /已保存方案 · 日常均衡/);
 	for (const [key, title] of [['wmem_default', '系统默认发送缓冲区'], ['rmem_default', '系统默认接收缓冲区']]) {
 		assert.equal(fields[key].tab, 'global');
 		assert.equal(fields[key].title, title);
 		assert.equal(fields[key].type, 'list');
-		assert.deepEqual(fields[key].choices, [ 'auto', '256', '512', '1024', '2048', '4096' ]);
-		assert.deepEqual(fields[key].labels, [ '跟随系统', '256 KiB', '512 KiB', '1 MiB', '2 MiB', '4 MiB' ]);
+		assert.equal(fields[key].rmempty, false);
+		assert.deepEqual(fields[key].choices, [ 'auto', '1024', '2048', '4096', '6144', 'max' ]);
+		assert.deepEqual(fields[key].labels, [ '系统默认', '1 MiB', '2 MiB', '4 MiB', '6 MiB', '最大' ]);
 	}
-	values.wmem_default = '512';
+	values.wmem_default = '6144';
 	values.rmem_default = 'auto';
 	formNode.change();
 	assert.match(text(root), /待保存方案 · 日常均衡/);
 	for (const button of buttons) {
 		button.attrs.click();
-		assert.equal(values.wmem_default, '512');
+		assert.equal(values.wmem_default, '6144');
 		assert.equal(values.rmem_default, 'auto');
 		assert.equal(values.tcp_wmem, '4');
 		assert.equal(values.tcp_rmem, '32');
 	}
 	await view.handleSave();
-	assert.equal(saved.wmem_default, '512');
+	assert.equal(saved.wmem_default, '6144');
 	assert.equal(saved.rmem_default, 'auto');
 	values.wmem_default = 'auto';
 	values.rmem_default = '4096';
@@ -168,6 +169,12 @@ test('socket defaults load on older configurations and are independent of preset
 	const refreshed = await page(status, saved);
 	assert.deepEqual(refreshed.values, saved);
 	assert.match(text(refreshed.root), /已保存方案 · 代理与多人/);
+	refreshed.values.wmem_default = 'auto';
+	refreshed.values.rmem_default = 'max';
+	await refreshed.view.handleSave();
+	const reloaded = await page(status, refreshed.saved);
+	assert.equal(reloaded.values.wmem_default, 'auto');
+	assert.equal(reloaded.values.rmem_default, 'max');
 });
 
 test('live socket defaults use kernel bytes and preserve unsaved values during polling', async () => {
@@ -176,9 +183,9 @@ test('live socket defaults use kernel bytes and preserve unsaved values during p
 	assert.match(text(root), /系统默认接收缓冲区 2 MiB/);
 	values.wmem_default = '1024';
 	values.rmem_default = 'auto';
-	await poll({ ...status, wmem_default: 4194304, rmem_default: 262144 });
-	assert.match(text(root), /系统默认发送缓冲区 4 MiB/);
-	assert.match(text(root), /系统默认接收缓冲区 256 KiB/);
+	await poll({ ...status, wmem_default: 7340032, rmem_default: 8388608 });
+	assert.match(text(root), /系统默认发送缓冲区 7 MiB/);
+	assert.match(text(root), /系统默认接收缓冲区 8 MiB/);
 	await poll({ ...status, wmem_default: 0 });
 	assert.match(text(root), /系统默认发送缓冲区 —/);
 	assert.match(text(root), /系统默认接收缓冲区 —/);

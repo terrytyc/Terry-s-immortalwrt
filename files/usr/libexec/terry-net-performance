@@ -30,8 +30,8 @@ load_settings() {
 	config_get queue main qdisc
 	config_get send main tcp_wmem 6
 	config_get receive main tcp_rmem 16
-	config_get default_send main wmem_default auto
-	config_get default_receive main rmem_default 2048
+	config_get default_send main wmem_default max
+	config_get default_receive main rmem_default max
 	config_get mode main shaper
 	config_get up main upload 110
 	config_get down main download 0
@@ -40,7 +40,7 @@ load_settings() {
 	case "$send" in auto|4|6|16|32) ;; *) return 1 ;; esac
 	case "$receive" in auto|4|6|16|32) ;; *) return 1 ;; esac
 	for size in "$default_send" "$default_receive"; do
-		case "$size" in auto|256|512|1024|2048|4096) ;; *) return 1 ;; esac
+		case "$size" in auto|1024|2048|4096|6144|max) ;; *) return 1 ;; esac
 	done
 	case "$mode" in off|cake|htb|tbf) ;; *) return 1 ;; esac
 	valid_rate "$up" && valid_rate "$down" || return 1
@@ -69,7 +69,7 @@ EOF
 	[ -z "$extra" ] && printf '%s %s %s\n' "$minimum" "$initial" "$limit"
 }
 
-read_default() {
+read_core() {
 	local value
 	value=$(sysctl -n "net.core.$1") || return 1
 	case "$value" in ''|*[!0-9]*) return 1 ;; esac
@@ -90,6 +90,17 @@ plan_size() {
 	else
 		planned=$((choice * unit))
 		remember="$baseline:$planned"
+	fi
+}
+
+# The kernel publishes each socket limit in bytes, not necessarily whole KiB.
+plan_socket() {
+	local limit
+	if [ "$2" = max ]; then
+		limit=$(read_core "$4") && [ "$limit" -gt 0 ] || return 1
+		plan_size "$1" "$limit" "$3" 1
+	else
+		plan_size "$1" "$2" "$3" 1024
 	fi
 }
 
@@ -126,7 +137,7 @@ apply_settings() {
 	dev=$(wan_device)
 	old_cc=$(sysctl -n "$cc_key") && old_queue=$(sysctl -n "$queue_key") &&
 		old_w=$(read_buffer tcp_wmem) && old_r=$(read_buffer tcp_rmem) &&
-		old_dw=$(read_default wmem_default) && old_dr=$(read_default rmem_default) || {
+		old_dw=$(read_core wmem_default) && old_dr=$(read_core rmem_default) || {
 		failed '无法读取当前内核参数。'; return 1
 	}
 	if [ -f "$buffer_file" ]; then
@@ -144,9 +155,9 @@ apply_settings() {
 	new_w=$planned next_w=$remember
 	plan_buffer "$old_r" "$receive" "$prev_r" || { failed '接收上限低于系统初始值。'; return 1; }
 	new_r=$planned next_r=$remember
-	plan_size "$old_dw" "$default_send" "$prev_dw" 1024 || { failed '默认发送缓冲区恢复值无效。'; return 1; }
+	plan_socket "$old_dw" "$default_send" "$prev_dw" wmem_max || { failed '无法确定默认发送缓冲区，请检查系统上限和恢复值。'; return 1; }
 	new_dw=$planned next_dw=$remember
-	plan_size "$old_dr" "$default_receive" "$prev_dr" 1024 || { failed '默认接收缓冲区恢复值无效。'; return 1; }
+	plan_socket "$old_dr" "$default_receive" "$prev_dr" rmem_max || { failed '无法确定默认接收缓冲区，请检查系统上限和恢复值。'; return 1; }
 	new_dr=$planned next_dr=$remember
 	old_shape=$(shape_status) || old_shape=
 	if ! set_default "$cc_key" "$cc" || ! set_default "$queue_key" "$queue"; then
@@ -189,12 +200,12 @@ EOF
 }
 
 report_status() {
-	local dev root current applied_dev applied_mode applied_up applied_down state error wmem rmem dw dr
+	local dev root current applied_dev applied_mode applied_up applied_down state error wmem rmem dw dr planned remember
 	. /usr/share/libubox/jshn.sh
 	wmem=$(read_buffer tcp_wmem) || wmem=
 	rmem=$(read_buffer tcp_rmem) || rmem=
-	dw=$(read_default wmem_default) || dw=
-	dr=$(read_default rmem_default) || dr=
+	dw=$(read_core wmem_default) || dw=
+	dr=$(read_core rmem_default) || dr=
 	dev=$(wan_device)
 	if [ -n "$dev" ]; then
 		root=$(tc qdisc show dev "$dev" 2>/dev/null | awk '$1=="qdisc" && $4=="root" { print $2; exit }')
@@ -217,8 +228,8 @@ EOF
 		error='TCP 缓冲区实际上限与设置不一致，请检查其他系统配置或重新应用。'
 	elif [ -z "$dw" ] || [ -z "$dr" ]; then
 		error='无法读取系统默认缓冲区。'
-	elif { [ "$default_send" != auto ] && [ "$dw" != "$((default_send * 1024))" ]; } ||
-	     { [ "$default_receive" != auto ] && [ "$dr" != "$((default_receive * 1024))" ]; }; then
+	elif ! plan_socket "$dw" "$default_send" - wmem_max || [ "$dw" != "$planned" ] ||
+	     ! plan_socket "$dr" "$default_receive" - rmem_max || [ "$dr" != "$planned" ]; then
 		error='系统默认缓冲区与设置不一致，请检查其他系统配置或重新应用。'
 	elif [ "$mode" != off ]; then
 		if [ -z "$dev" ]; then

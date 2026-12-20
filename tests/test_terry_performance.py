@@ -20,6 +20,8 @@ printf '4096\t16384\t4194304\n' > tcp_wmem
 printf '4096\t131072\t16777216\n' > tcp_rmem
 echo 212992 > wmem_default
 echo 212992 > rmem_default
+echo 7340032 > wmem_max
+echo 8388608 > rmem_max
 request_default_send=auto request_default_receive=auto
 current_cc=cubic current_q=fq_codel available="reno cubic bbr"
 requested_cc=cubic requested_q=fq_codel requested_shape=off upload=110 download=0
@@ -42,7 +44,7 @@ sysctl() {
         "-n $cc_key") echo "$current_cc" ;;
         "-n $queue_key") echo "$current_q" ;;
         "-n net.ipv4.tcp_available_congestion_control") echo "$available" ;;
-        "-n net.ipv4.tcp_wmem"|"-n net.ipv4.tcp_rmem"|"-n net.core.wmem_default"|"-n net.core.rmem_default")
+        "-n net.ipv4.tcp_wmem"|"-n net.ipv4.tcp_rmem"|"-n net.core.wmem_default"|"-n net.core.rmem_default"|"-n net.core.wmem_max"|"-n net.core.rmem_max")
             [ "$reject_read" != "${2##*.}" ] || return 1
             cat "${2##*.}" ;;
         "-qw $cc_key="*) current_cc=${2#*=}; writes=$((writes+1));;
@@ -103,35 +105,82 @@ apply_settings
     def test_socket_defaults_and_migration_of_live_two_field_state(self):
         config = (OVERLAY / "etc/config/terry_performance").read_text(encoding="utf-8")
         self.assertEqual(dict(re.findall(r"option ([wr]mem_default) '([^']+)'", config)),
-                         {"wmem_default": "auto", "rmem_default": "2048"})
+                         {"wmem_default": "max", "rmem_default": "max"})
         self.exercise("""
 unset request_default_send request_default_receive
 echo '4096 16384 6291456' > tcp_wmem
 echo '4194304:6291456 8388608:16777216' > "$buffer_file"
 apply_settings
 apply_settings
-[ "$writes" = 1 ]
-[ "$(cat "$buffer_file")" = '4194304:6291456 8388608:16777216 - 212992:2097152' ]
+[ "$writes" = 2 ]
+[ "$(cat "$buffer_file")" = '4194304:6291456 8388608:16777216 212992:7340032 212992:8388608' ]
 report_status > result
 grep -Fxq state=off result
-grep -Fxq wmem_default=212992 result
-grep -Fxq rmem_default=2097152 result
+grep -Fxq wmem_default=7340032 result
+grep -Fxq rmem_default=8388608 result
 request_send=auto request_receive=auto
 apply_settings
 [ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
 [ "$(read_buffer tcp_rmem)" = '4096 131072 8388608' ]
-[ "$(cat "$buffer_file")" = '- - - 212992:2097152' ]
+[ "$(cat "$buffer_file")" = '- - 212992:7340032 212992:8388608' ]
+request_default_send=auto
+apply_settings
+[ "$(cat wmem_default)" = 212992 ]
+[ "$(cat "$buffer_file")" = '- - - 212992:8388608' ]
 request_default_receive=auto
 apply_settings
 [ "$(cat rmem_default)" = 212992 ]
 [ ! -e "$buffer_file" ]
 """)
 
+    def test_socket_max_tracks_live_byte_limits_and_restores_original_values(self):
+        self.exercise("""
+request_send=auto request_receive=auto
+echo 180224 > wmem_default
+request_default_send=max request_default_receive=2048
+apply_settings
+[ "$(cat wmem_default)/$(cat rmem_default)" = 7340032/2097152 ]
+echo 3500000 > wmem_max
+before=$writes
+report_status > result
+grep -Fxq state=error result
+[ "$writes" = "$before" ]
+apply_settings
+[ "$(cat wmem_default)/$(cat rmem_default)" = 3500000/2097152 ]
+request_default_send=1024 request_default_receive=max
+apply_settings
+[ "$(cat wmem_default)/$(cat rmem_default)" = 1048576/8388608 ]
+echo 7100000 > rmem_max
+report_status > result
+grep -Fxq state=error result
+request_default_send=max
+apply_settings
+report_status > result
+grep -Fxq state=off result
+grep -Fxq wmem_default=3500000 result
+grep -Fxq rmem_default=7100000 result
+request_default_send=auto request_default_receive=auto
+apply_settings
+[ "$(cat wmem_default)/$(cat rmem_default)" = 180224/212992 ]
+[ ! -e "$buffer_file" ]
+""")
+
+    def test_unreadable_socket_max_fails_before_any_writes(self):
+        self.exercise("""
+requested_cc=bbr requested_q=fq requested_shape=cake
+request_default_send=max request_default_receive=max
+for reject_read in wmem_max rmem_max; do
+    if apply_settings; then exit 1; fi
+    [ "$writes/$calls" = 0/0 ]
+    [ ! -e "$buffer_file" ]
+done
+""")
+
     def test_socket_choices_are_kib_and_each_direction_restores_independently(self):
         self.exercise("""
 request_send=auto request_receive=auto
 echo 163840 > wmem_default
-for size in 256 512 1024 2048 4096; do
+for size in 1024 2048 4096 6144; do
     request_default_send=$size request_default_receive=$size
     apply_settings
     [ "$(cat wmem_default)" = "$((size * 1024))" ]
@@ -146,7 +195,7 @@ done
 request_default_send=auto
 apply_settings
 [ "$(cat wmem_default)" = 163840 ]
-[ "$(cat rmem_default)" = 4194304 ]
+[ "$(cat rmem_default)" = 6291456 ]
 request_default_receive=auto
 apply_settings
 [ "$(cat rmem_default)" = 212992 ]
@@ -158,7 +207,7 @@ apply_settings
     def test_socket_status_is_read_only_and_auto_respects_external_changes(self):
         self.exercise("""
 request_send=auto request_receive=auto
-request_default_send=512 request_default_receive=2048
+request_default_send=1024 request_default_receive=2048
 apply_settings
 saved=$(cat "$buffer_file")
 echo 350000 > wmem_default
@@ -185,7 +234,7 @@ grep -Fxq state=off result
     def test_socket_validation_rejects_bad_values_before_any_write(self):
         self.exercise("""
 requested_cc=bbr requested_q=fq requested_shape=cake
-for invalid in 0 1 2 0256 768 8192 2.0 2048KiB '256 512' '2048;echo'; do
+for invalid in 0 1 2 0256 256 512 768 8192 2.0 2048KiB '1024 2048' '2048;echo'; do
     request_default_send=$invalid request_default_receive=auto
     if apply_settings; then exit 1; fi
     request_default_send=auto request_default_receive=$invalid
@@ -203,7 +252,7 @@ request_default_receive=2048
 apply_settings
 saved=$(cat "$buffer_file")
 requested_cc=bbr requested_q=fq requested_shape=cake
-request_send=4 request_receive=32 request_default_send=512 request_default_receive=4096
+request_send=4 request_receive=32 request_default_send=max request_default_receive=4096
 for failure in kernel shaper; do
     reject_buffer='' reject_shape=''
     case "$failure" in kernel) reject_buffer=rmem_default ;; shaper) reject_shape=cake ;; esac
@@ -219,7 +268,7 @@ for failure in kernel shaper; do
 done
 reject_shape=''
 apply_settings
-[ "$(cat wmem_default)" = 524288 ]
+[ "$(cat wmem_default)" = 7340032 ]
 [ "$(cat rmem_default)" = 4194304 ]
 [ "$managed" = 'pppoe-wan cake 110 0' ]
 [ ! -e "$error_file" ]

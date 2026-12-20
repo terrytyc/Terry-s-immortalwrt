@@ -16,7 +16,7 @@ const algorithms = { cubic: 'CUBIC', reno: 'Reno', bbr: 'BBR' };
 const queues = { fq_codel: 'FQ-CoDel', fq: 'FQ', codel: 'CoDel', sfq: 'SFQ', pfifo_fast: 'pfifo_fast' };
 const shapers = { off: '关闭', cake: 'CAKE', htb: 'HTB', tbf: 'TBF' };
 const daily = { congestion: 'cubic', qdisc: 'fq_codel', shaper: 'off', upload: '110', download: '0' };
-const defaults = { ...daily, tcp_wmem: '6', tcp_rmem: '16', wmem_default: 'auto', rmem_default: '2048' };
+const defaults = { ...daily, tcp_wmem: '6', tcp_rmem: '16', wmem_default: 'max', rmem_default: 'max' };
 const presetKeys = Object.keys(daily);
 const proxy = { ...daily, congestion: 'bbr', qdisc: 'fq' };
 const presets = [
@@ -109,12 +109,13 @@ return view.extend({
 				option.value(String(size), size + ' MiB');
 		}
 		for (const [ key, title, help ] of [
-			[ 'wmem_default', '系统默认发送缓冲区', '用于新建的套接字（包括 UDP）。应用可自行指定缓冲区，已建立的连接保持原值。' ],
-			[ 'rmem_default', '系统默认接收缓冲区', '适当增大可减少 UDP 突发流量造成的丢包。选择「跟随系统」可恢复该方向的系统值。' ]
+			[ 'wmem_default', '系统默认发送缓冲区', '「最大」按应用时的系统发送上限设置。持续拥堵时，较大的发送缓冲区可能增加排队延迟。' ],
+			[ 'rmem_default', '系统默认接收缓冲区', '「最大」按应用时的系统接收上限设置，可容纳更多突发数据。两项均影响使用系统默认值的新套接字，已有连接保持原值。' ]
 		]) {
-			const option = choices('global', key, title, help, { auto: '跟随系统' });
-			for (const kib of [ 256, 512, 1024, 2048, 4096 ])
-				option.value(String(kib), kib < 1024 ? kib + ' KiB' : (kib / 1024) + ' MiB');
+			const option = choices('global', key, title, help, { auto: '系统默认' });
+			for (const mib of [ 1, 2, 4, 6 ])
+				option.value(String(mib * 1024), mib + ' MiB');
+			option.value('max', '最大');
 		}
 		choices('wan', 'shaper', '整形方式',
 			'未拨号时自动等待 WAN 上线。请勿与 SQM 同时接管同一接口。关闭时保留下面的速率设置。', shapers);
