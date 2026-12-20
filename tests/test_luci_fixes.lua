@@ -2,6 +2,10 @@
 local helper = assert(loadfile("files/usr/libexec/terry-luci-fixes"))
 local base = "/usr/lib/lua/luci/"
 local bot = "/usr/share/ucode/luci/controller/pushbot.uc"
+local dispatch = "/usr/share/ucode/luci/dispatcher.uc"
+local stock = "import { connect } from 'ubus';\n\nlet ubus = connect();\nlet uci = cursor();\n" ..
+	"dispatch = function(_http, path) {\n\thttp = _http;\n\n\tlet version = determine_version();\n};\n"
+local patched = stock:gsub("let ubus = connect%(%);", "let ubus;"):gsub("http = _http;", "http = _http;\n\tubus ??= connect();")
 local d, u = base.."controller/oaf_dashboard.lua", base.."controller/oaf_user.lua"
 local view, list = base.."view/oaf/dashboard.htm", base.."view/oaf/user_status.htm"
 local manager = "/usr/libexec/package-manager-call"
@@ -48,7 +52,7 @@ local fixed = {
 }
 
 local function sandbox()
-	local files = {[bot]=fixed[bot], [plan]="plan", [tools]="hosts",
+	local files = {[bot]=fixed[bot], [plan]="plan", [tools]="hosts", [dispatch]=patched,
 		["/proc/sys/kernel/random/uuid"]=id.."\n",
 		[base.."terry_oaf_rates.lua"]="rates", [base.."terry_oaf_traffic.lua"]="history"}
 	local rules = {["pushbot.uc"]={bad="bad", good="good", guard="validate_bark() {"}}
@@ -61,6 +65,10 @@ local function sandbox()
 		rules[path:match("[^/]+$")] = {hashes={[old]=new}, optional={}, edits={{original, fixed[path]}}}
 	end
 	local environment = {io=io_mock, os={exit=function(n) error("exit "..n, 0) end}}
+	function environment.os.execute(cmd)
+		assert(cmd == "/usr/bin/ucode -cmodule -o /dev/null "..dispatch..".terry-new."..id)
+		return fs.compile_error and 1 or 0
+	end
 	local writes = 0
 	local function reader(s)
 		return {read=function() return s end, close=function() return true end}
@@ -123,7 +131,7 @@ local function sandbox()
 		return {parse=function() return rules end}
 	end
 	function environment.dofile(path)
-		assert(path == "/usr/share/terry-oaf/wan-axis.lua")
+		assert(path == "/usr/share/terry-oaf/wan-axis.lua" or path == "/usr/share/terry-luci/dispatcher.lua")
 		return setfenv(assert(loadfile("files"..path)), environment)()
 	end
 	function environment.print(line) outputs[#outputs+1] = line end
@@ -284,4 +292,26 @@ end
 run()
 assert(files[manager] == "source5" and files[acl] == "source6" and fs.modes[manager] == 644)
 assert(files[packages] == "source7" and files[display] == fixed[display])
-print("PASS: LuCI repair checks, four packages, interrupted upgrades, concurrent changes and rollback")
+-- Reinstallation, syntax failure, interrupted repair and a future native fix.
+files, run, fs = sandbox()
+for path, text in pairs(fixed) do files[path] = text end
+files[dispatch], fs.modes[dispatch] = stock, 755
+assert(run("--check", 1) == 0 and files[dispatch] == stock)
+fs.compile_error = true
+local _, errors = run()
+assert(errors:find("failed compilation", 1, true) and files[dispatch] == stock)
+fs.compile_error = false
+files[dispatch..".terry-before"..suffix] = stock
+assert(run() == 2 and files[dispatch] == patched and fs.modes[dispatch] == 755)
+assert(not files[dispatch..".terry-before"..suffix] and run() == 2 and run("--check") == 2)
+local native = patched:gsub("http = _http;\n\tubus %?%?= connect%(%);", "ubus ??= connect();\n\thttp = _http;")
+files[dispatch] = native
+assert(run() == 2 and run("--check") == 2 and files[dispatch] == native)
+for _, unknown in ipairs({stock..stock, "/*\n"..stock.."*/", stock:gsub("http = _http;", "unknown();"),
+	stock .. "\nubus ??= connect();", (stock:gsub("let ubus =", "const ubus ="))}) do
+	files[dispatch] = unknown
+	assert(run("--check", 1) == 2 and run() == 2 and files[dispatch] == unknown)
+end
+files[bot] = broken
+assert(run() == 3 and files[bot] == fixed[bot])
+print("PASS: LuCI repair checks, dispatcher, interrupted upgrades, concurrent changes and rollback")

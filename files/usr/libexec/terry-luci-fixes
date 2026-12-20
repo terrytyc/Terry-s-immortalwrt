@@ -19,6 +19,7 @@ local manifest = "/usr/share/terry-oaf/luci-fixes.json"
 local rules = assert(require("luci.jsonc").parse(read(manifest)))
 local manager = "/usr/libexec/package-manager-call"
 local dashboard = "/usr/lib/lua/luci/view/oaf/dashboard.htm"
+local dispatcher = "/usr/share/ucode/luci/dispatcher.uc"
 local lock, suffix
 if not check then
 	-- lockf is released even on SIGKILL. The plan is never modified here.
@@ -79,11 +80,15 @@ local function bark(path, spec, text)
 	return replace(text, spec.bad, spec.good)
 end
 
-local function wan_axis(_, _, text)
-	local fit = dofile("/usr/share/terry-oaf/wan-axis.lua")
+local filters = {
+	[dashboard] = "/usr/share/terry-oaf/wan-axis.lua",
+	[dispatcher] = "/usr/share/terry-luci/dispatcher.lua"
+}
+local function filtered(path, _, text)
+	local fit = dofile(filters[path])
 	local fitted = assert(fit(text))
 	if fitted == text then return end
-	assert(fit(fitted) == fitted, "WAN layout did not validate")
+	assert(fit(fitted) == fitted, "non-idempotent repair for " .. path)
 	return fitted
 end
 
@@ -97,8 +102,13 @@ local function stage(file)
 	assert(fs.chmod(file.tmp, file.mode))
 	if file.expected then
 		assert(hash(file.tmp) == file.expected, "unexpected patched hash")
-	elseif file.path == dashboard then
-		assert(read(file.tmp) == file.text, "WAN layout changed during staging")
+	elseif filters[file.path] then
+		assert(read(file.tmp) == file.text, "filtered file changed during staging")
+		if file.path == dispatcher then
+			-- Compile without executing package code. Only the fixed path and UUID form the command.
+			assert(os.execute("/usr/bin/ucode -cmodule -o /dev/null " .. file.tmp) == 0,
+				"LuCI dispatcher failed compilation")
+		end
 	else
 		assert(probe(file.tmp) == "ok", "patched Bark URL test failed")
 	end
@@ -166,10 +176,12 @@ local function reconcile(path, text)
 			local old = owned(st) and read(candidate)
 			local proven = old == text
 			local spec = rule(path)
-			if old and not proven and kind == "before" and spec then
-				if spec.hashes then
+			if old and not proven and kind == "before" then
+				if path == dispatcher and dofile(filters[path])(old) == text then
+					proven = true
+				elseif spec and spec.hashes then
 					proven = spec.hashes[hash(candidate)] == hash(path)
-				elseif spec.bad and old:find(spec.guard, 1, true) then
+				elseif spec and spec.bad and old:find(spec.guard, 1, true) then
 					local ok, fixed = pcall(replace, old, spec.bad, spec.good)
 					proven = ok and fixed == text
 				end
@@ -195,9 +207,9 @@ local function apply(label, paths, transform, validate)
 		if validate and validate(contents) then return end
 		for i, path in ipairs(paths) do
 			local spec = rule(path)
-			assert(spec or transform == wan_axis, "no repair plan for " .. path)
+			assert(spec or transform == filtered, "no repair plan for " .. path)
 			local text, expected = transform(path, spec, originals[i])
-			local mode = transform == wan_axis and modes[i] or (path == manager and 755 or 644)
+			local mode = transform == filtered and modes[i] or (path == manager and 755 or 644)
 			if text or (expected and modes[i] ~= mode) then
 				contents[i] = text or originals[i]
 				table.insert(pending, {path=path, text=contents[i], original=originals[i],
@@ -262,6 +274,7 @@ local function apply(label, paths, transform, validate)
 	end
 end
 
+apply("LuCI ubus", {dispatcher}, filtered)
 apply("PushBot Bark", {"/usr/share/ucode/luci/controller/pushbot.uc"}, bark)
 apply("OAF", {
 	"/usr/lib/lua/luci/controller/oaf_dashboard.lua",
@@ -270,7 +283,7 @@ apply("OAF", {
 	"/usr/lib/lua/luci/view/oaf/user_status.htm"
 }, exact, integrated)
 -- A native or unrecognised OAF release can still have the old mobile layout.
-apply("OAF WAN axis", {dashboard}, wan_axis)
+apply("OAF WAN axis", {dashboard}, filtered)
 apply("LuCI package manager", {
 	manager,
 	"/usr/share/rpcd/acl.d/luci-app-package-manager.json",

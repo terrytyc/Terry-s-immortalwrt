@@ -34,12 +34,13 @@ PassWall 默认保留 Shadowsocks 客户端，关闭 SmartDNS、HAProxy 和 Shad
 
 ## LuCI 页面
 
-LuCI 使用 `uhttpd-mod-ucode`。独立入口 `/usr/share/terry-luci/uhttpd.uc` 在服务启动时预编译官方入口，每个请求在自己的工作进程里初始化 LuCI，避免共享 ubus 连接导致并发卡住。固件验收检查模块加载、登录及并发访问。官方 CGI 和 Lua 应用兼容组件均保留。
+LuCI 使用 `uhttpd-mod-ucode` 和官方入口 `/usr/share/ucode/luci/uhttpd.uc`。请求进入 `dispatch()` 后才连接 ubus，同一次请求内的跳转会复用该连接。首次启动时如果无法确认调度器已修复，则使用独立入口 `/usr/share/terry-luci/uhttpd.uc`。已有的自定义入口保持不变。固件验收检查实际入口、登录和并发访问。
 
 需要恢复 CGI 时，用 SSH 执行以下命令。只有管理页面会短暂断开。
 
 ```sh
-uci del_list uhttpd.main.ucode_prefix='/cgi-bin/luci=/usr/share/terry-luci/uhttpd.uc'
+uci -q del_list uhttpd.main.ucode_prefix='/cgi-bin/luci=/usr/share/ucode/luci/uhttpd.uc' || :
+uci -q del_list uhttpd.main.ucode_prefix='/cgi-bin/luci=/usr/share/terry-luci/uhttpd.uc' || :
 uci commit uhttpd
 /etc/init.d/uhttpd restart
 ```
@@ -62,6 +63,7 @@ uci commit uhttpd
 
 固件组装时生成离线修复规则。LuCI 和命令行通过 APK 安装、升级或重装后，`/lib/apk/commit_hooks.d/95-terry-luci` 会检查以下项目。禁用 APK 钩子或直接复制文件会绕过此步骤。
 
+- LuCI 调度器按源码特征处理 [并发请求卡住的问题 #9091](https://github.com/openwrt/luci/issues/9091)。组装固件和 APK 交易后共用同一条规则。只修复已识别的模块加载时连接 ubus 的写法，识别到已修复的写法就跳过。安装后先编译检查临时文件，再原子替换并保留权限。遇到无法确认的新布局，组装时停止并提示检查，路由器上保留安装文件并记录日志。钩子不会重启 `uhttpd`，已加载的代码会在服务下次启动时更新。
 - PushBot 使用本机 ucode 执行 Bark 地址正则测试。仅在小写 s 测试失败且匹配已知错误表达式时替换，重新测试通过才写入。不会读取推送凭据或发送通知。
 - OAF 检查实时速率、累计图表、名称和用户列表的代码及模块。已包含修复的前端会跳过。兼容的原始文件按上下文修补，整组输出通过 SHA-256 核对后再写入。无法验证的新布局保留原样，并记录日志。版本锁仍然生效。
 - 实时流量纵轴独立检查。固件组装和 APK 安装后使用同一条规则，已启用 `containLabel` 的图表保持原样。识别到实时图左侧预留 8% 且关闭标签自适应时，改为预留 8 像素并启用自适应。即使其他 OAF 功能已集成也会检查。兼容带引号的属性名。布局缺失或有歧义时保留原文件并记录 `OAF WAN axis skipped`。

@@ -23,6 +23,10 @@ WAN = """<div id="line-wan"></div>
     });
 </script>"""
 FITTED = WAN.replace("Label : false", "Label : true").replace('left : "8%"', 'left : 8')
+STOCK = ("import { connect } from 'ubus';\n\nlet ubus = connect();\nlet uci = cursor();\n"
+         "dispatch = function(_http, path) {\n\thttp = _http;\n\n\tlet version = determine_version();\n};\n")
+FIXED = STOCK.replace("let ubus = connect();", "let ubus;").replace(
+    "http = _http;", "http = _http;\n\tubus ??= connect();")
 
 
 class LuCIRepairs(unittest.TestCase):
@@ -80,6 +84,7 @@ class LuCIRepairs(unittest.TestCase):
             patched = "patched\ntext\n"
             files = PatchSet(root)
             files.write(root / fixes.PUSHBOT, fixes.GUARD + "\n\t" + fixes.GOOD + "\n}\n")
+            files.write(root / fixes.DISPATCHER, STOCK)
             for name in fixes.WEB_FILES:
                 files.write(root / name, original)
             files.commit()
@@ -89,6 +94,9 @@ class LuCIRepairs(unittest.TestCase):
                 files = PatchSet(root)
                 fixes.prepare(files, root, {}, {})
                 files.commit()
+                self.assertEqual((root / fixes.DISPATCHER).read_text(), FIXED)
+                self.assertEqual((root / fixes.UBUS_FIX).read_bytes(),
+                                 (Path(fixes.__file__).resolve().parents[1] / "files" / fixes.UBUS_FIX).read_bytes())
                 for names in (("display.js",), fixes.WEB_FILES[1:]):
                     files = PatchSet(root)
                     outputs = {root / name: patched for name in names}
@@ -130,6 +138,7 @@ class LuCIRepairs(unittest.TestCase):
             files.write(view, args[2] + WAN)
             files.write(root / oaf.VIEWS / "user_status.htm", args[3])
             files.write(root / fixes.PUSHBOT, fixes.GOOD)
+            files.write(root / fixes.DISPATCHER, FIXED)
             files.commit()
             for _ in range(2):
                 oaf.patch(root, install_hook=True)
@@ -154,7 +163,7 @@ class LuCIRepairs(unittest.TestCase):
             bot = root / fixes.PUSHBOT
             original = fixes.GUARD + "\n\t" + fixes.BAD + "\n}\n"
             at = PatchSet(root)
-            for path, text in {**patched, bot: original}.items():
+            for path, text in {**patched, bot: original, root / fixes.DISPATCHER: STOCK}.items():
                 at.write(path, text)
             at.commit()
             with self.assertRaisesRegex(ValueError, "original repair plan"):
@@ -185,10 +194,12 @@ class LuCIRepairs(unittest.TestCase):
             bot = root / fixes.PUSHBOT
             bot.parent.mkdir(parents=True)
             bot.write_text(fixes.GUARD + "\n\t" + fixes.BAD + "\n}\n")
+            (root / fixes.DISPATCHER).write_text(STOCK)
             (root / fixes.HOOK).mkdir(parents=True)
             with self.assertRaises(ValueError):
                 fixes.prepare(PatchSet(root), root, {}, {})
             self.assertIn(fixes.BAD, bot.read_text())
+            self.assertEqual((root / fixes.DISPATCHER).read_text(), STOCK)
             self.assertFalse((root / fixes.HELPER).exists())
             self.assertFalse((root / fixes.RULES).exists())
 

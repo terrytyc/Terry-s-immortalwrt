@@ -15,6 +15,8 @@ RULES = "usr/share/terry-oaf/luci-fixes.json"
 HOOK = "lib/apk/commit_hooks.d/95-terry-luci"
 HELPER = "usr/libexec/terry-luci-fixes"
 WAN_AXIS = "usr/share/terry-oaf/wan-axis.lua"
+DISPATCHER = "usr/share/ucode/luci/dispatcher.uc"
+UBUS_FIX = "usr/share/terry-luci/dispatcher.lua"
 WEB_FILES = ("display.js", "package-manager.js", "package-manager-call", "luci-app-package-manager.json")
 BAD = r"let parsed = type(server) == 'string' && match(server, /^(https?):\/\/([^\/@%\s?#]+)(\/[^?#]*)?$/);"
 GOOD = BAD.replace(r"\s", "[:space:]")
@@ -196,6 +198,13 @@ def upstream_ready(root, dashboard, clients, view, users, *, files=None):
 
 
 def prepare(files, root, originals, patched, *, reuse=False):
+    # Always inspect the installed luci-base, even with a reused package checkpoint.
+    project_files = Path(__file__).resolve().parents[1] / "files"
+    source = files.read_bytes(root / DISPATCHER)
+    fixed = subprocess.run(["lua5.1", str(project_files / UBUS_FIX), "--filter"], input=source,
+                           stdout=subprocess.PIPE, check=True).stdout
+    if fixed != source:
+        files.write(root / DISPATCHER, fixed)
     prior = read_rules(files, root)
     if reuse:
         # Patched HTML cannot recreate the original APK's edit contexts. Keep
@@ -232,5 +241,6 @@ def prepare(files, root, originals, patched, *, reuse=False):
     specs.update({name: prior[name] for name in WEB_FILES if name in prior})
     write_rules(files, root, specs)
     # Install after package/install, including builds that reused package archives.
-    for name, mode in ((HELPER, 0o644), (WAN_AXIS, 0o644), ("usr/share/terry-oaf/bark-check.uc", 0o644), (HOOK, 0o755)):
-        files.write(root / name, (Path(__file__).resolve().parents[1] / "files" / name).read_bytes(), mode)
+    for name, mode in ((HELPER, 0o644), (WAN_AXIS, 0o644), (UBUS_FIX, 0o644),
+                       ("usr/share/terry-oaf/bark-check.uc", 0o644), (HOOK, 0o755)):
+        files.write(root / name, (project_files / name).read_bytes(), mode)

@@ -79,6 +79,8 @@ def boot(disk, release, ports, temp, expected):
             if f"TERRY_SKIP luci-apk-post-commit {reason}" in output.splitlines():
                 print(f"SKIP {ports}-port LuCI APK post-commit check ({reason})", flush=True)
                 break
+        if "TERRY_SKIP luci-dispatcher-post-commit different-upstream-layout" in output.splitlines():
+            print(f"SKIP {ports}-port LuCI dispatcher replay (different upstream layout)", flush=True)
         print(f"PASS {ports}-port UEFI first boot and factory settings", flush=True)
     except (pexpect.EOF, pexpect.TIMEOUT):
         # A raw console dump may include private router data.

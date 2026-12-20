@@ -178,21 +178,31 @@ luci_repairs() {
 # Run only in the disposable two-port guest. The hook intentionally exits zero
 # even if repair fails, so check the installed bytes and the second invocation.
 luci_apk_post_commit() (
-    view=/usr/lib/lua/luci/view/oaf/dashboard.htm
+    target=$1
     hook=/lib/apk/commit_hooks.d/95-terry-luci
-    work=$view.probe
+    work=$target.probe
     umask 077
-    [ -f "$view" ] && [ ! -L "$view" ] && mkdir "$work" || exit 1
-    trap 'if [ -f "$work/original" ]; then mv -f "$work/original" "$view" || exit 1; fi
+    [ -f "$target" ] && [ ! -L "$target" ] && mkdir "$work" || exit 1
+    trap 'if [ -f "$work/original" ]; then mv -f "$work/original" "$target" || exit 1; fi
           rm -f "$work/stale" "$work/repaired" && rmdir "$work" || exit 1' EXIT
     trap 'exit 1' HUP INT TERM
-    # Preserve the page's mode and never inject synthetic JS into a new layout.
-    cp -p "$view" "$work/stale" || exit 1
-    lua - "$view" >"$work/stale" <<'LUA'
-local fit = dofile("/usr/share/terry-oaf/wan-axis.lua")
+    # Only install a predecessor that round-trips to the exact shipped bytes.
+    cp -p "$target" "$work/stale" || exit 1
+    lua - "$target" >"$work/stale" <<'LUA'
 local page = assert(io.open(arg[1], "rb"))
 local text = assert(page:read("*a"))
 page:close()
+if arg[1]:match("/dispatcher%.uc$") then
+    local fix = dofile("/usr/share/terry-luci/dispatcher.lua")
+    assert(fix(text) == text)
+    local stale, decl = text:gsub("\nlet ubus;\n", "\nlet ubus = connect();\n")
+    local stock, call = stale:gsub("(\n\thttp = _http;)\n\tubus %?%?= connect%(%);", "%1")
+    if decl ~= 1 or call ~= 1 then os.exit(79) end
+    assert(stock ~= text and fix(stock) == text)
+    assert(io.write(stock))
+    return
+end
+local fit = dofile("/usr/share/terry-oaf/wan-axis.lua")
 if fit(text) ~= text then os.exit(77) end
 local stale
 for start, options in text:gmatch("lineWan%s*%.%s*setOption%s*%(%s*()(%b{})") do
@@ -215,15 +225,17 @@ LUA
         0) ;;
         77) printf '\nTERRY_SKIP luci-apk-post-commit unknown-or-ambiguous-layout\n' >&3; exit 0 ;;
         78) printf '\nTERRY_SKIP luci-apk-post-commit different-upstream-margins\n' >&3; exit 0 ;;
+        79) printf '\nTERRY_SKIP luci-dispatcher-post-commit different-upstream-layout\n' >&3; exit 0 ;;
         *) exit 1 ;;
     esac
-    mv "$view" "$work/original" && mv "$work/stale" "$view" || exit 1
-    if lua /usr/libexec/terry-luci-fixes --check; then exit 1; fi
-    "$hook" post-commit && cmp -s "$work/original" "$view" &&
-        ln "$view" "$work/repaired" && "$hook" post-commit &&
-        [ "$view" -ef "$work/repaired" ] && cmp -s "$work/original" "$view" &&
+    mv "$target" "$work/original" && cp -p "$work/stale" "$target" || exit 1
+    lua /usr/libexec/terry-luci-fixes --check
+    [ "$?" = 1 ] && cmp -s "$work/stale" "$target" || exit 1
+    "$hook" post-commit && cmp -s "$work/original" "$target" &&
+        ln "$target" "$work/repaired" && "$hook" post-commit &&
+        [ "$target" -ef "$work/repaired" ] && cmp -s "$work/original" "$target" &&
         lua /usr/libexec/terry-luci-fixes --check || exit 1
-    lua - "$work/original" "$view" <<'LUA'
+    lua - "$work/original" "$target" <<'LUA'
 local stat = require("nixio").fs.lstat
 local a, b = stat(arg[1]), stat(arg[2])
 assert(a.modedec == b.modedec and a.uid == b.uid and a.gid == b.gid)
@@ -358,7 +370,7 @@ luci_request() {
     curl --noproxy '*' --silent --show-error --insecure --connect-timeout 3 --max-time 15 "$@"
 }
 luci_handler() {
-    local pid map=/cgi-bin/luci=/usr/share/terry-luci/uhttpd.uc
+    local pid map=/cgi-bin/luci=/usr/share/ucode/luci/uhttpd.uc
     [ -x /www/cgi-bin/luci ] && [ -s /usr/share/ucode/luci/uhttpd.uc ] || return 1
     [ "$(uci -q get uhttpd.main.ucode_prefix)" = "$map" ] || return 1
     for pid in $(pidof uhttpd); do
@@ -421,7 +433,8 @@ check oaf-version-locks oaf_pins
 check luci-apk-repairs luci_repairs
 check pushbot-bark-crypto pushbot_bark_crypto
 if [ "$ports" = 2 ]; then
-    check luci-apk-post-commit luci_apk_post_commit 3>&1
+    check luci-apk-post-commit luci_apk_post_commit /usr/lib/lua/luci/view/oaf/dashboard.htm 3>&1
+    check luci-dispatcher-post-commit luci_apk_post_commit /usr/share/ucode/luci/dispatcher.uc 3>&1
 fi
 check oaf-live-rates oaf_rates
 check oaf-wan-accounting oaf_traffic
