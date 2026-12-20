@@ -22,7 +22,7 @@ valid_rate() {
 }
 
 load_settings() {
-	local kind
+	local kind size
 	config_load terry_performance || return 1
 	config_get kind main TYPE
 	[ "$kind" = settings ] || return 1
@@ -30,6 +30,8 @@ load_settings() {
 	config_get queue main qdisc
 	config_get send main tcp_wmem 6
 	config_get receive main tcp_rmem 16
+	config_get default_send main wmem_default auto
+	config_get default_receive main rmem_default 2048
 	config_get mode main shaper
 	config_get up main upload 110
 	config_get down main download 0
@@ -37,6 +39,9 @@ load_settings() {
 	case "$queue" in fq_codel|fq|codel|sfq|pfifo_fast) ;; *) return 1 ;; esac
 	case "$send" in auto|4|6|16|32) ;; *) return 1 ;; esac
 	case "$receive" in auto|4|6|16|32) ;; *) return 1 ;; esac
+	for size in "$default_send" "$default_receive"; do
+		case "$size" in auto|256|512|1024|2048|4096) ;; *) return 1 ;; esac
+	done
 	case "$mode" in off|cake|htb|tbf) ;; *) return 1 ;; esac
 	valid_rate "$up" && valid_rate "$down" || return 1
 	[ "$mode" = off ] || [ "$up" != 0 ] || [ "$down" != 0 ]
@@ -64,25 +69,36 @@ EOF
 	[ -z "$extra" ] && printf '%s %s %s\n' "$minimum" "$initial" "$limit"
 }
 
-# Each direction remembers its pre-override limit and our last setting for this boot.
-# If another service has changed the limit, take its new value as the baseline.
-plan_buffer() {
-	local vector="$1" choice="$2" previous="$3" baseline limit
-	baseline=${vector##* }
+read_default() {
+	local value
+	value=$(sysctl -n "net.core.$1") || return 1
+	case "$value" in ''|*[!0-9]*) return 1 ;; esac
+	printf '%s\n' "$value"
+}
+
+# Store baseline:last in bytes for each managed value. If the live value was
+# changed by another service, its new setting becomes the baseline for auto.
+plan_size() {
+	local baseline="$1" choice="$2" previous="$3" unit="$4"
 	if [ "$baseline" = "${previous#*:}" ]; then
 		baseline=${previous%:*}
 	fi
 	case "$baseline" in ''|*[!0-9]*) return 1 ;; esac
 	if [ "$choice" = auto ]; then
-		limit=$baseline
+		planned=$baseline
 		remember=-
 	else
-		limit=$((choice * 1048576))
-		remember="$baseline:$limit"
+		planned=$((choice * unit))
+		remember="$baseline:$planned"
 	fi
+}
+
+plan_buffer() {
+	local vector="$1"
+	plan_size "${vector##* }" "$2" "$3" 1048576 || return 1
 	set -- $vector
-	[ "$limit" -ge "$1" ] && [ "$limit" -ge "$2" ] || return 1
-	planned="$1 $2 $limit"
+	[ "$planned" -ge "$1" ] && [ "$planned" -ge "$2" ] || return 1
+	planned="$1 $2 $planned"
 }
 
 set_buffer() {
@@ -91,45 +107,61 @@ set_buffer() {
 }
 
 save_buffers() {
-	if [ "$1 $2" = "- -" ]; then
+	if [ "$1 $2 $3 $4" = "- - - -" ]; then
 		rm -f "$buffer_file"
 	else
-		printf '%s %s\n' "$1" "$2" > "$buffer_file.tmp" && mv -f "$buffer_file.tmp" "$buffer_file"
+		printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" > "$buffer_file.tmp" && mv -f "$buffer_file.tmp" "$buffer_file"
 	fi
 }
 
 apply_settings() {
 	local dev old_cc old_queue old_shape old_dev old_mode old_up old_down message
 	local old_w old_r prev_w=- prev_r=- planned remember new_w new_r next_w next_r
-	load_settings || { failed '配置无效，请检查算法、TCP 缓冲区和带宽。'; return 1; }
+	local old_dw old_dr prev_dw=- prev_dr=- new_dw new_dr next_dw next_dr extra
+	load_settings || { failed '配置无效，请检查算法、缓冲区和带宽。'; return 1; }
 	case " $(sysctl -n net.ipv4.tcp_available_congestion_control) " in
 		*" $cc "*) ;;
 		*) failed '内核不支持所选 TCP 拥塞算法。'; return 1 ;;
 	esac
 	dev=$(wan_device)
 	old_cc=$(sysctl -n "$cc_key") && old_queue=$(sysctl -n "$queue_key") &&
-		old_w=$(read_buffer tcp_wmem) && old_r=$(read_buffer tcp_rmem) || {
+		old_w=$(read_buffer tcp_wmem) && old_r=$(read_buffer tcp_rmem) &&
+		old_dw=$(read_default wmem_default) && old_dr=$(read_default rmem_default) || {
 		failed '无法读取当前内核参数。'; return 1
 	}
 	if [ -f "$buffer_file" ]; then
-		read -r prev_w prev_r < "$buffer_file" || { failed '无法读取原有 TCP 缓冲区上限。'; return 1; }
+		# Older firmware saved just the two TCP limits.
+		read -r prev_w prev_r prev_dw prev_dr extra < "$buffer_file" &&
+			[ -n "$prev_r" ] && [ -z "$extra" ] || { failed '无法读取缓冲区恢复值。'; return 1; }
+		if [ -z "$prev_dw$prev_dr" ]; then
+			prev_dw=- prev_dr=-
+		elif [ -z "$prev_dr" ]; then
+			failed '缓冲区恢复值不完整。'
+			return 1
+		fi
 	fi
 	plan_buffer "$old_w" "$send" "$prev_w" || { failed '发送上限低于系统初始值。'; return 1; }
 	new_w=$planned next_w=$remember
 	plan_buffer "$old_r" "$receive" "$prev_r" || { failed '接收上限低于系统初始值。'; return 1; }
 	new_r=$planned next_r=$remember
+	plan_size "$old_dw" "$default_send" "$prev_dw" 1024 || { failed '默认发送缓冲区恢复值无效。'; return 1; }
+	new_dw=$planned next_dw=$remember
+	plan_size "$old_dr" "$default_receive" "$prev_dr" 1024 || { failed '默认接收缓冲区恢复值无效。'; return 1; }
+	new_dr=$planned next_dr=$remember
 	old_shape=$(shape_status) || old_shape=
 	if ! set_default "$cc_key" "$cc" || ! set_default "$queue_key" "$queue"; then
 		message='内核拒绝所选算法，请检查内核模块。'
 	elif ! set_buffer tcp_wmem "$new_w" || ! set_buffer tcp_rmem "$new_r"; then
 		message='无法应用 TCP 缓冲区上限。'
+	elif ! set_default net.core.wmem_default "$new_dw" || ! set_default net.core.rmem_default "$new_dr"; then
+		message='无法应用系统默认缓冲区。'
 	elif [ "$mode" = off ] || [ -z "$dev" ]; then
 		shape_clear || message='未能安全移除原有整形规则，请检查 WAN 队列。'
 	elif ! shape_apply "$dev" "$mode" "$up" "$down"; then
 		message=${shape_error:-'WAN 整形未生效，请检查队列冲突和所需模块。'}
 	fi
-	if [ -z "$message" ] && [ "$next_w $next_r" != "$prev_w $prev_r" ]; then
-		save_buffers "$next_w" "$next_r" || message='无法保存 TCP 缓冲区的恢复值。'
+	if [ -z "$message" ] && [ "$next_w $next_r $next_dw $next_dr" != "$prev_w $prev_r $prev_dw $prev_dr" ]; then
+		save_buffers "$next_w" "$next_r" "$next_dw" "$next_dr" || message='无法保存缓冲区恢复值。'
 	fi
 	if [ -z "$message" ]; then
 		rm -f "$error_file"
@@ -141,6 +173,8 @@ apply_settings() {
 	set_default "$queue_key" "$old_queue" || message="$message 默认队列回退失败。"
 	set_buffer tcp_wmem "$old_w" || message="$message 发送缓冲区回退失败。"
 	set_buffer tcp_rmem "$old_r" || message="$message 接收缓冲区回退失败。"
+	set_default net.core.wmem_default "$old_dw" || message="$message 系统默认发送缓冲区回退失败。"
+	set_default net.core.rmem_default "$old_dr" || message="$message 系统默认接收缓冲区回退失败。"
 	if [ -z "$old_shape" ] && [ -n "$(shape_status)" ]; then
 		shape_clear || message="$message 新增整形规则未能移除。"
 	elif [ -n "$old_shape" ] && [ "$(shape_status)" != "$old_shape" ]; then
@@ -155,10 +189,12 @@ EOF
 }
 
 report_status() {
-	local dev root current applied_dev applied_mode applied_up applied_down state error wmem rmem
+	local dev root current applied_dev applied_mode applied_up applied_down state error wmem rmem dw dr
 	. /usr/share/libubox/jshn.sh
 	wmem=$(read_buffer tcp_wmem) || wmem=
 	rmem=$(read_buffer tcp_rmem) || rmem=
+	dw=$(read_default wmem_default) || dw=
+	dr=$(read_default rmem_default) || dr=
 	dev=$(wan_device)
 	if [ -n "$dev" ]; then
 		root=$(tc qdisc show dev "$dev" 2>/dev/null | awk '$1=="qdisc" && $4=="root" { print $2; exit }')
@@ -179,6 +215,11 @@ EOF
 	elif { [ "$send" != auto ] && [ "${wmem##* }" != "$((send * 1048576))" ]; } ||
 	     { [ "$receive" != auto ] && [ "${rmem##* }" != "$((receive * 1048576))" ]; }; then
 		error='TCP 缓冲区实际上限与设置不一致，请检查其他系统配置或重新应用。'
+	elif [ -z "$dw" ] || [ -z "$dr" ]; then
+		error='无法读取系统默认缓冲区。'
+	elif { [ "$default_send" != auto ] && [ "$dw" != "$((default_send * 1024))" ]; } ||
+	     { [ "$default_receive" != auto ] && [ "$dr" != "$((default_receive * 1024))" ]; }; then
+		error='系统默认缓冲区与设置不一致，请检查其他系统配置或重新应用。'
 	elif [ "$mode" != off ]; then
 		if [ -z "$dev" ]; then
 			state=pending
@@ -193,6 +234,8 @@ EOF
 	json_add_string qdisc "$(sysctl -n "$queue_key")"
 	json_add_int tcp_wmem "${wmem##* }"
 	json_add_int tcp_rmem "${rmem##* }"
+	json_add_int wmem_default "${dw:-0}"
+	json_add_int rmem_default "${dr:-0}"
 	json_add_string device "$dev"
 	json_add_string root "$root"
 	json_add_string state "$state"

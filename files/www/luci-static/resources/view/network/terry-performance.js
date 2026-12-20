@@ -16,7 +16,7 @@ const algorithms = { cubic: 'CUBIC', reno: 'Reno', bbr: 'BBR' };
 const queues = { fq_codel: 'FQ-CoDel', fq: 'FQ', codel: 'CoDel', sfq: 'SFQ', pfifo_fast: 'pfifo_fast' };
 const shapers = { off: '关闭', cake: 'CAKE', htb: 'HTB', tbf: 'TBF' };
 const daily = { congestion: 'cubic', qdisc: 'fq_codel', shaper: 'off', upload: '110', download: '0' };
-const defaults = { ...daily, tcp_wmem: '6', tcp_rmem: '16' };
+const defaults = { ...daily, tcp_wmem: '6', tcp_rmem: '16', wmem_default: 'auto', rmem_default: '2048' };
 const presetKeys = Object.keys(daily);
 const proxy = { ...daily, congestion: 'bbr', qdisc: 'fq' };
 const presets = [
@@ -34,8 +34,12 @@ function showStatus(node, data) {
 	const states = { off: '已关闭', active: '运行中', pending: '等待 WAN 拨号', idle: '空闲' };
 	const shaper = shapers[data.shaper] || '未知';
 	const rate = n => n === 0 ? '不限速' : n > 0 ? n + ' Mbps' : '—';
-	const buffer = bytes => Number.isSafeInteger(bytes) && bytes > 0
-		? Number((bytes / 1048576).toFixed(2)) + ' MiB' : '—';
+	const buffer = bytes => {
+		if (!Number.isSafeInteger(bytes) || bytes <= 0)
+			return '—';
+		return bytes < 1048576 ? Number((bytes / 1024).toFixed(2)) + ' KiB'
+			: Number((bytes / 1048576).toFixed(2)) + ' MiB';
+	};
 	const metric = (label, value) => E('div', { style: 'overflow-wrap:anywhere' }, [
 		E('div', { class: 'cbi-value-description' }, [ label ]), E('strong', {}, [ value || '—' ])
 	]);
@@ -44,6 +48,8 @@ function showStatus(node, data) {
 		metric('全局默认队列', queues[data.qdisc] || data.qdisc),
 		metric('TCP 发送缓冲区上限', buffer(data.tcp_wmem)),
 		metric('TCP 接收缓冲区上限', buffer(data.tcp_rmem)),
+		metric('系统默认发送缓冲区', buffer(data.wmem_default)),
+		metric('系统默认接收缓冲区', buffer(data.rmem_default)),
 		metric('WAN 接口 / 根队列', (data.device || '—') + ' / ' + (data.root || '—')),
 		metric('WAN 整形', data.state === 'error' ? '当前 · ' + shaper :
 			data.state === 'active' ? shaper + ' · 运行中' : states[data.state] || '未知')
@@ -101,6 +107,14 @@ return view.extend({
 			const option = choices('global', key, title, help, { auto: '跟随系统' });
 			for (const size of [ 4, 6, 16, 32 ])
 				option.value(String(size), size + ' MiB');
+		}
+		for (const [ key, title, help ] of [
+			[ 'wmem_default', '系统默认发送缓冲区', '用于新建的套接字（包括 UDP）。应用可自行指定缓冲区，已建立的连接保持原值。' ],
+			[ 'rmem_default', '系统默认接收缓冲区', '适当增大可减少 UDP 突发流量造成的丢包。选择「跟随系统」可恢复该方向的系统值。' ]
+		]) {
+			const option = choices('global', key, title, help, { auto: '跟随系统' });
+			for (const kib of [ 256, 512, 1024, 2048, 4096 ])
+				option.value(String(kib), kib < 1024 ? kib + ' KiB' : (kib / 1024) + ' MiB');
 		}
 		choices('wan', 'shaper', '整形方式',
 			'未拨号时自动等待 WAN 上线。请勿与 SQM 同时接管同一接口。关闭时保留下面的速率设置。', shapers);
@@ -168,7 +182,7 @@ return view.extend({
 				E('div', { class: 'cbi-section' }, [
 					E('h3', {}, [ '推荐搭配' ]),
 					E('div', { class: 'cbi-section-descr' }, [ caption,
-						'。切换方案会保留 TCP 缓冲区设置。点击「保存并应用」生效。' ]),
+						'。切换方案会保留全部缓冲区设置。点击「保存并应用」生效。' ]),
 					E('div', { style: grid }, cards),
 					E('div', { class: 'cbi-section-descr' }, [
 						'整形方案仅限制上传。110 Mbps 是本线路的参考值，其他宽带请按实测上行的 90% 左右调整。'
