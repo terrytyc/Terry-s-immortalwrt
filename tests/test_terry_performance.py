@@ -23,6 +23,7 @@ echo 212992 > rmem_default
 echo 7340032 > wmem_max
 echo 8388608 > rmem_max
 request_default_send=auto request_default_receive=auto
+request_max_send=auto request_max_receive=auto
 current_cc=cubic current_q=fq_codel available="reno cubic bbr"
 requested_cc=cubic requested_q=fq_codel requested_shape=off upload=110 download=0
 device=pppoe-wan managed='' calls=0 writes=0
@@ -34,6 +35,8 @@ config_get() {
         tcp_wmem) send=${request_send:-$4} ;; tcp_rmem) receive=${request_receive:-$4} ;;
         wmem_default) default_send=${request_default_send:-$4} ;;
         rmem_default) default_receive=${request_default_receive:-$4} ;;
+        wmem_max) max_send=${request_max_send:-$4} ;;
+        rmem_max) max_receive=${request_max_receive:-$4} ;;
         shaper) mode=$requested_shape ;; upload) up=$upload ;; download) down=$download ;;
         *) exit 90 ;;
     esac
@@ -50,7 +53,7 @@ sysctl() {
         "-qw $cc_key="*) current_cc=${2#*=}; writes=$((writes+1));;
         "-qw $queue_key="*) [ "$reject_q" != "${2#*=}" ] || return 1
             current_q=${2#*=}; writes=$((writes+1));;
-        "-qw net.ipv4.tcp_wmem="*|"-qw net.ipv4.tcp_rmem="*|"-qw net.core.wmem_default="*|"-qw net.core.rmem_default="*)
+        "-qw net.ipv4.tcp_wmem="*|"-qw net.ipv4.tcp_rmem="*|"-qw net.core.wmem_default="*|"-qw net.core.rmem_default="*|"-qw net.core.wmem_max="*|"-qw net.core.rmem_max="*)
             key=${2%%=*}; key=${key##*.}
             [ "$key" != "$reject_buffer" ] || return 1
             printf '%s\n' "${2#*=}" > "$key"
@@ -116,7 +119,7 @@ echo '4194304:6291456 8388608:16777216' > "$buffer_file"
 apply_settings
 apply_settings
 [ "$writes" = 2 ]
-[ "$(cat "$buffer_file")" = '4194304:6291456 8388608:16777216 212992:7340032 212992:8388608' ]
+[ "$(cat "$buffer_file")" = '4194304:6291456 8388608:16777216 212992:7340032 212992:8388608 - -' ]
 report_status > result
 grep -Fxq state=off result
 grep -Fxq wmem_default=7340032 result
@@ -125,14 +128,77 @@ request_send=auto request_receive=auto
 apply_settings
 [ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
 [ "$(read_buffer tcp_rmem)" = '4096 131072 8388608' ]
-[ "$(cat "$buffer_file")" = '- - 212992:7340032 212992:8388608' ]
+[ "$(cat "$buffer_file")" = '- - 212992:7340032 212992:8388608 - -' ]
 request_default_send=auto
 apply_settings
 [ "$(cat wmem_default)" = 212992 ]
-[ "$(cat "$buffer_file")" = '- - - 212992:8388608' ]
+[ "$(cat "$buffer_file")" = '- - - 212992:8388608 - -' ]
 request_default_receive=auto
 apply_settings
 [ "$(cat rmem_default)" = 212992 ]
+[ ! -e "$buffer_file" ]
+""")
+
+    def test_missing_core_limits_default_to_32_mib_and_migrate_four_field_state(self):
+        config = (OVERLAY / "etc/config/terry_performance").read_text(encoding="utf-8")
+        self.assertEqual(dict(re.findall(r"option ([wr]mem_max) '([^']+)'", config)),
+                         {"wmem_max": "32", "rmem_max": "32"})
+        self.exercise("""
+unset request_max_send request_max_receive request_default_send request_default_receive
+echo '4096 16384 6291456' > tcp_wmem
+echo 7340032 > wmem_default
+echo 8388608 > rmem_default
+echo '4194304:6291456 8388608:16777216 180224:7340032 212992:8388608' > "$buffer_file"
+apply_settings
+apply_settings
+[ "$writes" = 6 ]
+[ "$(cat "$buffer_file")" = '4194304:33554432 8388608:33554432 180224:33554432 212992:33554432 7340032:33554432 8388608:33554432' ]
+report_status > result
+grep -Fxq state=off result
+for key in tcp_wmem tcp_rmem wmem_max rmem_max wmem_default rmem_default; do
+    grep -Fxq "$key=33554432" result
+done
+request_max_send=auto request_max_receive=auto
+apply_settings
+[ "$(cat wmem_max)/$(cat rmem_max)" = 7340032/8388608 ]
+[ "$(cat wmem_default)/$(cat rmem_default)" = 7340032/8388608 ]
+request_send=auto request_receive=auto request_default_send=auto request_default_receive=auto
+apply_settings
+[ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
+[ "$(read_buffer tcp_rmem)" = '4096 131072 8388608' ]
+[ "$(cat wmem_default)/$(cat rmem_default)" = 180224/212992 ]
+[ ! -e "$buffer_file" ]
+""")
+
+    def test_max_uses_planned_limits_and_auto_preserves_external_overrides(self):
+        self.exercise("""
+request_send=auto request_receive=auto
+request_default_send=max request_default_receive=max
+request_max_send=24 request_max_receive=48
+apply_settings
+[ "$(cat wmem_max)/$(cat rmem_max)" = 25165824/50331648 ]
+[ "$(cat wmem_default)/$(cat rmem_default)" = 25165824/50331648 ]
+request_max_send=2 request_max_receive=64
+apply_settings
+[ "$(cat wmem_default)/$(cat rmem_default)" = 2097152/67108864 ]
+echo 3500000 > wmem_max
+echo 7100000 > rmem_max
+before=$writes
+report_status > result
+grep -Fxq state=error result
+grep -Fxq wmem_max=3500000 result
+grep -Fxq rmem_max=7100000 result
+[ "$writes" = "$before" ]
+request_max_send=auto
+apply_settings
+[ "$(cat wmem_max)/$(cat rmem_max)" = 3500000/67108864 ]
+[ "$(cat wmem_default)/$(cat rmem_default)" = 3500000/67108864 ]
+request_max_receive=auto
+apply_settings
+[ "$(cat rmem_max)/$(cat rmem_default)" = 7100000/7100000 ]
+request_default_send=auto request_default_receive=auto
+apply_settings
+[ "$(cat wmem_default)/$(cat rmem_default)" = 212992/212992 ]
 [ ! -e "$buffer_file" ]
 """)
 
@@ -183,25 +249,35 @@ done
         self.exercise("""
 request_send=auto request_receive=auto
 echo 163840 > wmem_default
-for size in 1024 2048 4096 6144; do
+# Include legacy values retained for existing UCI configurations.
+for mib in 1 2 4 6 8 12 16 24 32 48 64 128; do
+    request_max_send=$mib request_max_receive=$mib
+    size=$((mib * 1024))
     request_default_send=$size request_default_receive=$size
     apply_settings
     [ "$(cat wmem_default)" = "$((size * 1024))" ]
     [ "$(cat rmem_default)" = "$((size * 1024))" ]
+    [ "$(cat wmem_max)" = "$((mib * 1048576))" ]
+    [ "$(cat rmem_max)" = "$((mib * 1048576))" ]
     before=$writes
     apply_settings
     report_status > result
     [ "$writes" = "$before" ]
     grep -Fxq wmem_default=$((size * 1024)) result
     grep -Fxq rmem_default=$((size * 1024)) result
+    grep -Fxq wmem_max=$((mib * 1048576)) result
+    grep -Fxq rmem_max=$((mib * 1048576)) result
+    grep -Fxq state=off result
 done
-request_default_send=auto
+request_default_send=auto request_max_send=auto
 apply_settings
 [ "$(cat wmem_default)" = 163840 ]
-[ "$(cat rmem_default)" = 6291456 ]
-request_default_receive=auto
+[ "$(cat rmem_default)" = 134217728 ]
+[ "$(cat wmem_max)/$(cat rmem_max)" = 7340032/134217728 ]
+request_default_receive=auto request_max_receive=auto
 apply_settings
 [ "$(cat rmem_default)" = 212992 ]
+[ "$(cat rmem_max)" = 8388608 ]
 [ ! -e "$buffer_file" ]
 [ "$(read_buffer tcp_wmem)" = '4096 16384 4194304' ]
 [ "$(read_buffer tcp_rmem)" = '4096 131072 16777216' ]
@@ -237,7 +313,8 @@ grep -Fxq state=off result
     def test_socket_validation_rejects_bad_values_before_any_write(self):
         self.exercise("""
 requested_cc=bbr requested_q=fq requested_shape=cake
-for invalid in 0 1 2 0256 256 512 768 8192 2.0 2048KiB '1024 2048' '2048;echo'; do
+request_max_send=128 request_max_receive=128
+for invalid in 0 1 2 0256 256 512 768 3072 10240 131071 131073 2.0 2048KiB '1024 2048' '2048;echo'; do
     request_default_send=$invalid request_default_receive=auto
     if apply_settings; then exit 1; fi
     request_default_send=auto request_default_receive=$invalid
@@ -249,6 +326,58 @@ if apply_settings; then exit 1; fi
 [ ! -e "$buffer_file" ]
 """)
 
+    def test_fixed_socket_defaults_must_fit_each_effective_limit_before_writes(self):
+        self.exercise("""
+requested_cc=bbr requested_q=fq requested_shape=cake
+request_max_send=4 request_max_receive=16
+request_default_send=6144 request_default_receive=max
+if apply_settings; then exit 1; fi
+request_max_send=24 request_max_receive=1
+request_default_send=max request_default_receive=2048
+if apply_settings; then exit 1; fi
+request_max_send=auto request_max_receive=auto
+request_default_send=8192 request_default_receive=1024
+if apply_settings; then exit 1; fi
+request_default_send=1024 request_default_receive=12288
+if apply_settings; then exit 1; fi
+[ "$writes/$calls" = 0/0 ]
+[ ! -e "$buffer_file" ]
+request_max_receive=12
+apply_settings
+[ "$(cat wmem_default)/$(cat rmem_default)" = 1048576/12582912 ]
+[ "$(cat wmem_max)/$(cat rmem_max)" = 7340032/12582912 ]
+saved=$(cat "$buffer_file")
+before=$writes
+request_max_receive=auto
+if apply_settings; then exit 1; fi
+[ "$writes" = "$before" ]
+[ "$(cat "$buffer_file")" = "$saved" ]
+""")
+
+    def test_controlled_core_limits_report_mismatch_independently_of_socket_defaults(self):
+        self.exercise("""
+request_send=auto request_receive=auto
+request_max_send=16 request_max_receive=12
+apply_settings
+saved=$(cat "$buffer_file")
+for limit in wmem_max rmem_max; do
+    echo 8000000 > "$limit"
+    before=$writes
+    report_status > result
+    grep -Fxq state=error result
+    grep -Fxq "$limit=8000000" result
+    [ "$writes" = "$before" ]
+    apply_settings
+    report_status > result
+    grep -Fxq state=off result
+done
+[ "$(cat "$buffer_file")" != "$saved" ]
+request_max_send=auto request_max_receive=auto
+apply_settings
+[ "$(cat wmem_max)/$(cat rmem_max)" = 8000000/8000000 ]
+[ ! -e "$buffer_file" ]
+""")
+
     def test_failed_socket_write_and_late_failure_restore_all_buffers_and_state(self):
         self.exercise("""
 request_default_receive=2048
@@ -256,15 +385,17 @@ apply_settings
 saved=$(cat "$buffer_file")
 requested_cc=bbr requested_q=fq requested_shape=cake
 request_send=48 request_receive=64 request_default_send=max request_default_receive=4096
-for failure in kernel shaper; do
+request_max_send=24 request_max_receive=16
+for failure in wmem_max rmem_max wmem_default rmem_default shaper; do
     reject_buffer='' reject_shape=''
-    case "$failure" in kernel) reject_buffer=rmem_default ;; shaper) reject_shape=cake ;; esac
+    case "$failure" in shaper) reject_shape=cake ;; *) reject_buffer=$failure ;; esac
     if apply_settings; then exit 1; fi
     [ "$current_cc/$current_q/$managed" = cubic/fq_codel/ ]
     [ "$(read_buffer tcp_wmem)" = '4096 16384 33554432' ]
     [ "$(read_buffer tcp_rmem)" = '4096 131072 33554432' ]
     [ "$(cat wmem_default)" = 212992 ]
     [ "$(cat rmem_default)" = 2097152 ]
+    [ "$(cat wmem_max)/$(cat rmem_max)" = 7340032/8388608 ]
     [ "$(cat "$buffer_file")" = "$saved" ]
     report_status > result
     grep -Fxq state=error result
@@ -273,8 +404,9 @@ reject_shape=''
 apply_settings
 [ "$(read_buffer tcp_wmem)" = '4096 16384 50331648' ]
 [ "$(read_buffer tcp_rmem)" = '4096 131072 67108864' ]
-[ "$(cat wmem_default)" = 7340032 ]
+[ "$(cat wmem_default)" = 25165824 ]
 [ "$(cat rmem_default)" = 4194304 ]
+[ "$(cat wmem_max)/$(cat rmem_max)" = 25165824/16777216 ]
 [ "$managed" = 'pppoe-wan cake 110 0' ]
 [ ! -e "$error_file" ]
 """)
@@ -306,6 +438,10 @@ check_pair 12 48
 check_pair 24 12
 check_pair 48 8
 check_pair 64 24
+check_pair 1 2
+check_pair 2 1
+check_pair 128 32
+check_pair 64 128
 check_pair 32 4
 request_send=auto device=''
 apply_settings
@@ -344,11 +480,16 @@ apply_settings
     def test_buffer_validation_and_rollback(self):
         self.exercise("""
 requested_cc=bbr requested_q=fq requested_shape=cake
-for invalid in 0 1 04 7 10 20 40 63 65 128 max 6.0 32m '4;echo' '4 6'; do
+for invalid in 0 3 04 7 10 20 40 63 65 127 129 256 max 6.0 32m '4;echo' '4 6'; do
     request_send=$invalid request_receive=auto
     if apply_settings; then exit 1; fi
     request_send=auto request_receive=$invalid
     if apply_settings; then exit 1; fi
+    request_receive=auto request_max_send=$invalid
+    if apply_settings; then exit 1; fi
+    request_max_send=auto request_max_receive=$invalid
+    if apply_settings; then exit 1; fi
+    request_max_receive=auto
 done
 request_send=6 request_receive=4
 echo '4096 8388608 16777216' > tcp_rmem

@@ -16,7 +16,20 @@ const algorithms = { cubic: 'CUBIC', reno: 'Reno', bbr: 'BBR' };
 const queues = { fq_codel: 'FQ-CoDel', fq: 'FQ', codel: 'CoDel', sfq: 'SFQ', pfifo_fast: 'pfifo_fast' };
 const shapers = { off: '关闭', cake: 'CAKE', htb: 'HTB', tbf: 'TBF' };
 const daily = { congestion: 'cubic', qdisc: 'fq_codel', shaper: 'off', upload: '110', download: '0' };
-const defaults = { ...daily, tcp_wmem: '32', tcp_rmem: '32', wmem_default: 'max', rmem_default: 'max' };
+const defaults = {
+	...daily, tcp_wmem: '32', tcp_rmem: '32', wmem_max: '32', rmem_max: '32',
+	wmem_default: 'max', rmem_default: 'max'
+};
+const bufferSizes = [ 2, 4, 8, 16, 32, 64, 128 ];
+const legacySizes = [ 1, 6, 12, 24, 48 ];
+const bufferFields = [
+	[ 'tcp_wmem', 'TCP 发送缓冲区上限', '控制路由器本机和代理建立的 TCP 连接，内核按需分配。' ],
+	[ 'tcp_rmem', 'TCP 接收缓冲区上限', '控制 TCP 接收自动调优的上限，保留最小值和初始值。' ],
+	[ 'wmem_max', 'Core 发送缓冲区上限', '应用通常可为单个套接字申请的发送缓冲区上限。' ],
+	[ 'rmem_max', 'Core 接收缓冲区上限', '应用通常可为单个套接字申请的接收缓冲区上限。' ],
+	[ 'wmem_default', 'Core 发送缓冲区默认值', '用于采用系统默认值的新套接字，包括 UDP。持续拥堵时，较大的发送缓冲区可能增加排队延迟。', 'wmem_max' ],
+	[ 'rmem_default', 'Core 接收缓冲区默认值', '接收缓冲区可容纳突发数据。「跟随上限」使用对应的 Core 上限，已有套接字保持原值。', 'rmem_max' ]
+];
 const presetKeys = Object.keys(daily);
 const proxy = { ...daily, congestion: 'bbr', qdisc: 'fq' };
 const presets = [
@@ -46,10 +59,7 @@ function showStatus(node, data) {
 	const items = [
 		metric('TCP 拥塞控制', algorithms[data.congestion] || data.congestion),
 		metric('全局默认队列', queues[data.qdisc] || data.qdisc),
-		metric('TCP 发送缓冲区上限', buffer(data.tcp_wmem)),
-		metric('TCP 接收缓冲区上限', buffer(data.tcp_rmem)),
-		metric('系统默认发送缓冲区', buffer(data.wmem_default)),
-		metric('系统默认接收缓冲区', buffer(data.rmem_default)),
+		...bufferFields.map(([ key, title ]) => metric(title, buffer(data[key]))),
 		metric('WAN 接口 / 根队列', (data.device || '—') + ' / ' + (data.root || '—')),
 		metric('WAN 整形', data.state === 'error' ? '当前 · ' + shaper :
 			data.state === 'active' ? shaper + ' · 运行中' : states[data.state] || '未知')
@@ -100,22 +110,26 @@ return view.extend({
 		}
 		choices('global', 'qdisc', '默认队列',
 			'用于新建的默认队列。已有队列和多队列网卡的 mq 根队列会保留。', queues);
-		for (const [ key, title, help ] of [
-			[ 'tcp_wmem', 'TCP 发送缓冲区上限', '用于路由器本机和代理的 TCP 连接。普通转发连接的缓冲区由通信两端控制。' ],
-			[ 'tcp_rmem', 'TCP 接收缓冲区上限', '收发上限按每条连接计算，内核按需分配内存。要限制带宽，请使用「WAN 整形」。' ]
-		]) {
-			const option = choices('global', key, title, help, { auto: '跟随系统' });
-			for (const size of [ 4, 6, 8, 12, 16, 24, 32, 48, 64 ])
-				option.value(String(size), size + ' MiB');
-		}
-		for (const [ key, title, help ] of [
-			[ 'wmem_default', '系统默认发送缓冲区', '「最大」按应用时的系统发送上限设置。持续拥堵时，较大的发送缓冲区可能增加排队延迟。' ],
-			[ 'rmem_default', '系统默认接收缓冲区', '「最大」按应用时的系统接收上限设置，可容纳更多突发数据。两项均影响使用系统默认值的新套接字，已有连接保持原值。' ]
-		]) {
+		for (const [ key, title, help, limitKey ] of bufferFields) {
 			const option = choices('global', key, title, help, { auto: '系统默认' });
-			for (const mib of [ 1, 2, 4, 6 ])
-				option.value(String(mib * 1024), mib + ' MiB');
-			option.value('max', '最大');
+			// Existing Core defaults are stored in KiB. Limits use MiB.
+			const unit = limitKey ? 1024 : 1;
+			for (const mib of bufferSizes)
+				option.value(String(mib * unit), mib + ' MiB');
+			const saved = uci.get('terry_performance', 'main', key);
+			const previous = Number(saved) / unit;
+			if (legacySizes.includes(previous))
+				option.value(String(saved), previous + ' MiB（原配置）');
+			if (limitKey) {
+				option.value('max', '跟随上限');
+				option.validate = (sid, value) => {
+					const limit = fields[limitKey].formvalue(sid);
+					if (limit && limit !== 'auto' && value !== 'auto' && value !== 'max' &&
+					    Number(value) > Number(limit) * 1024)
+						return title + '不能超过对应上限（' + limit + ' MiB）。';
+					return true;
+				};
+			}
 		}
 		choices('wan', 'shaper', '整形方式',
 			'未拨号时自动等待 WAN 上线。请勿与 SQM 同时接管同一接口。关闭时保留下面的速率设置。', shapers);

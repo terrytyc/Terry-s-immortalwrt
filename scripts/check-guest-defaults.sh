@@ -314,6 +314,7 @@ performance_defaults() {
         test -s /www/luci-static/resources/view/network/terry-performance.js &&
         eq terry_performance.main.congestion cubic && eq terry_performance.main.qdisc fq_codel &&
         eq terry_performance.main.tcp_wmem 32 && eq terry_performance.main.tcp_rmem 32 &&
+        eq terry_performance.main.wmem_max 32 && eq terry_performance.main.rmem_max 32 &&
         eq terry_performance.main.wmem_default max && eq terry_performance.main.rmem_default max &&
         eq terry_performance.main.shaper off && eq terry_performance.main.upload 110 &&
         eq terry_performance.main.download 0 || return 1
@@ -323,7 +324,11 @@ performance_defaults() {
         [ "$(jsonfilter -s "$status" -e '@.qdisc')" = fq_codel ] &&
         [ "$(jsonfilter -s "$status" -e '@.tcp_wmem')" = 33554432 ] &&
         [ "$(jsonfilter -s "$status" -e '@.tcp_rmem')" = 33554432 ] &&
+        [ "$(jsonfilter -s "$status" -e '@.wmem_max')" = 33554432 ] &&
+        [ "$(sysctl -n net.core.wmem_max)" = 33554432 ] &&
         [ "$(jsonfilter -s "$status" -e '@.wmem_default')" = "$(sysctl -n net.core.wmem_max)" ] &&
+        [ "$(jsonfilter -s "$status" -e '@.rmem_max')" = 33554432 ] &&
+        [ "$(sysctl -n net.core.rmem_max)" = 33554432 ] &&
         [ "$(jsonfilter -s "$status" -e '@.rmem_default')" = "$(sysctl -n net.core.rmem_max)" ] &&
         [ "$(sysctl -n net.core.wmem_default)" = "$(sysctl -n net.core.wmem_max)" ] &&
         [ "$(sysctl -n net.core.rmem_default)" = "$(sysctl -n net.core.rmem_max)" ] &&
@@ -333,27 +338,34 @@ performance_defaults() {
 }
 # Use a private UCI directory in the disposable guest. No changes to saved settings.
 performance_buffers() (
-    local work old_w old_r old_dw old_dr baseline
+    local work old_w old_r old_dw old_dr old_mw old_mr baseline
     work=$(mktemp -d /tmp/terry-buffers.XXXXXX) || exit 1
     trap 'rm -f "$work/terry_performance"; rmdir "$work"; /usr/libexec/terry-net-performance apply' EXIT
     old_w=$(sysctl -n net.ipv4.tcp_wmem) || exit 1
     old_r=$(sysctl -n net.ipv4.tcp_rmem) || exit 1
+    old_mw=$(sysctl -n net.core.wmem_max) || exit 1
+    old_mr=$(sysctl -n net.core.rmem_max) || exit 1
     old_dw=$(sysctl -n net.core.wmem_default) || exit 1
     old_dr=$(sysctl -n net.core.rmem_default) || exit 1
     baseline=$(cat /var/run/terry-performance.buffers) || exit 1
     sed -e "s/option tcp_wmem '32'/option tcp_wmem '8'/" \
-        -e "s/option tcp_rmem '32'/option tcp_rmem '48'/" \
-        -e "s/option wmem_default 'max'/option wmem_default '6144'/" \
-        -e "s/option rmem_default 'max'/option rmem_default '1024'/" \
+        -e "s/option tcp_rmem '32'/option tcp_rmem '128'/" \
+        -e "s/option wmem_default 'max'/option wmem_default '4096'/" \
+        -e "s/option wmem_max '32'/option wmem_max '128'/" \
+        -e "s/option rmem_max '32'/option rmem_max '16'/" \
         /etc/config/terry_performance > "$work/terry_performance" || exit 1
     UCI_CONFIG_DIR="$work" /usr/libexec/terry-net-performance apply || exit 1
-    [ "$(sysctl -n net.core.wmem_default)" = 6291456 ] &&
-        [ "$(sysctl -n net.core.rmem_default)" = 1048576 ] || exit 1
+    [ "$(sysctl -n net.core.wmem_max)" = 134217728 ] &&
+        [ "$(sysctl -n net.core.rmem_max)" = 16777216 ] &&
+        [ "$(sysctl -n net.core.wmem_default)" = 4194304 ] &&
+        [ "$(sysctl -n net.core.rmem_default)" = 16777216 ] || exit 1
     [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem)" = 8388608 ] &&
-        [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem)" = 50331648 ] || exit 1
+        [ "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem)" = 134217728 ] || exit 1
     /usr/libexec/terry-net-performance apply &&
         [ "$(sysctl -n net.ipv4.tcp_wmem)" = "$old_w" ] &&
         [ "$(sysctl -n net.ipv4.tcp_rmem)" = "$old_r" ] &&
+        [ "$(sysctl -n net.core.wmem_max)" = "$old_mw" ] &&
+        [ "$(sysctl -n net.core.rmem_max)" = "$old_mr" ] &&
         [ "$(sysctl -n net.core.wmem_default)" = "$old_dw" ] &&
         [ "$(sysctl -n net.core.rmem_default)" = "$old_dr" ] &&
         [ "$(cat /var/run/terry-performance.buffers)" = "$baseline" ]
