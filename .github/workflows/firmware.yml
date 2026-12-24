@@ -200,6 +200,15 @@ jobs:
           pppoe-credentials: ${{ secrets.PPPOE_CREDENTIALS }}
           pppoe-provisioning-script: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
 
+      - name: Compare verified components with the previous firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REUSED: ${{ fromJSON(inputs.base-ref).run != github.run_id }}
+          RUST_REUSED: ${{ fromJSON(inputs.rust-ref).run != github.run_id }}
+          PACKAGE_EXACT: ${{ steps.exact.outputs.restored }}
+          PACKAGE_PARTIAL: ${{ steps.rebuilt.outputs.restored }}
+        run: python3 scripts/component-report.py "$RUNNER_TEMP/firmware-artifact" --github
+
       - name: Report package reuse
         if: steps.exact.outputs.restored == 'true' || steps.rebuilt.outputs.restored == 'true'
         env:
@@ -229,7 +238,8 @@ jobs:
           tag="terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           zipfile="$RUNNER_TEMP/$FIRMWARE_NAME.zip"
           (cd "$RUNNER_TEMP/firmware-artifact" && zip -q -0 "$zipfile" ./*)
-          python3 scripts/release-payload.py upload "$tag" "$zipfile" --filename "$FIRMWARE_NAME.zip"
+          python3 scripts/release-payload.py upload "$tag" "$zipfile" --filename "$FIRMWARE_NAME.zip" \
+            --components "$RUNNER_TEMP/firmware-artifact/components.json"
 
       - name: Save a temporary Actions artifact if publication failed
         id: artifact

@@ -3,8 +3,10 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 
 from luci_fixes import add_web_repairs
 from luci_patch_files import PatchSet
@@ -17,31 +19,8 @@ VIEW = "www/luci-static/resources/view/package-manager.js"
 # The LuCI manual-install dialog passes the URL as a single argument. Keep
 # upstream option parsing, locking and JSON output for all operations.
 RUN_PACKAGE = r'''				$cmd $action "$@" </dev/null >/tmp/ipkg.out 2>/tmp/ipkg.err'''
-RUN_WITH_URL = r'''				case "$ipkg_bin:$action:$1" in
-					apk:add:*://*)
-						pkmcmd="$cmd add [URL]"
-						(
-							# apk add only recognises an existing local file.
-							[ "$#" -eq 1 ] || { echo "Expected a single APK URL" >&2; exit 1; }
-							case "$1" in
-								https://*) redirects='=https' ;;
-								http://*) redirects='=http,https' ;;
-								*) echo "Only HTTP and HTTPS APK URLs are supported" >&2; exit 1 ;;
-							esac
-							dir=$(mktemp -d /tmp/luci-apk.XXXXXX) || exit 1
-							file="$dir/package.apk"
-							trap 'rm -f "$file"; rmdir "$dir"' EXIT
-							trap 'exit 1' HUP INT TERM
-							curl -q -fsSL --globoff --disallow-username-in-url \
-								--proto '=http,https' --proto-redir "$redirects" \
-								--connect-timeout 10 --max-time 90 --max-redirs 8 \
-								--max-filesize 134217728 -o "$file" -- "$1" || exit 1
-							apk verify "$file" || { echo "APK verification failed" >&2; exit 1; }
-							$cmd add "$file"
-						)
-						;;
-					*) $cmd $action "$@" ;;
-				esac </dev/null >/tmp/ipkg.out 2>/tmp/ipkg.err'''
+REPAIRS = Path(__file__).resolve().parents[1] / "files/usr/share/terry-luci"
+RUN_WITH_URL = (REPAIRS / "apk-url.sh").read_text(encoding="utf-8").rstrip("\n")
 
 PLAN_V1 = r"""	list-upgradable)
 		if [ $ipkg_bin = "apk" ]; then
@@ -156,14 +135,29 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def patch_helper(text):
+def inspect_helper(text, view):
+    # Run precisely the same feature and transaction checks as the on-router
+    # APK hook. The two inputs are data, never invoked as shell or JS code.
+    result = subprocess.run(["lua5.1", str(REPAIRS / "package-manager.lua"), "--filter",
+                             str(REPAIRS / "apk-url.sh")], input=(text + "\0" + view).encode(),
+                            capture_output=True)
+    if result.returncode:
+        reason = result.stderr.decode(errors="replace").partition("\n")[0]
+        raise ValueError(reason or "Cannot verify LuCI APK installation command")
+    implementation, url, text = result.stdout.decode().split("\n", 2)
+    if implementation == "native":
+        return text, True, url
     anchor = "\tinstall|update|upgrade|remove)\n"
     text = text.replace(PLAN_V1, PLAN)
     if re.search(r"(?m)^[ \t]*list-upgradable[ \t]*\)", text.replace(PLAN, "")):
         raise ValueError("Unexpected existing list-upgradable implementation")
     text = replace_once(text, anchor, PLAN + anchor)
-    text = replace_once(text, RUN_PACKAGE, RUN_WITH_URL)
-    return replace_once(text, "list-installed|list-available|update", "list-installed|list-available|list-upgradable|update")
+    text = replace_once(text, "list-installed|list-available|update", "list-installed|list-available|list-upgradable|update")
+    return text, False, url
+
+
+def patch_helper(text):
+    return inspect_helper(text, "")[0]
 
 
 def patch_acl(text):
@@ -244,17 +238,26 @@ def patch_view(text):
 
 def patch_root(root):
     files = PatchSet(root)
-    outputs = {}
-    for rel, mode, transform in ((HELPER, 0o755, patch_helper), (ACL, 0o644, patch_acl), (VIEW, 0o644, patch_view)):
-        path = root / rel
-        outputs[path] = transform(files.read_text(path))
-        files.write(path, outputs[path], mode)
+    view = files.read_text(root / VIEW)
+    helper, native, url = inspect_helper(files.read_text(root / HELPER), view)
+    acl = files.read_text(root / ACL)
+    outputs = {root / HELPER: helper, root / ACL: patch_acl(acl),
+               root / VIEW: view if native else patch_view(view)}
+    for path, text in outputs.items():
+        files.write(path, text, 0o755 if path == root / HELPER else 0o644)
     add_web_repairs(files, root, outputs)
     files.commit()
-    print("Verified LuCI APK URL installation, upgrade plan, read ACL and view.")
+    upgrade = "patched"
+    if native:
+        upgrade = "native" if outputs[root / ACL] == acl else "mixed"
+    print(f"Verified LuCI APK upgrade plan ({upgrade}), URL installation ({url}), read ACL and view.")
+    return {"upgrade": upgrade, "url": url}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    patch_root(parser.parse_args().root)
+    status = patch_root(parser.parse_args().root)
+    if os.environ.get("RUNNER_TEMP"):
+        report = Path(os.environ["RUNNER_TEMP"]) / "terry-package-manager-fixes.json"
+        report.write_text(json.dumps(status) + "\n", encoding="utf-8")

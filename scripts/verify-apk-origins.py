@@ -7,7 +7,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import luci_cohort
+import core_releases
 
 
 def require(condition, message):
@@ -56,7 +61,7 @@ def collect(root, manifest, database):
     by_identity = {}
     for row in receipt["packages"]:
         key = (row["name"], row["version"])
-        require(row["kind"] in {"source", "official", "third-party"} and row["source"]
+        require(row["kind"] in {"source", "official", "third-party", "upstream-core"} and row["source"]
                 and row["arch"] in {"noarch", "x86_64"} and row.get("path")
                 and all(re.fullmatch(r"[0-9a-f]{64}", row[field]) for field in ("sha256", "index_hash")),
                 f"Invalid origin for {key}.")
@@ -91,6 +96,12 @@ def collect(root, manifest, database):
         packages.append({k: v for k, v in row.items() if k != "path"})
     require(packages, "Empty firmware manifest.")
     require(seen == installed.keys(), "Image package manifest and installed APK database list different packages.")
+    luci_cohort.verify(root, packages)
+    cores = {p["name"]: p for p in packages if p["kind"] == "upstream-core"}
+    selected = core_releases.selected(root) if (root / ".config").exists() else {}
+    require(cores.keys() == selected.keys() and all(
+        cores[n]["version"] == data["version"] and cores[n]["source"] == data["url"]
+        and cores[n]["arch"] == "x86_64" for n, data in selected.items()), "Unexpected upstream core provider.")
     expected = {(r["name"], r["version"], r["arch"]): r["index_hash"] for r in packages}
     require(payload_identities(root, archives) == expected, "APK archive metadata differs from the verified origins.")
     return sorted(packages, key=lambda row: row["name"])
@@ -102,11 +113,12 @@ def main():
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
     packages = collect(args.root.resolve(), args.manifest, args.installed_db)
-    counts = {kind: sum(p["kind"] == kind for p in packages) for kind in ("official", "third-party", "source")}
+    counts = {kind: sum(p["kind"] == kind for p in packages)
+              for kind in ("official", "third-party", "source", "upstream-core")}
     result = {"schema": 1, "counts": counts, "packages": packages}
     args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    message = ("成品已安装 %d 个包，官方稳定 APK %d 个，指定上游发布 APK %d 个，源码构建 %d 个。"
-               % (len(packages), counts["official"], counts["third-party"], counts["source"]))
+    message = ("成品已安装 %d 个包，官方稳定 APK %d 个，指定上游发布 APK %d 个，源码构建 %d 个，上游核心本地封装 %d 个。"
+               % (len(packages), counts["official"], counts["third-party"], counts["source"], counts["upstream-core"]))
     print(message)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as f:

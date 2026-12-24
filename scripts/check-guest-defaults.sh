@@ -51,14 +51,15 @@ uloop_task_probe() {
     '
 }
 apk_plan_probe() (
-    # Run the installed ucode parser against a local stub, never a live upgrade.
+    # The native helper returns the original status and plan to its JS parser.
+    # Older images parse in ucode. Neither probe runs a real upgrade.
     sandbox=$(mktemp -d /tmp/terry-plan.XXXXXX) || exit 1
     trap 'rm -f "$sandbox/apk"; rmdir "$sandbox"' EXIT
     cat > "$sandbox/apk" <<'STUB'
 #!/bin/sh
-case "$1" in
-    query) echo '[{"name":"demo","version":"2"}]'; exit 0 ;;
-    --simulate) ;;
+case "$*" in
+    query\ *) echo '[{"name":"demo","version":"2"}]'; exit 0 ;;
+    '--simulate --no-progress upgrade'|'--no-progress --simulate upgrade --no-self-upgrade') ;;
     *) exit 9 ;;
 esac
 case "$sample" in
@@ -72,8 +73,20 @@ STUB
     chmod 755 "$sandbox/apk" || exit 1
     PATH="$sandbox:$PATH"
     export PATH sample
+    native=0
+    grep -Fq 'json_add_string stdout "$plan"' /usr/libexec/package-manager-call && native=1
     for sample in partial conflict missing; do
         result=$(/usr/libexec/package-manager-call list-upgradable) || exit 1
+        if [ "$native" = 1 ]; then
+            code=$(jsonfilter -s "$result" -e '@.code') || exit 1
+            plan=$(jsonfilter -s "$result" -e '@.stdout') || exit 1
+            case "$sample:$code:$plan" in
+                'partial:1:(1/1) Upgrading demo@project (1 -> 2)
+1 error; 1 MiB in 4 packages'|'conflict:1:ERROR: unable to select packages:'|'missing:0:(2/2) Upgrading demo (1 -> 2)
+OK: 1 MiB in 4 packages') continue ;;
+                *) exit 1 ;;
+            esac
+        fi
         case "$sample" in
             partial)
                 [ "$(jsonfilter -s "$result" -e '@.errors')" = 1 ] &&

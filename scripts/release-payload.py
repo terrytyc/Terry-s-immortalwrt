@@ -155,7 +155,7 @@ class GitHub:
             return None
 
 
-def source(api, tag, sha):
+def source(api, tag, sha, *, previous_firmware=False):
     run, attempt = tag_origin(tag)
     require(isinstance(sha, str) and re.fullmatch(SHA, sha), "Invalid producer commit.")
     data = api.api(f"/actions/runs/{run}/attempts/{attempt}")
@@ -163,6 +163,9 @@ def source(api, tag, sha):
             data.get("event") == "workflow_dispatch" and data.get("head_branch") == "main" and
             all((data.get(k) or {}).get("full_name", "").lower() == api.repo.lower() for k in ("repository", "head_repository")),
             "Release producer does not match its repository, commit or attempt.")
+    if previous_firmware and (data.get("path") not in (".github/workflows/build-router.yml", ".github/workflows/build.yml")
+                              or data.get("status") != "completed" or data.get("conclusion") != "success"):
+        return None
     return dict(schema=1, repo=api.repo, tag=tag, run=run, attempt=attempt, sha=sha)
 
 
@@ -322,12 +325,23 @@ def sealed(api, release, src):
     return data, available
 
 
-def upload(api, tag, path, name):
+def upload(api, tag, path, name, components=None):
     run, attempt = tag_origin(tag)
     require(str(run) == os.environ.get("GITHUB_RUN_ID") and str(attempt) == os.environ.get("GITHUB_RUN_ATTEMPT"),
             "Upload tag must belong to the current GitHub run and attempt.")
     src = source(api, tag, os.environ.get("GITHUB_SHA"))
     data = {**src, **plan(path, name)}
+    if components is not None:
+        # Keep the baseline in the small, sealed manifest. Checkpoints and
+        # pre-existing releases retain their original layout and semantics.
+        require(tag.startswith("terry-ci-firmware-") and 0 < components.stat().st_size <= BUFFER,
+                "Component baseline requires a firmware release and a small JSON file.")
+        baseline = json.loads(components.read_bytes())
+        require(isinstance(baseline, dict) and baseline.keys() == {"schema", "packages", "sources", "fixes", "checkpoints"}
+                and baseline["schema"] == 1 and isinstance(baseline["packages"], dict) and baseline["packages"],
+                "Invalid component baseline.")
+        data["components"] = baseline
+        require(len(canonical(data)) <= BUFFER, "Component baseline exceeds release manifest limit.")
     release = draft(api, src)
     rid = release["id"]
     if release["draft"]:
@@ -393,6 +407,7 @@ def main():
     up.add_argument("tag")
     up.add_argument("path", type=Path)
     up.add_argument("--filename")
+    up.add_argument("--components", type=Path)
     down = cmd.add_parser("download")
     down.add_argument("release_id")
     down.add_argument("path", type=Path)
@@ -403,7 +418,7 @@ def main():
     require(repo.get("full_name", "").lower() == api.repo.lower() and (not repo_id or str(repo.get("id")) == repo_id),
             "Repository identity mismatch.")
     if args.action == "upload":
-        upload(api, args.tag, args.path, args.filename or args.path.name)
+        upload(api, args.tag, args.path, args.filename or args.path.name, args.components)
     else:
         download(api, args.release_id, args.path)
 

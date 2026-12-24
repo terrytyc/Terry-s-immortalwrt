@@ -114,6 +114,111 @@ class Transfers(unittest.TestCase):
 
 
 class Policy(unittest.TestCase):
+    def test_luci_runtime_requires_matching_commit_and_exact_recipe_version(self):
+        commit = "4b4ebd805036409f37529d20c604cd795fa762b8"
+        version = "26.341.31759~" + commit[:7]
+        group = ["luci-base", "luci-mod-network", "luci-lib-ip", "luci-compat", "luci-lua-runtime",
+                 "luci-i18n-base-zh-cn", "luci-proto-wireguard"]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / ".terry-source-versions").write_text(
+                "src-git luci https://github.com/immortalwrt/luci.git^" + commit + "\n")
+            rows = [dict(name=n, version=version, kind="source" if i == 0 else "official")
+                    for i, n in enumerate(group)]
+            stable.luci_cohort.verify(root, rows)
+            rows[-1]["version"] = "26.322.27569~476b525"
+            with self.assertRaisesRegex(ValueError, "LuCI feed mismatch"):
+                stable.luci_cohort.verify(root, rows)
+            with self.assertRaisesRegex(ValueError, "luci-base"):
+                stable.luci_cohort.verify(root, rows[1:])
+        for name in group:
+            local = pkg(name, version, "noarch")
+            self.assertTrue(stable.compatible(local, dict(local, version="1"), set(), standalone=True))
+            self.assertEqual(stable.compatible(local, local, set()), "")
+
+    def test_cores_bind_exact_recipe_and_do_not_fall_back_to_same_version_apk(self):
+        name = "xray-core"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
+            (root / ".terry-third-party-releases.json").write_text(json.dumps(
+                dict(schema=1, sources=dict.fromkeys(stable.THIRD.values(), {}))))
+            meta = pkg(name, "26.12.22-r1", origin="feeds/packages/feeds/packages/net/" + name)
+            local = {name: stable.Package(meta, root / "bin/packages/x86_64/packages/x.apk", "source", "", "")}
+            record = dict(version=meta["version"], url="https://github.com/XTLS/Xray-core/releases/asset",
+                          sha256="a" * 64, binary_sha256="b" * 64)
+            with self.assertRaisesRegex(ValueError, "Incorrect APK"):
+                stable.mark_cores(local, {name: dict(record, version="26.11.9-r1")})
+            with (patch.object(stable, "world", return_value=([name], {name})),
+                  patch.object(stable, "local_packages", return_value=local),
+                  patch.object(stable.core_releases, "selected", return_value={name: record}),
+                  patch.object(stable, "official_catalog", return_value={("packages/x86_64", "packages", name):
+                               stable.Package(meta, root / "stock.apk", "official", "", "")}),
+                  patch.object(stable, "apply") as apply):
+                stable.prefer(root)
+                self.assertEqual(apply.call_args.args[4], {})
+                self.assertEqual(local[name].kind, "upstream-core")
+                self.assertEqual(local[name].source, record["url"])
+                self.assertIn(record["binary_sha256"], local[name].reason)
+
+    def test_cold_selection_and_provenance_on_checkpoint_reuse(self):
+        name = "tcping"
+        leaf = stable.standalone_apks
+        version = "2020.07.04~db910183-r1"
+        meta = pkg(name, version, provides=[name + "-any"], **{"file-size": 3})
+        archive = dict(payload(("usr/bin", name, 0o755)), info=meta)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
+            plan = {name: version}
+            (root / ".terry-package-inputs.json").write_text(json.dumps({"standalone": plan}))
+            pkginfo = root / "staging_dir/target-x86/pkginfo"
+            pkginfo.mkdir(parents=True)
+            path = root / stable.filename(meta)
+            path.write_bytes(b"apk")
+            item = stable.Package(meta, path, "official", "url", "", stable.digest(path), "b" * 64)
+            with (patch.object(stable, "official_catalog", return_value={("packages/x86_64", "packages", name): item}),
+                  patch.object(stable, "download"), patch.object(stable, "run", return_value=json.dumps(archive))):
+                selected = stable.preselect(root, "apk", root, plan)
+                self.assertEqual(selected, {name: item})
+                self.assertEqual(stable.preselect(root, "apk", root, {name: "9"}), {})
+            self.assertEqual(leaf.install(root, pkginfo, selected), [name])
+            self.assertEqual((pkginfo / "tcping.default.install").read_text().strip(), name)
+            dest = root / "bin/packages/x86_64/packages" / path.name
+            restored = {name: stable.Package(meta, dest, "source", "wrong", "")}
+            leaf.restored(root, restored, "https://example.org", stable.digest)
+            self.assertEqual(restored[name].kind, "official")
+            self.assertEqual(restored[name].identity, item.identity)
+            dest.write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "Invalid standalone"):
+                leaf.restored(root, restored, "https://example.org", stable.digest)
+        for invalid in ({"arch": "noarch"}, {"origin": "different/" + name}, {"depends": ["other"]},
+                        {"provides": ["other"]}, {"replaces": ["demo"]}):
+            self.assertFalse(leaf.compatible(name, version, dict(meta, **invalid)))
+        for other in (("etc/init.d", "daemon", 0o755), ("usr/lib", "plugin.so", 0o644)):
+            self.assertFalse(leaf.single_command(name, payload(("usr/bin", name, 0o755), other)))
+        self.assertEqual(leaf.make_flags([]), [])
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            leaf.make_flags(["kernel"])
+
+    def test_cold_download_outage_permits_normal_build_but_invalid_signature_stops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "staging_dir/target-x86").mkdir(parents=True)
+            (root / ".terry-package-inputs.json").write_text('{"standalone":{"tcping":"1"}}')
+            with (patch.object(stable, "preselect", side_effect=stable.DownloadError("outage")),
+                  patch.object(stable, "run", return_value="2"),
+                  patch.object(subprocess, "run") as make):
+                stable.compile_packages(root)
+                args = make.call_args.args[0]
+                self.assertIn("-j2", args)
+                self.assertNotIn("builddirs-compile", str(args))
+                self.assertIn(".package_compile", str(args))
+            with (patch.object(stable, "preselect", side_effect=ValueError("bad signature")),
+                  patch.object(subprocess, "run") as make, self.assertRaisesRegex(ValueError, "signature")):
+                stable.compile_packages(root)
+            make.assert_not_called()
+
     def test_pushbot_crypto_requires_a_matching_native_release(self):
         name = "pushbot-bark-crypto"
         self.assertEqual(stable.THIRD[name], name)

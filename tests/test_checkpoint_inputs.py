@@ -119,6 +119,25 @@ buildtypes-system/apk = host
         self.assertNotEqual(changed["llvm-key"], self.orig["llvm-key"])
         self.assertEqual(changed["base-key"], self.orig["base-key"])
 
+    def test_cold_leaf_requires_unique_version_and_no_reverse_build_dependency(self):
+        self.feed_source("geoview", "net/geoview", "PKG_NAME:=geoview\n")
+        target = "package/feeds/packages/geoview"
+        self.file(".config", (self.root / ".config").read_text() + "CONFIG_PACKAGE_geoview=y\n")
+        meta = (self.root / "tmp/.packageinfo").read_text()
+        self.file("tmp/.packageinfo", meta + f"Source-Makefile: {target}/Makefile\n"
+                  "Package: geoview\nVersion: 0.2.9-r1\nDepends: +libc\n@@\n")
+        graph = (self.root / "tmp/.packagedeps").read_text() + "package-y += feeds/packages/geoview\n"
+        self.file("tmp/.packagedeps", graph)
+        self.get()
+        self.assertEqual(self.receipt["standalone"], {"geoview": "0.2.9-r1"})
+        self.file("tmp/.packagedeps", graph + f"$(curdir)/kernel/linux/compile += {target}/compile\n")
+        self.get()
+        self.assertEqual(self.receipt["standalone"], {})
+        self.file("tmp/.packagedeps", graph)
+        self.file(target + "/Makefile", "define Build/InstallDev\nendef\n")
+        self.get()
+        self.assertEqual(self.receipt["standalone"], {})
+
     def test_unrelated_feed_commit_ui_and_delivery(self):
         self.file("feeds/packages/libs/other/Makefile", "# unrelated update\n")
         self.commit(self.root / "feeds/packages")

@@ -11,6 +11,10 @@ local view, list = base.."view/oaf/dashboard.htm", base.."view/oaf/user_status.h
 local manager = "/usr/libexec/package-manager-call"
 local acl = "/usr/share/rpcd/acl.d/luci-app-package-manager.json"
 local packages = "/www/luci-static/resources/view/package-manager.js"
+local url = "/usr/share/terry-luci/apk-url.sh"
+local fragment = assert(io.open("files"..url, "rb"))
+local install = assert(fragment:read("*a"))
+fragment:close()
 local display = "/www/luci-static/resources/view/nlbw/display.js"
 local tools = "/www/luci-static/resources/tools/terryhosts.js"
 local plan = "/usr/share/terry-oaf/luci-fixes.json"
@@ -52,7 +56,7 @@ local fixed = {
 }
 
 local function sandbox()
-	local files = {[bot]=fixed[bot], [plan]="plan", [tools]="hosts", [dispatch]=patched,
+	local files = {[bot]=fixed[bot], [plan]="plan", [tools]="hosts", [dispatch]=patched, [url]=install,
 		["/proc/sys/kernel/random/uuid"]=id.."\n",
 		[base.."terry_oaf_rates.lua"]="rates", [base.."terry_oaf_traffic.lua"]="history"}
 	local rules = {["pushbot.uc"]={bad="bad", good="good", guard="validate_bark() {"}}
@@ -66,7 +70,8 @@ local function sandbox()
 	end
 	local environment = {io=io_mock, os={exit=function(n) error("exit "..n, 0) end}}
 	function environment.os.execute(cmd)
-		assert(cmd == "/usr/bin/ucode -cmodule -o /dev/null "..dispatch..".terry-new."..id)
+		assert(cmd == "/usr/bin/ucode -cmodule -o /dev/null "..dispatch..".terry-new."..id
+			or cmd == "/bin/busybox ash -n "..manager..".terry-new."..id)
 		return fs.compile_error and 1 or 0
 	end
 	local writes = 0
@@ -128,10 +133,15 @@ local function sandbox()
 	function environment.require(name)
 		if name == "nixio" then return nx end
 		assert(name == "luci.jsonc")
-		return {parse=function() return rules end}
+		return {parse=function(text)
+			if text == "plan" then return rules end
+			local permission = text:match(" list%-upgradable (.*)")
+			return {["luci-app-package-manager"]={read={file={[manager.." list-upgradable"]={permission}}}}}
+		end}
 	end
 	function environment.dofile(path)
-		assert(path == "/usr/share/terry-oaf/wan-axis.lua" or path == "/usr/share/terry-luci/dispatcher.lua")
+		assert(path == "/usr/share/terry-oaf/wan-axis.lua" or path == "/usr/share/terry-luci/dispatcher.lua"
+			or path == "/usr/share/terry-luci/package-manager.lua")
 		return setfenv(assert(loadfile("files"..path)), environment)()
 	end
 	function environment.print(line) outputs[#outputs+1] = line end
@@ -262,6 +272,46 @@ assert(files[acl] == "unreviewed ACL" and files[manager] == "source5" and files[
 assert(files[display] == fixed[display]) -- separate package still repaired
 files[tools], files[display] = nil, "source8"
 assert(run() == 1 and files[display] == "source8")
+
+-- An APK with a native plan uses entirely different hashes from this image.
+-- Apply just the URL fix and never modify the view or authorize new actions.
+do
+	local source = [[#!/bin/sh
+		$ipkg_bin query --fields all --format json --available --all-matches \*
+	list-upgradable)
+		if [ $ipkg_bin = "apk" ]; then
+		json_init
+		plan=$(LC_ALL=C apk --no-progress --simulate upgrade --no-self-upgrade 2>&1)
+		json_add_int code $?
+		json_add_string stdout "$plan"
+		json_dump
+		else
+			$ipkg_bin list-upgradable
+		fi
+	;;
+	install|update|upgrade|remove)
+			if flock -x 200; then
+				pkmcmd="$cmd $action $@"
+				$cmd $action "$@" </dev/null >/tmp/ipkg.out 2>/tmp/ipkg.err
+				code=$?
+				stdout=$(cat /tmp/ipkg.out)
+			fi
+	;;
+]]
+	local js = [[fs.exec_direct('helper', ['list-upgradable'], 'json');
+	function parseApkUpgradable(plan, problems) { if (plan.code !== problems.errors) return null; }
+	'broken-script'; 'broken-files'; 'broken-xattr'; updateApkStatus(data[3]); verifyApkUpgrade(res, argv);
+	packages.broken.has(pkgname); current.version === packages.upgradable[name].version; delete changes[name];]]
+	files, run, fs = reinstall()
+	files[display], files[manager], files[packages], files[acl] = fixed[display], source, js, " list-upgradable write"
+	assert(run() == 0 and files[manager] == source)
+	files[acl] = " list-upgradable exec"
+	assert(run("--check", 1) == 0 and run() == 1 and run("--check") == 1)
+	assert(files[manager]:find(install, 1, true) and files[packages] == js and files[acl] == " list-upgradable exec")
+	assert(fs.modes[manager] == 755 and run() == 1)
+	files[manager], files[packages] = source, js:gsub("verifyApkUpgrade", "unknown")
+	assert(run() == 1 and files[manager] == source)
+end
 
 -- Simulate an interrupted rename and a mix of legacy and unique leftovers.
 files, run, fs = reinstall()

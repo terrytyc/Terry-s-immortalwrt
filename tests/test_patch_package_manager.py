@@ -20,9 +20,39 @@ manager = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manager)
 
 HELPER = """	install|update|upgrade|remove)
+			if flock -x 200; then
+				pkmcmd="$cmd $action $@"
 				$cmd $action "$@" </dev/null >/tmp/ipkg.out 2>/tmp/ipkg.err
+				code=$?
+				stdout=$(cat /tmp/ipkg.out)
+			fi
 	;;
 list-installed|list-available|update
+"""
+NATIVE = r"""#!/bin/sh
+	$ipkg_bin query --fields all --format json --available --all-matches \*
+	list-upgradable)
+		if [ $ipkg_bin = "apk" ]; then
+			json_init
+			plan=$(LC_ALL=C apk --no-progress --simulate upgrade --no-self-upgrade 2>&1)
+			json_add_int code $?
+			json_add_string stdout "$plan"
+			json_dump
+		else
+			$ipkg_bin list-upgradable
+		fi
+	;;
+""" + HELPER.replace("list-available|update", "list-available|list-upgradable|update")
+VIEW = """fs.exec_direct('/usr/libexec/package-manager-call', [ 'list-upgradable' ], 'json');
+function parseApkUpgradable(plan, problems) {
+    if (plan.code !== problems.errors) return null;
+    const flags = ['broken-script', 'broken-files', 'broken-xattr'];
+    delete changes[name];
+}
+updateApkStatus(data[3]);
+verifyApkUpgrade(res, argv);
+packages.broken.has(pkgname);
+current.version === packages.upgradable[name].version;
 """
 ACL = """{
     "luci-app-package-manager": {
@@ -37,6 +67,44 @@ ACL = """{
 
 
 class PackageManager(unittest.TestCase):
+    def test_native_upgrade_protocol_kept_and_url_and_read_acl_filled_independently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            initial = {manager.HELPER: NATIVE, manager.ACL: ACL, manager.VIEW: VIEW,
+                       fixes.RULES: '{"display.js":{}}'}
+            for rel, text in initial.items():
+                path = root / rel
+                path.parent.mkdir(parents=True)
+                path.write_bytes(text.encode())
+            self.assertEqual(manager.patch_root(root), {"upgrade": "mixed", "url": "patched"})
+            self.assertEqual((root / manager.HELPER).read_text(),
+                             NATIVE.replace(manager.RUN_PACKAGE, manager.RUN_WITH_URL))
+            self.assertEqual((root / manager.ACL).read_text(), manager.patch_acl(ACL))
+            self.assertEqual((root / manager.VIEW).read_text(), VIEW)
+            previous = (root / fixes.RULES).read_bytes()
+            self.assertEqual(manager.patch_root(root), {"upgrade": "native", "url": "patched"})
+            self.assertEqual(previous, (root / fixes.RULES).read_bytes())
+
+    def test_native_url_with_or_without_native_plan_is_not_duplicated(self):
+        url = manager.RUN_WITH_URL.replace("# apk add only", "# Original maintainer\n\t# apk add only")
+        for text, view, expected in ((HELPER, "old JS", False), (NATIVE, VIEW, True)):
+            patched, native, url_status = manager.inspect_helper(text.replace(manager.RUN_PACKAGE, url), view)
+            self.assertEqual(native, expected)
+            self.assertEqual(url_status, "native")
+            self.assertEqual(patched.count(url), 1)
+            self.assertEqual(patched.count(manager.PLAN), int(not expected))
+
+    def test_unknown_combinations_and_unsafe_url_changes_rejected(self):
+        for text, view in (
+                (NATIVE, VIEW.replace("verifyApkUpgrade(res, argv);", "")),
+                (NATIVE.replace("json_add_int code $?", "json_add_int code 0"), VIEW),
+                (NATIVE + "  list-upgradable )\n", VIEW),
+                (NATIVE.replace("--all-matches", ""), VIEW),
+                (NATIVE.replace(manager.RUN_PACKAGE, manager.RUN_WITH_URL.replace("apk verify", "true")), VIEW),
+                (NATIVE.replace('if flock -x 200; then', 'if true; then'), VIEW)):
+            with self.assertRaises(ValueError):
+                manager.inspect_helper(text, view)
+
     def test_plans_cover_helper_acl_and_frontend_as_one_package(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -10,6 +10,9 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import standalone_apks
+
 
 PROJECT = Path(__file__).resolve().parents[1]
 RUST = "package/feeds/packages/rust/host"
@@ -353,7 +356,9 @@ def fingerprint(root):
           "Missing stable core provenance.")
     files = source_files(root)
     base_cmd, llvm_cmd, rust_cmd, pkgs_cmd = stage_commands()
-    pack_format = "packages-v4:receipt-1:aes-gcm"
+    pack_format = digest("packages-v5:receipt-1:aes-gcm",
+                         hashlib.sha256(Path(standalone_apks.__file__).read_bytes()).hexdigest())
+    standalone = {}
     machine = runner()
     fallback = digest(SCHEMA, release, machine, config, versions, files)
     try:
@@ -374,6 +379,7 @@ def fingerprint(root):
         rust_key = digest(llvm_key, rust_cmd)
         selected |= rust
         options = selected_options(config)
+        standalone = standalone_apks.eligible(root, sources, selected - consumers, config, options)
         leaves, fixed = {}, {}
         for s in sorted(selected):
             bucket = buckets[s]
@@ -392,7 +398,7 @@ def fingerprint(root):
         common.update(included)
         history = git_context(root, selected, buckets, included)
         effective = sorted(l for l in config.splitlines() if l.startswith(("CONFIG_", "# CONFIG_KERNEL_")))
-        partial = digest(rust_key, pkgs_cmd, pack_format, effective, common, fixed, history,
+        partial = digest(rust_key, pkgs_cmd, pack_format, effective, common, fixed, history, standalone,
                          {s: v["packages"] for s, v in leaves.items()})
         print(f"Resolved {len(rust)} Rust host recipes, {len(selected)} package recipes and {len(leaves)} eligible LuCI leaves. "
               f"Git-derived package inputs: {', '.join(sorted(history)) or 'none'}.", file=sys.stderr)
@@ -402,9 +408,10 @@ def fingerprint(root):
         llvm_key = digest(base, llvm_cmd)
         rust_key = digest(llvm_key, rust_cmd)
         partial = digest(rust_key, pkgs_cmd, pack_format, "full-source")
+        standalone = {}
         leaves = {}
     packages = digest(partial, leaves)
-    manifest = {"schema": 1, "partial_key": partial, "leaves": leaves}
+    manifest = {"schema": 1, "partial_key": partial, "leaves": leaves, "standalone": standalone}
     dest = root / ".terry-package-inputs.json"
     tmp = dest.with_suffix(".tmp")
     tmp.write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n")

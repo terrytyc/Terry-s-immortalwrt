@@ -102,12 +102,14 @@ local function stage(file)
 	assert(fs.chmod(file.tmp, file.mode))
 	if file.expected then
 		assert(hash(file.tmp) == file.expected, "unexpected patched hash")
-	elseif filters[file.path] then
+	elseif filters[file.path] or file.path == manager then
 		assert(read(file.tmp) == file.text, "filtered file changed during staging")
 		if file.path == dispatcher then
 			-- Compile without executing package code. Only the fixed path and UUID form the command.
 			assert(os.execute("/usr/bin/ucode -cmodule -o /dev/null " .. file.tmp) == 0,
 				"LuCI dispatcher failed compilation")
+		elseif file.path == manager then
+			assert(os.execute("/bin/busybox ash -n " .. file.tmp) == 0, "invalid package manager shell")
 		end
 	else
 		assert(probe(file.tmp) == "ok", "patched Bark URL test failed")
@@ -284,11 +286,37 @@ apply("OAF", {
 }, exact, integrated)
 -- A native or unrecognised OAF release can still have the old mobile layout.
 apply("OAF WAN axis", {dashboard}, filtered)
+-- A package upgrade can add the native solver while leaving URL installs
+-- unchanged. Verify the three-file contract before touching just that call.
+local native_manager
+local function inspect_manager(contents, final)
+	local helper, acl, view = unpack(contents)
+	if not final then
+		local module = dofile("/usr/share/terry-luci/package-manager.lua")
+		native_manager = module.native(helper, view) and module
+		return false
+	end
+	if not native_manager then return true end -- exact, hash-checked repair
+	local read_acl = require("luci.jsonc").parse(acl)["luci-app-package-manager"].read.file
+	local permission = read_acl[manager .. " list-upgradable"]
+	return permission and #permission == 1 and permission[1] == "exec"
+		and native_manager.native(helper, view)
+		and native_manager.url(helper, read("/usr/share/terry-luci/apk-url.sh")) == helper
+end
+local function repair_manager(path, spec, text)
+	if not native_manager then return exact(path, spec, text) end
+	if path == manager then
+		local output = native_manager.url(text, read("/usr/share/terry-luci/apk-url.sh"))
+		if output ~= text or fs.lstat(path).modedec ~= 755 then return output end
+	elseif path:match("%.json$") and not text:find(" list-upgradable", 1, true) then
+		return exact(path, spec, text)
+	end
+end
 apply("LuCI package manager", {
 	manager,
 	"/usr/share/rpcd/acl.d/luci-app-package-manager.json",
 	"/www/luci-static/resources/view/package-manager.js"
-}, exact)
+}, repair_manager, inspect_manager)
 local hosts = fs.lstat("/www/luci-static/resources/tools/terryhosts.js")
 if owned(hosts) and hosts.size > 0 then
 	apply("nlbwmon", {"/www/luci-static/resources/view/nlbw/display.js"}, exact)

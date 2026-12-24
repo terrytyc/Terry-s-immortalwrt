@@ -95,8 +95,10 @@ class LuCIRepairs(unittest.TestCase):
                 fixes.prepare(files, root, {}, {})
                 files.commit()
                 self.assertEqual((root / fixes.DISPATCHER).read_text(), FIXED)
-                self.assertEqual((root / fixes.UBUS_FIX).read_bytes(),
-                                 (Path(fixes.__file__).resolve().parents[1] / "files" / fixes.UBUS_FIX).read_bytes())
+                for script in (fixes.UBUS_FIX, "usr/share/terry-luci/package-manager.lua",
+                               "usr/share/terry-luci/apk-url.sh"):
+                    self.assertEqual((root / script).read_bytes(),
+                                     (Path(fixes.__file__).resolve().parents[1] / "files" / script).read_bytes())
                 for names in (("display.js",), fixes.WEB_FILES[1:]):
                     files = PatchSet(root)
                     outputs = {root / name: patched for name in names}

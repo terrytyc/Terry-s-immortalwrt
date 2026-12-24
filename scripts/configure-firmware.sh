@@ -36,6 +36,7 @@ while IFS=$'\t' read -r name repository ref expected; do
     git -C "$scratch/$name" archive "$expected" | tar -xf - -C "$scratch/$name"
     printf '%s https://github.com/%s %s %s\n' "$name" "$repository" "$ref" "$expected" >> .terry-source-versions
 done < "$scratch/releases.tsv"
+python3 "$project/scripts/core_releases.py" prepare "$PWD"
 test -s "$scratch/pushbot/Makefile" && test -s "$scratch/pushbot/po/zh_Hans/pushbot.po" || {
     echo 'Expected the PushBot source recipe and Simplified Chinese translation in its release.' >&2
     exit 1

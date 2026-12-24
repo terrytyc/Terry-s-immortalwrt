@@ -242,5 +242,7 @@ def prepare(files, root, originals, patched, *, reuse=False):
     write_rules(files, root, specs)
     # Install after package/install, including builds that reused package archives.
     for name, mode in ((HELPER, 0o644), (WAN_AXIS, 0o644), (UBUS_FIX, 0o644),
+                       ("usr/share/terry-luci/package-manager.lua", 0o644),
+                       ("usr/share/terry-luci/apk-url.sh", 0o644),
                        ("usr/share/terry-oaf/bark-check.uc", 0o644), (HOOK, 0o755)):
         files.write(root / name, (project_files / name).read_bytes(), mode)

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -13,6 +14,9 @@ import tempfile
 from urllib.parse import quote
 
 from luci_patch_files import PatchSet
+import core_releases
+import luci_cohort
+import standalone_apks
 import ucode_uloop
 
 
@@ -120,7 +124,7 @@ class Package:
     identity: str = ""
 
 
-def official_catalog(root, apk, work, release):
+def official_catalog(root, apk, work, release, *, areas=None):
     recipe = (root / "package/system/openwrt-keyring/Makefile").read_text()
     require("PKG_SOURCE_URL=https://github.com/immortalwrt/keyring.git" in recipe, "Unexpected release keyring repository")
     commit = re.search(r"^PKG_SOURCE_VERSION:=([0-9a-f]{40})$", recipe, re.M)
@@ -134,7 +138,7 @@ def official_catalog(root, apk, work, release):
     download(f"{key_base}/usign/{signer[1]}", usign_key)
     download(f"{key_base}/apk/immortalwrt-{series}.pem", keys / "immortalwrt.pem")
     catalog = {}
-    for area, feeds in (("packages/x86_64", FEEDS), ("targets/x86/64", ("packages",))):
+    for area, feeds in areas or (("packages/x86_64", FEEDS), ("targets/x86/64", ("packages",))):
         base = f"{OFFICIAL}/{release}/{area}"
         sums, sig = work / "sha256sums", work / "sha256sums.sig"
         download(base + "/sha256sums", sums)
@@ -217,7 +221,10 @@ def compatible(local, candidate, selected, standalone=False):
         return "different upstream package recipe"
     if any(abi_field(local, k) != abi_field(candidate, k) for k in RELATIONS):
         return "different ABI, virtual provides or install rules"
-    ui = local["arch"] == "noarch" and name.startswith(("luci-app-", "luci-i18n-"))
+    ui = (local["arch"] == "noarch" and name.startswith(("luci-app-", "luci-i18n-"))
+          and not luci_cohort.member(name))
+    if luci_cohort.member(name) and local["version"] != candidate["version"]:
+        return "different stable LuCI runtime version"
     if local["version"] != candidate["version"] and not (ui or standalone):
         return "different native or system package version"
     previous, proposed = set(local.get("depends", ())), set(candidate.get("depends", ()))
@@ -396,6 +403,7 @@ def apply(root, apk, work, local, candidates, requested):
         rows.append(dict(name=name, version=package.meta["version"], arch=package.meta["arch"], kind=package.kind,
                          source=package.source, reason=package.reason, sha256=package.sha256 or digest(package.path),
                          index_hash=identity, path=dest.relative_to(root).as_posix()))
+    luci_cohort.verify(root, rows)
     report = work / "origins.json"
     report.write_text(json.dumps({"schema": 1, "packages": rows}, ensure_ascii=False, indent=2) + "\n")
     old = work / "source-apks"
@@ -414,7 +422,22 @@ def apply(root, apk, work, local, candidates, requested):
             destination.unlink(missing_ok=True)
             (old / previous.name).replace(previous)
         raise
-    print(f"Selected {len(chosen)} published and {len(local) - len(chosen)} source-built APKs.")
+    print(f"Selected {sum(p.kind == 'official' for p in final.values())} official APKs and "
+          f"{sum(p.kind == 'upstream-core' for p in final.values())} repackaged upstream cores.")
+
+
+def mark_cores(local, records):
+    for name, record in records.items():
+        pkg = local[name]
+        meta = pkg.meta
+        origin = "feeds/packages/net/" + name
+        require(meta["arch"] == "x86_64" and meta["version"] == record["version"]
+                and meta["origin"] in (origin, "feeds/packages/" + origin),
+                "Incorrect APK for upstream core: " + name)
+        pkg.kind = "upstream-core"
+        pkg.source = record["url"]
+        pkg.reason = ("stable upstream binary packaged by ImmortalWrt recipe, asset sha256="
+                      + record["sha256"] + ", binary sha256=" + record["binary_sha256"])
 
 
 def pin_oaf(root):
@@ -443,23 +466,76 @@ def pin_oaf(root):
     patches.commit()
 
 
-def prefer(root):
-    root = root.resolve(strict=True)
-    apk = root / "staging_dir/host/bin/apk"
+def stable_version(root):
     config = (root / ".config").read_text()
     version = re.search(r'^CONFIG_VERSION_NUMBER="([0-9]+\.[0-9]+\.[0-9]+)"$', config, re.M)
     require(version and "CONFIG_TARGET_x86_64=y" in config.splitlines(), "Expected a stable x86_64 build")
+    return version[1]
+
+
+def preselect(root, apk, work, planned):
+    if not planned:
+        return {}
+    require(planned.keys() <= standalone_apks.TOOLS.keys(), "Unrecognized preselection target")
+    catalog = official_catalog(root, apk, work, stable_version(root), areas=[("packages/x86_64", ("packages",))])
+    selected = {}
+    for name, version in sorted(planned.items()):
+        item = catalog.get(("packages/x86_64", "packages", name))
+        if not item or not standalone_apks.compatible(name, version, item.meta):
+            continue
+        download(item.source, item.path, item.sha256, size=item.meta["file-size"],
+                 verify=[apk, "--allow-untrusted", "verify"])
+        archive = json.loads(run([apk, "adbdump", "--format", "json", item.path]))
+        require(standalone_apks.compatible(name, version, archive["info"]), "Inconsistent signed APK: " + name)
+        if standalone_apks.single_command(name, archive):
+            selected[name] = item
+    return selected
+
+
+def compile_packages(root):
+    root = root.resolve(strict=True)
+    target, = root.glob("staging_dir/target-*")
+    apk = root / "staging_dir/host/bin/apk"
+    plan = json.loads((root / ".terry-package-inputs.json").read_bytes())["standalone"]
+    with tempfile.TemporaryDirectory(dir=root, prefix=".terry-prebuilt-") as scratch:
+        try:
+            selected = preselect(root, apk, Path(scratch), plan)
+        except DownloadError:
+            # This is only a shortcut. Authentication and content failures must
+            # still stop the build. Assembly will retry the signed repository.
+            print("::warning::Standalone download unavailable. Building the affected tools from source.")
+            selected = {}
+        subprocess.run(["make", "-C", root, "-j" + run(["nproc"]).strip(),
+                        *standalone_apks.make_flags(selected), target / "stamp/.package_compile", "V=s"], check=True)
+        used = standalone_apks.install(root, target / "pkginfo", selected)
+    message = f"独立工具预检 {len(plan)} 个，直接采用已校验的官方 APK {len(used)} 个。"
+    if used:
+        message += "、".join(used) + " 已跳过源码编译。"
+    print(message)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as f:
+            print(message, file=f)
+
+
+def prefer(root):
+    root = root.resolve(strict=True)
+    apk = root / "staging_dir/host/bin/apk"
+    release = stable_version(root)
     receipt = json.loads((root / ".terry-third-party-releases.json").read_bytes())
     require(receipt["schema"] == 1 and set(receipt["sources"]) == set(THIRD.values()), "Missing designated third-party releases")
     requested, selected = world(root)
     local = local_packages(root, apk, receipt["sources"])
+    mark_cores(local, core_releases.selected(root))
+    standalone_apks.restored(root, local, OFFICIAL + "/" + release, digest)
     with tempfile.TemporaryDirectory(dir=root, prefix=".terry-apks-") as scratch:
         work = Path(scratch)
-        catalog = official_catalog(root, apk, work, version[1])
-        passwall = passwall_candidates(apk, work, version[1], local, catalog, selected)
+        catalog = official_catalog(root, apk, work, release)
+        passwall = passwall_candidates(apk, work, release, local, catalog, selected)
 
         def lookup(pkg):
             name = pkg.meta["name"]
+            if pkg.kind == "upstream-core":
+                return None
             if name == ucode_uloop.MODULE and ucode_uloop.backported(root):
                 pkg.reason = ucode_uloop.REASON
                 return None
@@ -493,7 +569,11 @@ def prefer(root):
                 candidate = catalog.get((area, pkg.path.parent.name, name))
                 if not candidate:
                     return None
-                if name in PASSWALL and name in selected and older(apk, candidate.meta["version"], pkg.meta["version"]):
+                if pkg.kind == "official" and candidate.sha256 == pkg.sha256:
+                    require(candidate.identity == pkg.identity, "Stable index changed for " + name)
+                    return None
+                if (name in PASSWALL or name in {"adguardhome", "xray-core"}) and name in selected and older(
+                        apk, candidate.meta["version"], pkg.meta["version"]):
                     pkg.reason = "local package is newer than both stable releases"
                     return None
             standalone = False
@@ -521,10 +601,15 @@ def prefer(root):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("--pin-oaf", action="store_true", help="Lock the selected OAF group in the installed rootfs")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pin-oaf", dest="action", action="store_const", const=pin_oaf,
+                      help="Lock the selected OAF group in the installed rootfs")
+    mode.add_argument("--compile", dest="action", action="store_const", const=compile_packages,
+                      help="Check standalone APKs and compile the remaining packages")
+    parser.set_defaults(action=prefer)
     args = parser.parse_args(argv)
     try:
-        (pin_oaf if args.pin_oaf else prefer)(args.source)
+        args.action(args.source)
     except DownloadError as error:
         print(f"::error::{error}", file=sys.stderr)
         return 75

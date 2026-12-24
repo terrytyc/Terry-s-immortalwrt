@@ -48,9 +48,22 @@ jobs:
       - name: Resolve published third-party releases
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/third-party-releases.py resolve "$SOURCE_DIR" > /dev/null
+        run: |
+          python3 scripts/third-party-releases.py resolve "$SOURCE_DIR" > /dev/null
+          python3 scripts/core_releases.py resolve "$SOURCE_DIR"
       - name: Configure the firmware
-        run: bash scripts/configure-firmware.sh "$SOURCE_DIR"
+        run: |
+          command -v gpgv >/dev/null || sudo apt-get install -y --no-install-recommends gpgv
+          bash scripts/configure-firmware.sh "$SOURCE_DIR"
+          {
+            echo '### 本次核心程序来源'
+            echo
+            jq -r '.cores | to_entries[] | if .value.fallback then
+              "- \(.key) 沿用 ImmortalWrt 稳定版（\(.value.fallback)）"
+              else "- \(.key) [\(.value.version)](\(.value.url)) 已通过上游校验和离线配置测试" end' \
+              "$SOURCE_DIR/.terry-core-releases.json"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Preflight the resolved OpenAppFilter templates
         run: |
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends lua5.1
@@ -59,6 +72,8 @@ jobs:
         id: configure
         run: |
           bash scripts/checkpoint-key.sh "$SOURCE_DIR" >> "$GITHUB_OUTPUT"
+          jq -r '"待校验的独立工具 APK（\(.standalone | length) 个）　\(.standalone | keys | join("、"))"' \
+            "$SOURCE_DIR/.terry-package-inputs.json" >> "$GITHUB_STEP_SUMMARY"
           jq -r '"具备独立重编条件的 LuCI 应用（\(.leaves|length) 个）：\(.leaves|keys|map(split("/")[-1])|join("、"))。"' \
             "$SOURCE_DIR/.terry-package-inputs.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Snapshot this run's resolved sources

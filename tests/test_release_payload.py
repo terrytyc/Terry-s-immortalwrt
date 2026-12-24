@@ -2,6 +2,7 @@ import copy
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -127,6 +128,35 @@ class Payloads(unittest.TestCase):
         self.src.write_bytes(b"changed")
         with self.assertRaises(mod.ValidationError):
             self.upload()
+
+    def test_component_baseline_is_sealed_without_extra_assets(self):
+        path = self.tmp / "components.json"
+        baseline = dict(schema=1, packages={"kernel": ["6.12.103", "source", "feeds/base"]},
+                        sources={}, fixes={}, checkpoints={})
+        path.write_text(json.dumps(baseline))
+        mod.upload(self.api, TAG, self.src, "image.zip", path)
+        self.assertEqual(set(self.api.objects), {"image.zip", "manifest.json"})
+        src = mod.source(self.api, TAG, SHA)
+        data, _ = mod.sealed(self.api, self.api.release, src)
+        self.assertEqual(data["components"], baseline)
+        mod.download(self.api, "31", self.dest)
+        self.assertEqual(self.src.read_bytes(), self.dest.read_bytes())
+        baseline["packages"]["kernel"][0] = "6.12.104"
+        path.write_text(json.dumps(baseline))
+        with self.assertRaisesRegex(mod.ValidationError, "different payload"):
+            mod.upload(self.api, TAG, self.src, "image.zip", path)
+
+    def test_reject_unrelated_or_oversized_component_data_before_publishing(self):
+        path = self.tmp / "components.json"
+        for bad in ('{"username":"forbidden"}', 'x' * (mod.BUFFER + 1)):
+            path.write_text(bad)
+            with self.assertRaises(mod.ValidationError):
+                mod.upload(self.api, TAG, self.src, "image.zip", path)
+            self.assertIsNone(self.api.release)
+        path.write_text('{}')
+        with self.assertRaises(mod.ValidationError):
+            mod.upload(self.api, "terry-ci-checkpoint-rust-17-2-" + "a"*64, self.src, "state.tar.zst", path)
+        self.assertIsNone(self.api.release)
 
     def test_multipart_and_atomic_corruption_failure(self):
         with patch.object(mod, "PART_BYTES", 10):

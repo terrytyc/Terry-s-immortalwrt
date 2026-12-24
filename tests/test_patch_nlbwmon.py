@@ -110,9 +110,29 @@ class Nlbwmon(unittest.TestCase):
         patched = module.patch(VIEW)
         self.assertEqual(module.patch(patched), patched)
         for source in (VIEW + VIEW, VIEW + patched, VIEW.replace("loadPeriods()", "getPeriods()"),
-                       patched.replace("timeout:5000", "timeout:30")):
+                       patched.replace("timeout:5000", "timeout:30"), VIEW + "this.loadOUI();",
+                       VIEW.replace("cache:true", "cache:true,timeout:0"),
+                       VIEW.replace("e.innerHTML=val1", "unknown(val1)")):
             with self.assertRaises(ValueError):
                 module.patch(source)
+
+    def test_native_background_oui_and_partially_improved_display(self):
+        # The newer upstream view launches this separately before its other three requests.
+        newer = VIEW.replace(module.BLOCKING, "load(){this.loadOUI();return Promise.all(["
+                             "this.loadHosts(),this.loadPeriods(),this.loadData()]);}")
+        for original, status in ((VIEW, "patched"), (newer, "native")):
+            original = original.replace("cache:true", "cache:true,timeout:3000")
+            original = original.replace("e.innerHTML=val1", "e.textContent=val1")
+            original = original.replace("hostInfo[hint[0]]", "hostInfo[hint[0].toUpperCase()]")
+            result, states = module.prepare(original)
+            self.assertEqual(states, {"oui": status, "aliases": "patched"})
+            self.assertEqual(result.count("this.loadOUI()"), 1)
+            self.assertIn("cache:true,timeout:3000", result)
+            self.assertIn("terryhosts.reservations()", result)
+            self.assertEqual(module.patch(result), result)
+            self.assertEqual(module.prepare(result)[1]["aliases"], "unchanged")
+            plan = fixes.plan("display.js", original, result)
+            self.assertEqual(fixes.undo_edits(plan, result), original)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node.js")
     def test_names_and_optional_oui(self):
