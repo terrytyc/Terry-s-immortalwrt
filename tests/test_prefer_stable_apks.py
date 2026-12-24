@@ -37,12 +37,14 @@ def curl_fixture(args, **kwargs):
 
 class Transfers(unittest.TestCase):
     def test_manager_release_must_match_both_entries_in_the_signed_feed(self):
-        assets = {name: {"name": name + "-4.0.0.apk", "size": 123}
-                  for name in stable.core_releases.MANAGER}
-        release = {"tag": "v4.0.0", "assets": assets}
-        rows = [{"name": name, "version": "4.0.0", "arch": "noarch", "file-size": 123, "hashes": "a" * 64}
-                for name in assets]
-        for change in (None, {"version": "3.9.0"}, {"file-size": 122}, {"arch": "x86_64"}, {"hashes": "invalid"}):
+        gh = stable.core_releases.github
+        assets = {name: {"name": gh.manager_asset(name, "4.0.2"), "size": 123}
+                  for name in gh.packages("adguardhome")}
+        release = {"tag": "v4.0.2", "assets": assets}
+        rows = [{"name": name, "version": "4.0.2-r1" if name == gh.MANAGER_MAIN else "4.0.2",
+                 "arch": "x86_64" if name == gh.MANAGER_MAIN else "noarch",
+                 "file-size": 123, "hashes": "a" * 64} for name in assets]
+        for change in (None, {"version": "4.0.2"}, {"file-size": 122}, {"arch": "noarch"}, {"hashes": "invalid"}):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 key = root / "files/etc/apk/keys/terrytyc-adguardhome.pem"
@@ -57,6 +59,7 @@ class Transfers(unittest.TestCase):
                     else:
                         result = stable.manager_index(root, "apk", root, release)
                         self.assertEqual(result, dict.fromkeys(assets, "a" * 64))
+                        self.assertTrue(download.call_args.args[0].endswith("/firmware/packages.adb"))
                         self.assertEqual(download.call_args.kwargs["verify"], ["apk", "--keys-dir", root / "manager-keys", "verify"])
 
     def test_stages_bounded_download_and_verifies_before_publishing(self):
@@ -137,6 +140,14 @@ class Transfers(unittest.TestCase):
 
 
 class Policy(unittest.TestCase):
+    def test_full_manager_is_the_only_native_ui_exception(self):
+        old = pkg("luci-app-adguardhome-manager", "4.0.2", "noarch")
+        full = dict(old, version="4.0.2-r1", arch="x86_64")
+        self.assertEqual(stable.compatible(old, full, set()), "")
+        for change in ({"arch": "aarch64"}, {"version": "4.0.3-r1"}, {"depends": ["libc", "extra"]}):
+            self.assertTrue(stable.compatible(old, dict(full, **change), set()))
+        self.assertTrue(stable.compatible(dict(old, name="luci-app-oaf"), dict(full, name="luci-app-oaf"), set()))
+
     def test_luci_runtime_requires_matching_commit_and_exact_recipe_version(self):
         commit = "4b4ebd805036409f37529d20c604cd795fa762b8"
         version = "26.341.31759~" + commit[:7]

@@ -57,6 +57,16 @@ def packages(key):
     return (*names, "appfilter") if key == "oaf" else names
 
 
+MANAGER_MAIN, MANAGER_ZH = packages("adguardhome")
+
+
+def manager_asset(package, version):
+    if package == MANAGER_MAIN:
+        return f"{package}-{version}-r1-x86_64-full.apk"
+    require(package == MANAGER_ZH, "Unexpected manager package")
+    return f"{package}-{version}.apk"
+
+
 def apk_name(package, name):
     if package == "pushbot-bark-crypto":
         # The standalone release contains several native APKs and IPKs.
@@ -149,7 +159,8 @@ def release_source(key, release):
     require(positive(release["id"]), "Invalid release ID")
     found = {"repo": repo, "release_id": release["id"], "tag": tag, "assets": {}}
     for package in packages(key):
-        candidates = [a for a in release["assets"] if a.get("state") == "uploaded" and apk_name(package, a["name"])]
+        candidates = [a for a in release["assets"] if a.get("state") == "uploaded" and apk_name(package, a["name"])
+                      and (key != "adguardhome" or a["name"] == manager_asset(package, tag[1:]))]
         if len(candidates) != 1:
             continue  # Missing or ambiguous binary: retain this exact release's source recipe.
         asset = candidates[0]
@@ -200,8 +211,8 @@ def validate(receipt):
         require(isinstance(record["assets"], dict), "Invalid APK list")
         if key == "adguardhome":
             require(set(record["assets"]) == set(packages(key)) and
-                    all(a["name"] == f"{p}-{tag[1:]}.apk" for p, a in record["assets"].items()),
-                    "Expected the two signed AdGuard Home Manager release APKs")
+                    all(a["name"] == manager_asset(p, tag[1:]) for p, a in record["assets"].items()),
+                    "Expected the signed full AdGuard Home Manager and matching Chinese APK")
         for package, asset in record["assets"].items():
             name = asset["name"]
             require(package in packages(key) and apk_name(package, name) and match(SAFE_NAME, name)

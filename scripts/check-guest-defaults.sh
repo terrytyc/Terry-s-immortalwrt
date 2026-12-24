@@ -145,10 +145,12 @@ stable_feeds() {
     [ "$official" = 1 ] && [ "$found" = 1 ] && [ "$managers" = 1 ]
 }
 adguardhome_manager() {
-    local file
-    for file in /usr/bin/AdGuardHome /usr/libexec/agh-manager/AdGuardHome /etc/luci-app-adguardhome-core/active; do
-        [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
-    done
+    local share=/usr/share/luci-app-adguardhome
+    [ ! -e /usr/bin/AdGuardHome ] && [ ! -L /usr/bin/AdGuardHome ] &&
+        [ -s "$share/bootstrap.tar.gz" ] &&
+        [ -x /usr/libexec/agh-manager/AdGuardHome ] &&
+        /bin/sh "$share/core-manager.sh" trusted &&
+        ! pidof AdGuardHome >/dev/null 2>&1 || return 1
     [ -x /usr/bin/gpgv2 ] && [ -x /usr/bin/curl ] && [ -s /etc/ssl/certs/ca-certificates.crt ] &&
         [ -x /etc/init.d/AdGuardHome ] && eq aghmanager.config.enabled 0 &&
         [ -s /usr/share/luci-app-adguardhome/core-release.uc ] &&

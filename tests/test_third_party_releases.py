@@ -32,8 +32,9 @@ def release(key, tag, *names):
 
 def receipt():
     sources = {}
-    key, tag = "adguardhome", "v4.0.0"
-    names = [p + "-4.0.0.apk" for p in releases.packages(key)]
+    key, tag = "adguardhome", "v4.0.2"
+    names = [releases.manager_asset(p, "4.0.2") for p in releases.packages(key)]
+    names.append("luci-app-adguardhome-manager-4.0.2.apk")
     sources[key] = dict(releases.release_source(key, release(key, tag, *names)), commit=SHA)
     for key, tag in {"oaf": "v7.0.2", "pushbot": "luci-app-pushbot-v6.01-r26"}.items():
         name = f"luci-app-{key}-1-r1.apk"
@@ -51,6 +52,12 @@ class ThirdPartyReleases(unittest.TestCase):
         data = releases.validate(receipt())
         assets = data["sources"]["adguardhome"]["assets"]
         self.assertEqual(set(assets), {"luci-app-adguardhome-manager", "luci-i18n-adguardhome-manager-zh-cn"})
+        self.assertEqual(assets[releases.MANAGER_MAIN]["name"],
+                         "luci-app-adguardhome-manager-4.0.2-r1-x86_64-full.apk")
+        bad = receipt()
+        bad["sources"]["adguardhome"]["assets"][releases.MANAGER_MAIN]["name"] = releases.MANAGER_MAIN + "-4.0.2.apk"
+        with self.assertRaisesRegex(ValueError, "Manager"):
+            releases.validate(bad)
         del assets["luci-i18n-adguardhome-manager-zh-cn"]
         with self.assertRaisesRegex(ValueError, "Manager"):
             releases.validate(data)

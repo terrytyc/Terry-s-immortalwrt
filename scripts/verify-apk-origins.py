@@ -105,9 +105,13 @@ def collect(root, manifest, database):
     require(seen == installed.keys(), "Image package manifest and installed APK database list different packages.")
     if seen & core_releases.MANAGER:
         manager = [p for p in packages if p["name"] in core_releases.MANAGER]
-        require(len(manager) == 2 and len({p["version"] for p in manager}) == 1 and
-                all(p["kind"] == "third-party" and p["source"] == core_releases.github.public_url(
-                    "terrytyc/luci-app-adguardhome", "v" + p["version"], p["name"] + "-" + p["version"] + ".apk")
+        gh = core_releases.github
+        versions = {p["name"]: p["version"] for p in manager}
+        version = versions.get(gh.MANAGER_ZH, "")
+        require(gh.belongs("adguardhome", "v" + version) and versions.get(gh.MANAGER_MAIN) == version + "-r1" and
+                all(p["kind"] == "third-party" and p["arch"] == ("x86_64" if p["name"] == gh.MANAGER_MAIN else "noarch")
+                    and p["source"] == gh.public_url("terrytyc/luci-app-adguardhome", "v" + version,
+                                                     gh.manager_asset(p["name"], version))
                     for p in manager), "Unexpected AdGuard Home Manager provider")
     luci_cohort.verify(root, packages)
     cores = {p["name"]: p for p in packages if p["kind"] == "upstream-core"}

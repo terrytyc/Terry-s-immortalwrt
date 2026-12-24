@@ -210,7 +210,11 @@ def command_files(package):
 
 
 def compatible(local, candidate, selected, standalone=False):
-    if local["name"] != candidate["name"] or local["arch"] != candidate["arch"] or local["arch"] not in ("x86_64", "noarch"):
+    # The release includes the native bootstrap archive. The source recipe
+    # contributes its noarch replacement to the image dependency solver.
+    bootstrap = (local["name"] == core_releases.github.MANAGER_MAIN and local["arch"] == "noarch"
+                 and candidate["arch"] == "x86_64" and candidate["version"] == local["version"] + "-r1")
+    if local["name"] != candidate["name"] or (not bootstrap and local["arch"] != candidate["arch"]) or local["arch"] not in ("x86_64", "noarch"):
         return "different package or target architecture"
     name = local["name"]
     if name in THIRD:
@@ -232,7 +236,7 @@ def compatible(local, candidate, selected, standalone=False):
     if name == "luci-app-passwall" and not (proposed - previous).issubset(selected):
         return "PassWall would add unselected dependencies"
     # Removed simple dependencies must still be selected by the image. Added constraints are checked by apk's solver.
-    if previous != proposed and (not ui or not (previous - proposed).issubset(selected)):
+    if previous != proposed and (bootstrap or not ui or not (previous - proposed).issubset(selected)):
         return "different runtime dependencies or ABI"
     return ""
 
@@ -329,7 +333,7 @@ def manager_index(root, apk, work, project):
             "Unexpected AdGuard Home Manager signing key")
     (keys / key.name).write_bytes(key.read_bytes())
     index = work / "manager.adb"
-    download("https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb", index,
+    download("https://terrytyc.github.io/luci-app-adguardhome/firmware/packages.adb", index,
              verify=[apk, "--keys-dir", keys, "verify"])
     entries = json.loads(run([apk, "adbdump", "--format", "json", index]))["packages"]
     names = core_releases.MANAGER
@@ -337,9 +341,13 @@ def manager_index(root, apk, work, project):
             "Missing or ambiguous AdGuard Home Manager APKs")
     require(core_releases.github.belongs("adguardhome", project["tag"]), "Unexpected manager release")
     for row in entries:
-        asset = project["assets"][row["name"]]
-        require(row["arch"] == "noarch" and row["version"] == project["tag"][1:] and
-                row["file-size"] == asset["size"] and filename(row) == asset["name"] and HEX.fullmatch(row["hashes"]),
+        name, version = row["name"], project["tag"][1:]
+        asset = project["assets"][name]
+        main = name == core_releases.github.MANAGER_MAIN
+        require(row["arch"] == ("x86_64" if main else "noarch") and
+                row["version"] == version + ("-r1" if main else "") and
+                row["file-size"] == asset["size"] and HEX.fullmatch(row["hashes"]) and
+                core_releases.github.manager_asset(name, version) == asset["name"],
                 "AdGuard Home Manager feed differs from the release")
     return {row["name"]: row["hashes"] for row in entries}
 
@@ -606,7 +614,7 @@ def prefer(root):
                 candidate = Package(meta, dest, "third-party", asset["url"], "designated release asset SHA256", asset["sha256"])
                 if name in manager:
                     candidate.identity = manager[name]
-                    candidate.reason = "signed AdGuard Home Manager feed, APK signature and release SHA256"
+                    candidate.reason = "signed AdGuard Home firmware index, APK signature and release SHA256"
             else:
                 area = "targets/x86/64" if pkg.path.is_relative_to(root / "bin/targets") else "packages/x86_64"
                 candidate = catalog.get((area, pkg.path.parent.name, name))
