@@ -1,4 +1,4 @@
-"""Package verified Linux amd64 releases using the stable feed's native APK definitions."""
+"""Seed the managed AdGuard Home executable and repackage verified Xray for x86_64."""
 
 import argparse
 import base64
@@ -29,6 +29,10 @@ AGH_KEY = "28645AC9776EC4C00BCE2AFC0FE641E7235E2EC6"
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
 LIMIT = 96 * 1024**2
 MARKER = "# Terry upstream core "
+MANAGER = set(github.packages("adguardhome"))
+LEGACY = {"adguardhome", "luci-app-adguardhome", "luci-i18n-adguardhome-zh-cn"}
+ACTIVE = "etc/luci-app-adguardhome-core/active"
+MANAGED_BIN = "usr/libexec/agh-manager/AdGuardHome"
 require = github.require
 
 
@@ -74,6 +78,7 @@ def resolve(root):
             if error.code != 404:
                 raise
             entries[name] = {"fallback": "no published release"}
+    require("fallback" not in entries["adguardhome"], "Missing stable AdGuard Home release assets")
     write(root, entries, "resolved")
 
 
@@ -88,7 +93,7 @@ def read(root, stage):
             "Incomplete upstream core receipt")
     for name, info in receipt["cores"].items():
         if "fallback" in info:
-            require(set(info) == {"fallback"} and info["fallback"], "Invalid core fallback")
+            require(name == "xray-core" and set(info) == {"fallback"} and info["fallback"], "Invalid core fallback")
         else:
             validate(name, info)
     return receipt["cores"]
@@ -167,6 +172,7 @@ def recipe(root, name):
 
 def repackage(name, data, tag):
     """Leave the distribution's package definitions, service files and config ownership intact."""
+    require(name == "xray-core", "Only Xray has an APK recipe")
     binary = PROJECTS[name][3]
     match = re.search(r"^PKG_NAME:=" + name + r"\nPKG_VERSION:=(" + VERSION + r")\nPKG_RELEASE:=([0-9]+)$", data, re.M)
     if not match or data.count("include ../../lang/golang/golang-package.mk") != 1:
@@ -175,7 +181,7 @@ def repackage(name, data, tag):
     if tuple(map(int, version.split("."))) < tuple(map(int, match[1].split("."))):
         return None
     revision = match[2] if version == match[1] else "1"
-    # Retain the metadata but remove Go dependencies and downloads, including the separate AdGuard web bundle.
+    # Retain the Xray package metadata but remove Go dependencies and downloads.
     header, body = data.split("include ../../lang/golang/golang-package.mk")
     if ("include $(INCLUDE_DIR)/package.mk" not in header or "define " in header
             or not re.search(r"^PKG_BUILD_DEPENDS:=golang[0-9.]*/host$", header, re.M)
@@ -185,15 +191,8 @@ def repackage(name, data, tag):
     if not any(line.startswith("PKG_LICENSE:=") for line in metadata):
         return None
     body = body.replace("$(GO_ARCH_DEPENDS)", "@TARGET_x86_64")
-    if name == "adguardhome":
-        body = re.sub(r"^define Download/adguardhome-frontend\n.*?^endef\n\s*define Build/Prepare\n.*?^endef\n",
-                      "", body, flags=re.M | re.S)
-        body = body.replace("$(eval $(call Download,adguardhome-frontend))\n", "")
-        body = body.replace("$(eval $(call GoBinPackage,adguardhome))\n", "")
-        install = "\t$(call GoPackage/Package/Install/Bin,$(1))"
-    else:
-        install = ("\t$(call GoPackage/Package/Install/Bin,$(PKG_INSTALL_DIR))\n\t$(INSTALL_DIR) $(1)/usr/bin/\n"
-                   "\t$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/main $(1)/usr/bin/xray")
+    install = ("\t$(call GoPackage/Package/Install/Bin,$(PKG_INSTALL_DIR))\n\t$(INSTALL_DIR) $(1)/usr/bin/\n"
+               "\t$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/main $(1)/usr/bin/xray")
     if body.count(f"define Package/{name}/install\n" + install + "\n") != 1:
         return None
     body = body.replace(install, "\t$(INSTALL_DIR) $(1)/usr/bin\n"
@@ -208,6 +207,30 @@ def repackage(name, data, tag):
     return result, version + "-r" + revision
 
 
+def active_record(info):
+    require(github.match(github.DIGEST, info["binary_sha256"]), "Invalid AdGuard Home overlay digest")
+    return f"{info['binary_sha256']} {info['tag'][1:]}\n".encode("ascii")
+
+
+def seed_manager(files, binary, info):
+    # The image builder normalizes files/ ownership to root at assembly.
+    # Keep both files outside APK ownership and outside sysupgrade keep lists.
+    active = files / ACTIVE
+    dest = files / MANAGED_BIN
+    active.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    active.parent.chmod(0o700)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.parent.chmod(0o755)
+    with tempfile.TemporaryDirectory(dir=files) as private:
+        tmp = Path(private) / "new"
+        shutil.copyfile(binary, tmp)
+        tmp.chmod(0o755)
+        tmp.replace(dest)
+        tmp.write_bytes(active_record(info))
+        tmp.chmod(0o600)
+        tmp.replace(active)
+
+
 def prepare(root):
     if not (root / RECEIPT).exists():
         resolve(root)
@@ -215,15 +238,20 @@ def prepare(root):
     for name, info in entries.items():
         if "fallback" in info:
             continue
-        path = recipe(root, name)
-        plan = repackage(name, path.read_text(), info["tag"])
-        if (path.parent / "patches").exists() or not plan:
-            entries[name] = {"fallback": "newer stable recipe, local patches or unfamiliar package layout"}
-            continue
+        if name == "xray-core":
+            path = recipe(root, name)
+            plan = repackage(name, path.read_text(), info["tag"])
+            if (path.parent / "patches").exists() or not plan:
+                entries[name] = {"fallback": "newer stable recipe, local patches or unfamiliar package layout"}
+                continue
         with tempfile.TemporaryDirectory() as temp:
             binary = extract(name, info, Path(temp))
             probe(name, binary, info["tag"][1:])
             digest = sha(binary.read_bytes())
+            if name == "adguardhome":
+                info.update(binary_sha256=digest, version=info["tag"][1:])
+                seed_manager(root / "files", binary, info)
+                continue
             updated, version = plan
             shutil.copyfile(binary, path.parent / "terry-core.bin")
             path.write_text(updated.replace("@SHA256@", digest))
@@ -241,31 +269,39 @@ def prepare(root):
 
 
 def selected(root):
+    """Upstream cores tracked in the APK inventory. AdGuard Home is an overlay."""
     config = (root / ".config").read_text().splitlines()
-    wanted = {name for name in PROJECTS if f"CONFIG_PACKAGE_{name}=y" in config}
-    if not wanted:
+    require(not any(f"CONFIG_PACKAGE_{name}=y" in config for name in LEGACY), "Legacy AdGuard Home package")
+    if "CONFIG_PACKAGE_xray-core=y" not in config:
         return {}
-    entries = read(root, "prepared")
-    results = {}
-    for name in wanted:
-        info = entries[name]
-        data = recipe(root, name).read_text()
-        if "fallback" in info:
-            require(MARKER not in data, "Unreported upstream core")
-            continue
-        require(github.match(github.DIGEST, info["binary_sha256"])
-                and data.startswith(MARKER + info["binary_sha256"] + "\n")
-                and github.match(re.escape(info["tag"][1:]) + "-r[0-9]+", info["version"]),
-                f"Core receipt mismatch for {name}")
-        results[name] = info
-    return results
+    info = read(root, "prepared")["xray-core"]
+    data = recipe(root, "xray-core").read_text()
+    if "fallback" in info:
+        require(MARKER not in data, "Unreported upstream core")
+        return {}
+    require(github.match(github.DIGEST, info["binary_sha256"])
+            and data.startswith(MARKER + info["binary_sha256"] + "\n")
+            and github.match(re.escape(info["tag"][1:]) + "-r[0-9]+", info["version"]),
+            "Core receipt mismatch for xray-core")
+    return {"xray-core": info}
 
 
 def verify(root, image):
-    for name, info in selected(root).items():
-        path = image / "usr/bin" / PROJECTS[name][3]
+    records = selected(root)
+    config = (root / ".config").read_text().splitlines()
+    require(all(f"CONFIG_PACKAGE_{name}=y" in config for name in MANAGER), "Missing AdGuard Home Manager")
+    records["adguardhome"] = read(root, "prepared")["adguardhome"]
+    for name, info in records.items():
+        path = image / (MANAGED_BIN if name == "adguardhome" else "usr/bin/xray")
         require(path.is_file() and not path.is_symlink() and os.access(path, os.X_OK)
                 and sha(path.read_bytes()) == info["binary_sha256"], f"Delivered {name} executable mismatch")
+        if name == "adguardhome":
+            active = image / ACTIVE
+            require(active.is_file() and not active.is_symlink() and active.read_bytes() == active_record(info),
+                    "Invalid AdGuard Home active receipt")
+            for file, mode in ((path, 0o755), (active, 0o600)):
+                st = file.stat()
+                require(stat.S_IMODE(st.st_mode) == mode and st.st_nlink == 1, "Invalid AdGuard Home file mode")
         print(f"Verified {name} {info['version']} ({info['url']})")
 
 

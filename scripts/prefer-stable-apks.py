@@ -34,7 +34,7 @@ PASSWALL = {
     "v2ray-plugin": ("v2ray-plugin", "usr/bin/v2ray-plugin"),
 }
 THIRD = {
-    "luci-app-adguardhome": "adguardhome", "luci-i18n-adguardhome-zh-cn": "adguardhome",
+    **dict.fromkeys(core_releases.MANAGER, "adguardhome"),
     "luci-app-oaf": "oaf", "luci-i18n-oaf-zh-cn": "oaf", "appfilter": "oaf", "kmod-oaf": "oaf",
     "luci-app-pushbot": "pushbot", "luci-i18n-pushbot-zh-cn": "pushbot",
     "pushbot-bark-crypto": "pushbot-bark-crypto",
@@ -320,6 +320,30 @@ def passwall_candidates(apk, work, release, local, catalog, selected):
     return result
 
 
+def manager_index(root, apk, work, project):
+    """Bind the two GitHub release assets to the same signed APK feed."""
+    keys = work / "manager-keys"
+    keys.mkdir()
+    key = root / "files/etc/apk/keys/terrytyc-adguardhome.pem"
+    require(digest(key) == "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525",
+            "Unexpected AdGuard Home Manager signing key")
+    (keys / key.name).write_bytes(key.read_bytes())
+    index = work / "manager.adb"
+    download("https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb", index,
+             verify=[apk, "--keys-dir", keys, "verify"])
+    entries = json.loads(run([apk, "adbdump", "--format", "json", index]))["packages"]
+    names = core_releases.MANAGER
+    require(len(entries) == len(names) and {row["name"] for row in entries} == set(project["assets"]) == names,
+            "Missing or ambiguous AdGuard Home Manager APKs")
+    require(core_releases.github.belongs("adguardhome", project["tag"]), "Unexpected manager release")
+    for row in entries:
+        asset = project["assets"][row["name"]]
+        require(row["arch"] == "noarch" and row["version"] == project["tag"][1:] and
+                row["file-size"] == asset["size"] and filename(row) == asset["name"] and HEX.fullmatch(row["hashes"]),
+                "AdGuard Home Manager feed differs from the release")
+    return {row["name"]: row["hashes"] for row in entries}
+
+
 def world(root):
     target, = root.glob("staging_dir/target-*")
     pkginfo = target / "pkginfo"
@@ -387,6 +411,7 @@ def apply(root, apk, work, local, candidates, requested):
     chosen = select_solvable(local, candidates, lambda packages: solve(apk, work, packages, requested))
     required = {n for n, p in candidates.items() if n in PASSWALL and p.kind == "third-party"}
     require(required <= chosen.keys(), "Unsatisfied PassWall packages: " + ", ".join(sorted(required - chosen.keys())))
+    require((core_releases.MANAGER & local.keys()) <= chosen.keys(), "Unsatisfied signed AdGuard Home Manager APKs")
     final = local | chosen
     # Read identities from the same population consumed by the offline solver and the image installer.
     final_check = solve(apk, work, final, requested)
@@ -440,17 +465,23 @@ def mark_cores(local, records):
                       + record["sha256"] + ", binary sha256=" + record["binary_sha256"])
 
 
-def pin_oaf(root):
+def pin_projects(root):
     # Apply after package/install, including when the APKs came from a checkpoint.
     # The official date-versioned appfilter sorts above the incompatible upstream release.
     world, = root.glob("build_dir/target-*/root-x86/etc/apk/world")
     patches = PatchSet(root)
     receipt = json.loads(patches.read_bytes(root / ".terry-apk-origins.json"))
-    selected = [p for p in receipt["packages"] if THIRD.get(p["name"]) == "oaf"]
+    selected = [p for p in receipt["packages"] if THIRD.get(p["name"]) in {"oaf", "adguardhome"}]
     rows = {p["name"]: p for p in selected}
-    require(len(rows) == len(selected), "Duplicate OpenAppFilter provider")
+    require(len(rows) == len(selected), "Duplicate project APK provider")
     content = patches.read_text(world)
     for name, project in THIRD.items():
+        if project == "adguardhome":
+            require(rows.get(name, {}).get("kind") == "third-party", "Missing signed AdGuard Home Manager APK")
+            pattern = rf"^{re.escape(name)}(?:@terrytyc)?$"
+            content, count = re.subn(pattern, name + "@terrytyc", content, flags=re.M)
+            require(count == 1, "Unexpected AdGuard Home Manager APK world entry")
+            continue
         if project != "oaf":
             continue
         row = rows.get(name)
@@ -524,11 +555,16 @@ def prefer(root):
     receipt = json.loads((root / ".terry-third-party-releases.json").read_bytes())
     require(receipt["schema"] == 1 and set(receipt["sources"]) == set(THIRD.values()), "Missing designated third-party releases")
     requested, selected = world(root)
+    require(not selected & core_releases.LEGACY, "Legacy AdGuard Home package selected")
     local = local_packages(root, apk, receipt["sources"])
     mark_cores(local, core_releases.selected(root))
     standalone_apks.restored(root, local, OFFICIAL + "/" + release, digest)
     with tempfile.TemporaryDirectory(dir=root, prefix=".terry-apks-") as scratch:
         work = Path(scratch)
+        manager = {}
+        if core_releases.MANAGER & selected:
+            require(core_releases.MANAGER <= selected & local.keys(), "Missing AdGuard Home Manager packages")
+            manager = manager_index(root, apk, work, receipt["sources"]["adguardhome"])
         catalog = official_catalog(root, apk, work, release)
         passwall = passwall_candidates(apk, work, release, local, catalog, selected)
 
@@ -560,10 +596,15 @@ def prefer(root):
                         raise
                     raise DownloadError("GitHub download failed: " + name) from error
                 require(HEX.fullmatch(asset["sha256"]) and digest(dest) == asset["sha256"], "Third-party asset digest mismatch: " + name)
+                if name in manager:
+                    subprocess.run([apk, "--keys-dir", work / "manager-keys", "verify", dest], check=True)
                 meta = info(apk, dest)
                 require(meta["name"] == name, "Wrong release APK: " + name)
                 dest = dest.rename(asset_dir / filename(meta))
                 candidate = Package(meta, dest, "third-party", asset["url"], "designated release asset SHA256", asset["sha256"])
+                if name in manager:
+                    candidate.identity = manager[name]
+                    candidate.reason = "signed AdGuard Home Manager feed, APK signature and release SHA256"
             else:
                 area = "targets/x86/64" if pkg.path.is_relative_to(root / "bin/targets") else "packages/x86_64"
                 candidate = catalog.get((area, pkg.path.parent.name, name))
@@ -572,7 +613,7 @@ def prefer(root):
                 if pkg.kind == "official" and candidate.sha256 == pkg.sha256:
                     require(candidate.identity == pkg.identity, "Stable index changed for " + name)
                     return None
-                if (name in PASSWALL or name in {"adguardhome", "xray-core"}) and name in selected and older(
+                if (name in PASSWALL or name == "xray-core") and name in selected and older(
                         apk, candidate.meta["version"], pkg.meta["version"]):
                     pkg.reason = "local package is newer than both stable releases"
                     return None
@@ -602,8 +643,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--pin-oaf", dest="action", action="store_const", const=pin_oaf,
-                      help="Lock the selected OAF group in the installed rootfs")
+    mode.add_argument("--pin-projects", dest="action", action="store_const", const=pin_projects,
+                      help="Pin OAF versions and the AdGuard Home Manager feed in the installed rootfs")
     mode.add_argument("--compile", dest="action", action="store_const", const=compile_packages,
                       help="Check standalone APKs and compile the remaining packages")
     parser.set_defaults(action=prefer)

@@ -69,11 +69,29 @@ loop=$(sudo losetup --read-only --find --show --offset "$offset" --sizelimit "$l
 [[ $(sudo blkid -s TYPE -o value "$loop") == ext4 ]]
 sudo e2fsck -fn "$loop"
 # Recover the actual files and modes from the read-only delivery, not the staging tree.
-mkdir -p "$work/usr/bin"
-for command in AdGuardHome xray; do
-    sudo debugfs -R "dump -p /usr/bin/$command $work/usr/bin/$command" "$loop"
-    test -x "$work/usr/bin/$command"
+mkdir -p "$work/usr/bin" "$work/usr/libexec/agh-manager"
+for command in usr/libexec/agh-manager/AdGuardHome usr/bin/xray; do
+    sudo debugfs -R "dump -p /$command $work/$command" "$loop"
+    test -x "$work/$command"
 done
+# debugfs dump does not preserve the link count. Validate the actual ext4
+# metadata before copying the private receipt into the runner's 0700 directory.
+for entry in usr/libexec/agh-manager:0755 usr/libexec/agh-manager/AdGuardHome:0755 \
+    etc/luci-app-adguardhome-core:0700 etc/luci-app-adguardhome-core/active:0600; do
+    file=${entry%:*}
+    mode=${entry##*:}
+    metadata=$(sudo debugfs -R "stat /$file" "$loop")
+    grep -Eq 'User: +0 +Group: +0 ' <<< "$metadata"
+    if [[ $file == usr/libexec/agh-manager || $mode == 0700 ]]; then
+        grep -Eq "Type: directory +Mode: +$mode " <<< "$metadata"
+    else
+        grep -Eq "Type: regular +Mode: +$mode " <<< "$metadata"
+        grep -Eq '^Links: +1 ' <<< "$metadata"
+    fi
+done
+mkdir -m 0700 "$work/etc" "$work/etc/luci-app-adguardhome-core"
+# shellcheck disable=SC2024
+sudo debugfs -R 'cat /etc/luci-app-adguardhome-core/active' "$loop" > "$work/etc/luci-app-adguardhome-core/active"
 python3 "$project/scripts/core_releases.py" verify "${SOURCE_DIR:?}" "$work"
 # Check the delivered files even when compiled packages came from a checkpoint.
 for file in www/luci-static/resources/view/status/terry-onliner.js \

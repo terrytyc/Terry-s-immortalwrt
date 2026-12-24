@@ -26,7 +26,13 @@ def installed_packages(database):
         if not stanza.strip():
             continue
         fields = {}
+        directory = ""
         for line in stanza.splitlines():
+            if line.startswith("F:"):
+                directory = line[2:].strip("/")
+            if line.startswith("R:"):
+                require(directory + "/" + line[2:] not in {core_releases.MANAGED_BIN, core_releases.ACTIVE},
+                        "An APK owns an AdGuard Home managed file")
             if line[:2] in {"P:", "V:", "A:", "C:"}:
                 key, value = line.split(":", 1)
                 require(value and key not in fields, "Invalid package field in the installed database.")
@@ -69,6 +75,7 @@ def collect(root, manifest, database):
         require(all(old[field] == row[field] for field in ("sha256", "index_hash", "arch", "kind", "source")),
                 f"Conflicting APK origins for {key}.")
     installed = installed_packages(database)
+    require(not installed.keys() & core_releases.LEGACY, "Unexpected legacy AdGuard Home package")
     packages = []
     archives = []
     seen = set()
@@ -96,6 +103,12 @@ def collect(root, manifest, database):
         packages.append({k: v for k, v in row.items() if k != "path"})
     require(packages, "Empty firmware manifest.")
     require(seen == installed.keys(), "Image package manifest and installed APK database list different packages.")
+    if seen & core_releases.MANAGER:
+        manager = [p for p in packages if p["name"] in core_releases.MANAGER]
+        require(len(manager) == 2 and len({p["version"] for p in manager}) == 1 and
+                all(p["kind"] == "third-party" and p["source"] == core_releases.github.public_url(
+                    "terrytyc/luci-app-adguardhome", "v" + p["version"], p["name"] + "-" + p["version"] + ".apk")
+                    for p in manager), "Unexpected AdGuard Home Manager provider")
     luci_cohort.verify(root, packages)
     cores = {p["name"]: p for p in packages if p["kind"] == "upstream-core"}
     selected = core_releases.selected(root) if (root / ".config").exists() else {}

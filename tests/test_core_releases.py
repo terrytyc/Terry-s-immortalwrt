@@ -28,16 +28,9 @@ def recipe(name):
             "include ../../lang/golang/golang-package.mk\n"
             f"define Package/{name}\n  DEPENDS:=$(GO_ARCH_DEPENDS) +ca-bundle\nendef\n"
             f"define Package/{name}/conffiles\n/etc/config/example\nendef\n")
-    if name == "adguardhome":
-        base += ("define Download/adguardhome-frontend\n  URL:=$(FRONTEND_URL)\nendef\n"
-                 "define Build/Prepare\n\t$(call Build/Prepare/Default)\nendef\n"
-                 "define Package/adguardhome/install\n\t$(call GoPackage/Package/Install/Bin,$(1))\n")
-    else:
-        base += ("define Package/xray-core/install\n\t$(call GoPackage/Package/Install/Bin,$(PKG_INSTALL_DIR))\n"
-                 "\t$(INSTALL_DIR) $(1)/usr/bin/\n\t$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/main $(1)/usr/bin/xray\n")
+    base += ("define Package/xray-core/install\n\t$(call GoPackage/Package/Install/Bin,$(PKG_INSTALL_DIR))\n"
+             "\t$(INSTALL_DIR) $(1)/usr/bin/\n\t$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/main $(1)/usr/bin/xray\n")
     base += "\t$(INSTALL_BIN) ./files/example.init $(1)/etc/init.d/example\nendef\n"
-    if name == "adguardhome":
-        base += "$(eval $(call Download,adguardhome-frontend))\n$(eval $(call GoBinPackage,adguardhome))\n"
     return base + f"$(eval $(call BuildPackage,{name}))\n"
 
 
@@ -46,11 +39,11 @@ class CoreReleases(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        (self.root / ".config").write_text("CONFIG_PACKAGE_xray-core=y\nCONFIG_PACKAGE_adguardhome=y\n")
-        for name in cores.PROJECTS:
-            file = cores.recipe(self.root, name)
-            file.parent.mkdir(parents=True)
-            file.write_text(recipe(name))
+        (self.root / ".config").write_text("CONFIG_PACKAGE_xray-core=y\n" +
+                                          "".join(f"CONFIG_PACKAGE_{p}=y\n" for p in cores.MANAGER))
+        file = cores.recipe(self.root, "xray-core")
+        file.parent.mkdir(parents=True)
+        file.write_text(recipe("xray-core"))
 
     def test_stable_only_with_unique_assets_and_expected_download_urls(self):
         for field, value in (("draft", True), ("prerelease", True), ("published_at", None),
@@ -68,20 +61,22 @@ class CoreReleases(unittest.TestCase):
             cores.candidate("xray-core", data)
 
     def test_feed_revision_and_unknown_or_newer_recipes(self):
-        for name in cores.PROJECTS:
-            data = recipe(name)
-            self.assertIsNone(cores.repackage(name, data, "v0.99.3"))
-            self.assertIsNone(cores.repackage(name, data.replace("GoPackage", "Other"), "v1.0.2"))
-            self.assertIsNone(cores.repackage(name, data.replace("golang1.27/host", "newlib"), "v2.0.0"))
-            adapted, version = cores.repackage(name, data, "v1.0.1")
-            self.assertEqual(version, "1.0.1-r3")
-            self.assertIn("DEPENDS:=@TARGET_x86_64 +ca-bundle", adapted)
-            self.assertIn("$(1)/etc/init.d/example", adapted)
-            self.assertIn("/etc/config/example", adapted)
-            self.assertIn("$(1)/usr/bin/" + cores.PROJECTS[name][3], adapted)
-            self.assertIn("RSTRIP:=:", adapted)
-            self.assertNotRegex(adapted, "golang|GoPackage|GoBinPackage|Download,|FRONTEND_URL")
-            self.assertEqual(cores.repackage(name, data, "v1.0.10")[1], "1.0.10-r1")
+        with self.assertRaisesRegex(ValueError, "Only Xray"):
+            cores.repackage("adguardhome", "", "v1.0.3")
+        name = "xray-core"
+        data = recipe(name)
+        self.assertIsNone(cores.repackage(name, data, "v0.99.3"))
+        self.assertIsNone(cores.repackage(name, data.replace("GoPackage", "Other"), "v1.0.2"))
+        self.assertIsNone(cores.repackage(name, data.replace("golang1.27/host", "newlib"), "v2.0.0"))
+        adapted, version = cores.repackage(name, data, "v1.0.1")
+        self.assertEqual(version, "1.0.1-r3")
+        self.assertIn("DEPENDS:=@TARGET_x86_64 +ca-bundle", adapted)
+        self.assertIn("$(1)/etc/init.d/example", adapted)
+        self.assertIn("/etc/config/example", adapted)
+        self.assertIn("$(1)/usr/bin/" + cores.PROJECTS[name][3], adapted)
+        self.assertIn("RSTRIP:=:", adapted)
+        self.assertNotRegex(adapted, "golang|GoPackage|GoBinPackage|Download,|FRONTEND_URL")
+        self.assertEqual(cores.repackage(name, data, "v1.0.10")[1], "1.0.10-r1")
 
     def test_reject_corruption_in_archive_and_publisher_digest(self):
         candidate = cores.candidate("xray-core", release())
@@ -130,30 +125,49 @@ class CoreReleases(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "version mismatch"):
             cores.probe("xray-core", self.root / "xray", "26.12.22")
 
+    def test_no_distro_fallback_for_adguardhome(self):
+        with patch.object(cores.github, "get_json", side_effect=[dict(release("adguardhome"), assets=[]), release()]), \
+                self.assertRaisesRegex(ValueError, "Missing stable AdGuard"):
+            cores.resolve(self.root)
+        (self.root / ".config").write_text("CONFIG_PACKAGE_adguardhome=y\n")
+        with self.assertRaisesRegex(ValueError, "Legacy"):
+            cores.selected(self.root)
+
     def test_selected_receipt_binds_packaging_and_delivered_files(self):
         with self.assertRaises(FileNotFoundError):
             cores.selected(self.root)
         with patch.object(cores.github, "get_json", side_effect=[release("adguardhome", "v1.0.3"), release()]):
             cores.resolve(self.root)
-        (cores.recipe(self.root, "adguardhome").parent / "patches").mkdir()
-        binary = self.root / "usr/bin/xray"
+        image = self.root / "files"
+        binary = image / "usr/bin/xray"
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b"official")
         binary.chmod(0o755)
         with patch.object(cores, "extract", return_value=binary), patch.object(cores, "probe"), \
                 redirect_stdout(io.StringIO()) as log:
             cores.prepare(self.root)
-        self.assertIn("adguardhome keeps ImmortalWrt", log.getvalue())
-        self.assertEqual(cores.recipe(self.root, "adguardhome").read_text(), recipe("adguardhome"))
+        self.assertNotIn("adguardhome keeps ImmortalWrt", log.getvalue())
+        self.assertFalse(cores.recipe(self.root, "adguardhome").exists())
+        self.assertEqual(cores.read(self.root, "prepared")["adguardhome"]["version"], "1.0.3")
+        self.assertFalse((image / "usr/bin/AdGuardHome").exists())
+        managed = image / "usr/libexec/agh-manager/AdGuardHome"
+        active = image / "etc/luci-app-adguardhome-core/active"
+        self.assertEqual(managed.read_bytes(), b"official")
+        self.assertEqual(active.read_text(), cores.sha(b"official") + " 1.0.3\n")
+        for file, mode in ((active.parent, 0o700), (active, 0o600), (managed.parent, 0o755), (managed, 0o755)):
+            self.assertEqual(file.stat().st_mode & 0o777, mode)
         rows = cores.selected(self.root)
         self.assertEqual(set(rows), {"xray-core"})
         self.assertEqual(rows["xray-core"]["version"], "26.12.22-r1")
         self.assertIn(cores.sha(binary.read_bytes()), cores.recipe(self.root, "xray-core").read_text())
         with redirect_stdout(io.StringIO()):
-            cores.verify(self.root, self.root)
+            cores.verify(self.root, image)
+        active.write_text(cores.sha(b"official") + " 1.0.2\n")
+        with self.assertRaisesRegex(ValueError, "active receipt"):
+            cores.verify(self.root, image)
         binary.write_bytes(b"corrupted")
         with self.assertRaisesRegex(ValueError, "executable mismatch"):
-            cores.verify(self.root, self.root)
+            cores.verify(self.root, image)
         cores.recipe(self.root, "xray-core").write_text(recipe("xray-core"))
         with self.assertRaisesRegex(ValueError, "receipt mismatch"):
             cores.selected(self.root)

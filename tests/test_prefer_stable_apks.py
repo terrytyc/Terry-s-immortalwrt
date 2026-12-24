@@ -36,6 +36,29 @@ def curl_fixture(args, **kwargs):
 
 
 class Transfers(unittest.TestCase):
+    def test_manager_release_must_match_both_entries_in_the_signed_feed(self):
+        assets = {name: {"name": name + "-4.0.0.apk", "size": 123}
+                  for name in stable.core_releases.MANAGER}
+        release = {"tag": "v4.0.0", "assets": assets}
+        rows = [{"name": name, "version": "4.0.0", "arch": "noarch", "file-size": 123, "hashes": "a" * 64}
+                for name in assets]
+        for change in (None, {"version": "3.9.0"}, {"file-size": 122}, {"arch": "x86_64"}, {"hashes": "invalid"}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                key = root / "files/etc/apk/keys/terrytyc-adguardhome.pem"
+                key.parent.mkdir(parents=True)
+                key.write_bytes(b"fixture")
+                data = json.dumps({"packages": [dict(rows[0], **(change or {})), rows[1]]})
+                with patch.object(stable, "digest", return_value="c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525"), \
+                        patch.object(stable, "download") as download, patch.object(stable, "run", return_value=data):
+                    if change:
+                        with self.assertRaisesRegex(ValueError, "feed differs"):
+                            stable.manager_index(root, "apk", root, release)
+                    else:
+                        result = stable.manager_index(root, "apk", root, release)
+                        self.assertEqual(result, dict.fromkeys(assets, "a" * 64))
+                        self.assertEqual(download.call_args.kwargs["verify"], ["apk", "--keys-dir", root / "manager-keys", "verify"])
+
     def test_stages_bounded_download_and_verifies_before_publishing(self):
         with tempfile.TemporaryDirectory() as directory:
             dest = Path(directory) / "release.apk"
@@ -268,32 +291,36 @@ class Policy(unittest.TestCase):
             rows = [{"name": name, "version": version, "kind": "source",
                      "source": "https://github.com/destan19/OpenAppFilter/tree/abc"} for name, version in versions.items()]
             rows[2].update(kind="third-party", source="https://github.com/destan19/OpenAppFilter/releases/download/v7.1.4/luci.apk")
+            rows.extend(dict(name=n, kind="third-party") for n in sorted(stable.core_releases.MANAGER))
             receipt = root / ".terry-apk-origins.json"
             receipt.write_text(json.dumps({"packages": rows}))
-            other = "libc=1\nluci-app-adguardhome@terrytyc\nappfilter-extra\n"
+            other = "libc=1\nluci-app-adguardhome-manager\nluci-i18n-adguardhome-manager-zh-cn\nappfilter-extra\n"
             original = other + "appfilter@oaf=7.0.2-r1\nkmod-oaf\nluci-app-oaf\nluci-i18n-oaf-zh-cn\n"
             world.write_text(original)
-            stable.pin_oaf(root)
+            stable.pin_projects(root)
             with patch.object(os, "replace", side_effect=AssertionError("unexpected world rewrite")):
-                stable.pin_oaf(root)
-            self.assertEqual(world.read_text(), other + "".join(
+                stable.pin_projects(root)
+            tagged = "libc=1\nluci-app-adguardhome-manager@terrytyc\nluci-i18n-adguardhome-manager-zh-cn@terrytyc\nappfilter-extra\n"
+            self.assertEqual(world.read_text(), tagged + "".join(
                 name + ("@oaf" if name == "appfilter" else "") + "=" + version + "\n"
                 for name, version in versions.items()))
             receipt.write_text(json.dumps({"packages": [*rows, rows[0]]}))
             with self.assertRaisesRegex(ValueError, "Duplicate"):
-                stable.pin_oaf(root)
+                stable.pin_projects(root)
             for change in ({"kind": "official"}, {"version": "2026.04.20~569f93bf-r1"},
                            {"source": "https://github.com/not-the-selected-provider/"}):
                 world.write_text(original)
                 receipt.write_text(json.dumps({"packages": [dict(rows[0], **change), *rows[1:]]}))
                 with self.subTest(change=change), self.assertRaises(ValueError):
-                    stable.pin_oaf(root)
+                    stable.pin_projects(root)
                 self.assertEqual(world.read_text(), original)
 
     def test_image_kernel_and_designated_sources(self):
         for name in ("base-files", "kernel", "libc", "kmod-oaf", "kmod-nft-fullcone", "default-settings-chn"):
             self.assertTrue(stable.protected(pkg(name)))
-        self.assertFalse(stable.protected(pkg("adguardhome")))
+        self.assertNotIn("adguardhome", stable.THIRD)
+        self.assertEqual(stable.THIRD["luci-app-adguardhome-manager"], "adguardhome")
+        self.assertEqual(stable.THIRD["luci-i18n-adguardhome-manager-zh-cn"], "adguardhome")
         self.assertNotIn("luci-app-onliner", stable.THIRD)
 
     def test_ahead_of_published_command_favors_release_only_with_same_entrypoints_and_abi(self):

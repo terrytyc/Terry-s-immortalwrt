@@ -129,6 +129,8 @@ stable_feeds() {
     local dir=${1:-/etc/apk} pw2 urls url official=0 found=0
     pw2="https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-${release%.*}/x86_64/passwall2/packages.adb"
     [ "$(cat "$dir/repositories.d/passwall2.list")" = "$pw2" ] || return 1
+    [ "$(cat "$dir/repositories.d/terrytyc-adguardhome.list")" = '@terrytyc https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb' ] || return 1
+    echo "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525  $dir/keys/terrytyc-adguardhome.pem" | sha256sum -c - || return 1
     echo "52802b143489214e13b78f96599a147a638205cc22d9dd6d71229504e38ddc00  $dir/keys/openwrt-passwall-build.pem" | sha256sum -c - || return 1
     urls=$(grep -hsE '^[[:space:]]*https?://' "$dir/repositories" "$dir"/repositories.d/*.list)
     for url in $urls; do
@@ -139,6 +141,20 @@ stable_feeds() {
         esac
     done
     [ "$official" = 1 ] && [ "$found" = 1 ]
+}
+adguardhome_manager() {
+    local file=/usr/libexec/agh-manager/AdGuardHome active=/etc/luci-app-adguardhome-core/active
+    local digest version
+    [ -x /usr/bin/gpgv2 ] && [ -x /usr/bin/curl ] && [ -s /etc/ssl/certs/ca-certificates.crt ] &&
+        [ -f "$file" ] && [ ! -L "$file" ] && [ -x "$file" ] &&
+        [ -f "$active" ] && [ ! -L "$active" ] &&
+        [ -s /usr/share/luci-app-adguardhome/core-release.uc ] &&
+        [ -f /etc/config/aghmanager ] && [ ! -e /etc/config/adguardhome ] &&
+        grep -Fxq 'luci-app-adguardhome-manager@terrytyc' /etc/apk/world &&
+        grep -Fxq 'luci-i18n-adguardhome-manager-zh-cn@terrytyc' /etc/apk/world || return 1
+    read -r digest version < "$active" || return 1
+    echo "$digest  $file" | sha256sum -c - &&
+        [ "$("$file" --version)" = "AdGuard Home, version v$version" ]
 }
 oaf_pins() {
     awk '
@@ -467,6 +483,7 @@ done
 check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
 check stable-apk-feeds stable_feeds
+check adguardhome-manager adguardhome_manager
 check oaf-version-locks oaf_pins
 check luci-apk-repairs luci_repairs
 check pushbot-bark-crypto pushbot_bark_crypto

@@ -32,7 +32,7 @@ STATES = {"native": "上游已支持", "patched": "项目修复", "applied": "�
           "mixed": "上游和项目共同处理", "unchanged": "无需修改", "skipped": "已跳过", "unknown": "未记录"}
 FOCUS = {"kernel", "base-files", "ucode-mod-uloop", "luci-base", "luci-app-package-manager",
          "dnsmasq-full", "luci-app-nlbwmon", "luci-app-passwall", "xray-core", "sing-box",
-         "luci-app-adguardhome", "adguardhome", "luci-app-oaf", "luci-app-pushbot", "pushbot-bark-crypto"}
+         "luci-app-adguardhome-manager", "luci-app-oaf", "luci-app-pushbot", "pushbot-bark-crypto"}
 
 
 def snapshot(root):
@@ -123,6 +123,8 @@ def sources(path):
                 result["ImmortalWrt"] = m[1]
             elif m := re.match(r"intel-ucode \S+ (microcode-[0-9]+) ", line):
                 result["Intel microcode"] = m[1]
+            elif m := re.match(r"adguardhome-core \S+ (v[0-9]+\.[0-9]+\.[0-9]+) ", line):
+                result["AdGuard Home 核心（独立文件）"] = m[1]
     return result
 
 

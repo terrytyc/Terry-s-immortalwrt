@@ -44,10 +44,12 @@ class Reports(unittest.TestCase):
     def test_baseline_and_update(self):
         (self.tmp / "source-versions.txt").write_text("ImmortalWrt v25.12.2 git ref\n"
             "src-git-full base https://example.org^" + "1"*40 + "\n"
+            "adguardhome-core https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.3/bin v1.0.3 sha256=test\n"
             "intel-ucode https://example.org microcode-20261110 other\npassword=sensitive\n")
         self.cli(self.tmp)
         baseline = json.loads(self.baseline.read_bytes())
         self.assertEqual(baseline["sources"], {"ImmortalWrt": "v25.12.2", "base": "1"*12,
+                                               "AdGuard Home 核心（独立文件）": "v1.0.3",
                                                "Intel microcode": "microcode-20261110"})
         self.assertEqual(baseline["packages"]["adguardhome"], ["1.0.2-r1", "upstream-core", "AdguardTeam/AdGuardHome"])
         for path in (self.notes, self.baseline, self.tmp / "summary"):

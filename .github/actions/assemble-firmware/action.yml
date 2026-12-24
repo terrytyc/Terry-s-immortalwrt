@@ -57,7 +57,7 @@ runs:
         fi
         # Build the image and its manifest. profiles.json is for a firmware selector.
         make -C "$SOURCE_DIR" -j"$(nproc)" package/install V=s
-        python3 scripts/prefer-stable-apks.py --pin-oaf "$SOURCE_DIR"
+        python3 scripts/prefer-stable-apks.py --pin-projects "$SOURCE_DIR"
         roots=("$SOURCE_DIR"/build_dir/target-*/root-x86)
         [[ ${#roots[@]} -eq 1 && -d "${roots[0]}" ]]
         python3 scripts/component-report.py --snapshot "${roots[0]}"
@@ -113,8 +113,9 @@ runs:
           cat "$artifact/SHA256SUMS"
           cat "$RUNNER_TEMP/intel-ucode/version.txt"
           printf '\nSelected package versions:\n'
-          awk '$1 ~ /^(apk-openssl|dnsmasq-full|adguardhome|luci-app-adguardhome|luci-app-passwall|luci-app-oaf|luci-app-pushbot|pushbot-bark-crypto|sing-box|xray-core|kmod-wireguard|wireguard-tools|luci-proto-wireguard)$/ ||
+          awk '$1 ~ /^(apk-openssl|dnsmasq-full|luci-app-adguardhome-manager|luci-i18n-adguardhome-manager-zh-cn|luci-app-passwall|luci-app-oaf|luci-app-pushbot|pushbot-bark-crypto|sing-box|xray-core|kmod-wireguard|wireguard-tools|luci-proto-wireguard)$/ ||
                $1 ~ /^(ethtool-full|ss|tcpdump|drill|htop|fstrim|shadowsocks-rust-sslocal)$/ ||
                $1 ~ /^(i915-firmware-(guc|huc)|kmod-(i2c-i801|itco-wdt|tcp-bbr|sched|sched-cake|ifb))$/ { print }' "${manifests[0]}"
+          grep '^adguardhome-core ' "$artifact/source-versions.txt"
           printf '```\n'
         } >> "$GITHUB_STEP_SUMMARY"

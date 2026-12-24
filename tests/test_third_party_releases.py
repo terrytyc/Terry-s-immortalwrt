@@ -32,7 +32,10 @@ def release(key, tag, *names):
 
 def receipt():
     sources = {}
-    for key, tag in {"adguardhome": "v3.3.0-r3", "oaf": "v7.0.2", "pushbot": "luci-app-pushbot-v6.01-r26"}.items():
+    key, tag = "adguardhome", "v4.0.0"
+    names = [p + "-4.0.0.apk" for p in releases.packages(key)]
+    sources[key] = dict(releases.release_source(key, release(key, tag, *names)), commit=SHA)
+    for key, tag in {"oaf": "v7.0.2", "pushbot": "luci-app-pushbot-v6.01-r26"}.items():
         name = f"luci-app-{key}-1-r1.apk"
         sources[key] = dict(releases.release_source(key, release(key, tag, name)), commit=SHA)
     key = "pushbot-bark-crypto"
@@ -42,6 +45,16 @@ def receipt():
 
 
 class ThirdPartyReleases(unittest.TestCase):
+    def test_manager_requires_both_matching_assets_and_rejects_the_legacy_plugin(self):
+        self.assertFalse(releases.belongs("adguardhome", "v3.9.0"))
+        self.assertTrue(releases.belongs("adguardhome", "v4.0.0"))
+        data = releases.validate(receipt())
+        assets = data["sources"]["adguardhome"]["assets"]
+        self.assertEqual(set(assets), {"luci-app-adguardhome-manager", "luci-i18n-adguardhome-manager-zh-cn"})
+        del assets["luci-i18n-adguardhome-manager-zh-cn"]
+        with self.assertRaisesRegex(ValueError, "Manager"):
+            releases.validate(data)
+
     def test_bark_crypto_selects_only_the_standalone_x86_64_apk(self):
         key = "pushbot-bark-crypto"
         tag = f"{key}-v1.0-r1"

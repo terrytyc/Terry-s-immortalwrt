@@ -20,7 +20,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 RECEIPT = ".terry-third-party-releases.json"
 PROJECTS = {
-    "adguardhome": ("terrytyc/luci-app-adguardhome", r"v\d+(?:\.\d+)+(?:-r\d+)?"),
+    "adguardhome": ("terrytyc/luci-app-adguardhome", r"v(?:[4-9]|[1-9]\d+)\.\d+\.\d+"),
     "oaf": ("destan19/OpenAppFilter", r"v\d+(?:\.\d+)+(?:-r\d+)?"),
     "pushbot": ("zzsj0928/luci-app-pushbot", r"luci-app-pushbot-v\d+(?:\.\d+)+(?:-r\d+)?"),
     "pushbot-bark-crypto": ("zzsj0928/pushbot-bark-crypto", r"pushbot-bark-crypto-v\d+(?:\.\d+)+(?:-r\d+)?"),
@@ -49,6 +49,8 @@ def safe_tag(tag):
 
 
 def packages(key):
+    if key == "adguardhome":
+        return ("luci-app-adguardhome-manager", "luci-i18n-adguardhome-manager-zh-cn")
     if key == "pushbot-bark-crypto":
         return (key,)
     names = ("luci-app-" + key, "luci-i18n-" + key + "-zh-cn")
@@ -196,6 +198,10 @@ def validate(receipt):
                 and positive(record["release_id"]) and match(SHA, record["commit"]),
                 f"Invalid {key} release receipt")
         require(isinstance(record["assets"], dict), "Invalid APK list")
+        if key == "adguardhome":
+            require(set(record["assets"]) == set(packages(key)) and
+                    all(a["name"] == f"{p}-{tag[1:]}.apk" for p, a in record["assets"].items()),
+                    "Expected the two signed AdGuard Home Manager release APKs")
         for package, asset in record["assets"].items():
             name = asset["name"]
             require(package in packages(key) and apk_name(package, name) and match(SAFE_NAME, name)

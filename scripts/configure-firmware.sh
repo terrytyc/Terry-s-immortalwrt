@@ -46,8 +46,10 @@ cat .terry-source-versions
 # Use one provider for each package name from the specified upstreams.
 rm -f -- package/feeds/packages/open-app-filter \
     package/feeds/packages/pushbot-bark-crypto \
+    package/feeds/packages/adguardhome \
     package/feeds/luci/luci-app-appfilter \
     package/feeds/luci/luci-app-adguardhome
+grep -Fxq 'PKG_NAME:=luci-app-adguardhome-manager' "$scratch/adguardhome/luci-app-adguardhome/Makefile"
 for recipe in \
     adguardhome/luci-app-adguardhome \
     oaf/luci-app-oaf oaf/oaf oaf/open-app-filter; do
@@ -119,6 +121,11 @@ release=${BASH_REMATCH[1]}
 # Keep this feed separate from customfeeds.list, which can be restored after flashing.
 install -D -m 0644 "$project/scripts/openwrt-passwall-build.pub" files/etc/apk/keys/openwrt-passwall-build.pem
 install -d files/etc/apk/repositories.d
+manager_key="$scratch/adguardhome/keys/public-key.pem"
+echo "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525  $manager_key" | sha256sum -c -
+install -m 0644 "$manager_key" files/etc/apk/keys/terrytyc-adguardhome.pem
+printf '%s\n' '@terrytyc https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb' \
+    > files/etc/apk/repositories.d/terrytyc-adguardhome.list
 printf 'https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-%s/x86_64/passwall2/packages.adb\n' \
     "${release%.*}" > files/etc/apk/repositories.d/passwall2.list
 
