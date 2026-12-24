@@ -478,9 +478,11 @@ def pin_projects(root):
     for name, project in THIRD.items():
         if project == "adguardhome":
             require(rows.get(name, {}).get("kind") == "third-party", "Missing signed AdGuard Home Manager APK")
-            pattern = rf"^{re.escape(name)}(?:@terrytyc)?$"
-            content, count = re.subn(pattern, name + "@terrytyc", content, flags=re.M)
-            require(count == 1, "Unexpected AdGuard Home Manager APK world entry")
+            # Restore ordinary world entries when reusing a previously tagged image.
+            pattern = rf"^{re.escape(name)}(?:[@=<>~].*)?$"
+            entries = re.findall(pattern, content, flags=re.M)
+            require(entries in ([name], [name + "@terrytyc"]), "Unexpected AdGuard Home Manager APK world entry")
+            content = re.sub(pattern, name, content, flags=re.M)
             continue
         if project != "oaf":
             continue
@@ -644,7 +646,7 @@ def main(argv=None):
     parser.add_argument("source", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pin-projects", dest="action", action="store_const", const=pin_projects,
-                      help="Pin OAF versions and the AdGuard Home Manager feed in the installed rootfs")
+                      help="Pin OAF versions and keep the AdGuard Home Manager packages unpinned")
     mode.add_argument("--compile", dest="action", action="store_const", const=compile_packages,
                       help="Check standalone APKs and compile the remaining packages")
     parser.set_defaults(action=prefer)

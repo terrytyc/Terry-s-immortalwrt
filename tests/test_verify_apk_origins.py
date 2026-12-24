@@ -44,11 +44,14 @@ class VerifyApkOrigins(unittest.TestCase):
     def test_complete_provenance_includes_both_digests(self):
         self.assertEqual(self.collect(), [{k: v for k, v in self.row.items() if k != "path"}])
 
-    def test_apks_cannot_own_the_managed_executable_or_receipt(self):
-        for files in ("F:usr/libexec/agh-manager\nR:AdGuardHome\n", "F:etc/luci-app-adguardhome-core\nR:active\n"):
+    def test_apks_cannot_ship_an_adguard_core_or_receipt(self):
+        for files in ("F:usr/libexec/agh-manager\nR:AdGuardHome\n", "F:etc/luci-app-adguardhome-core\nR:active\n",
+                      "F:usr/bin\nR:AdGuardHome\n"):
             self.db.write_text(self.stanza + files)
-            with self.assertRaisesRegex(ValueError, "managed file"):
+            with self.assertRaisesRegex(ValueError, "AdGuard Home core"):
                 self.collect()
+        self.db.write_text(self.stanza + "F:etc/init.d\nR:AdGuardHome\n")
+        self.assertEqual(self.collect()[0]["name"], "libc")
 
     def test_same_name_version_and_arch_but_different_installed_build(self):
         other = "Q1" + base64.b64encode(bytes(20)).decode()

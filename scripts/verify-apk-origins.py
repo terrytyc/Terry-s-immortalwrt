@@ -31,8 +31,8 @@ def installed_packages(database):
             if line.startswith("F:"):
                 directory = line[2:].strip("/")
             if line.startswith("R:"):
-                require(directory + "/" + line[2:] not in {core_releases.MANAGED_BIN, core_releases.ACTIVE},
-                        "An APK owns an AdGuard Home managed file")
+                require(directory + "/" + line[2:] not in core_releases.ADGUARD_FILES,
+                        "An APK contains an AdGuard Home core or active receipt")
             if line[:2] in {"P:", "V:", "A:", "C:"}:
                 key, value = line.split(":", 1)
                 require(value and key not in fields, "Invalid package field in the installed database.")

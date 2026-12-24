@@ -116,6 +116,6 @@ runs:
           awk '$1 ~ /^(apk-openssl|dnsmasq-full|luci-app-adguardhome-manager|luci-i18n-adguardhome-manager-zh-cn|luci-app-passwall|luci-app-oaf|luci-app-pushbot|pushbot-bark-crypto|sing-box|xray-core|kmod-wireguard|wireguard-tools|luci-proto-wireguard)$/ ||
                $1 ~ /^(ethtool-full|ss|tcpdump|drill|htop|fstrim|shadowsocks-rust-sslocal)$/ ||
                $1 ~ /^(i915-firmware-(guc|huc)|kmod-(i2c-i801|itco-wdt|tcp-bbr|sched|sched-cake|ifb))$/ { print }' "${manifests[0]}"
-          grep '^adguardhome-core ' "$artifact/source-versions.txt"
           printf '```\n'
+          echo 'AdGuard Home 仅预装管理器和中文包。首次启用前，请在「服务 → AdGuard Home → 核心管理」中安装核心。'
         } >> "$GITHUB_STEP_SUMMARY"

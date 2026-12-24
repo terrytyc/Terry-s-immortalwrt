@@ -68,30 +68,18 @@ python3 "$project/scripts/intel-microcode.py" verify "$microcode" "$work"
 loop=$(sudo losetup --read-only --find --show --offset "$offset" --sizelimit "$length" "$work/disk.img")
 [[ $(sudo blkid -s TYPE -o value "$loop") == ext4 ]]
 sudo e2fsck -fn "$loop"
-# Recover the actual files and modes from the read-only delivery, not the staging tree.
-mkdir -p "$work/usr/bin" "$work/usr/libexec/agh-manager"
-for command in usr/libexec/agh-manager/AdGuardHome usr/bin/xray; do
-    sudo debugfs -R "dump -p /$command $work/$command" "$loop"
-    test -x "$work/$command"
+# An older overlay could ship a core outside the APK database. debugfs also
+# exits successfully for missing files, so check the actual lookup result.
+for file in /usr/bin/AdGuardHome /usr/libexec/agh-manager/AdGuardHome /etc/luci-app-adguardhome-core/active; do
+    metadata=$(sudo env LC_ALL=C debugfs -R "stat $file" "$loop" 2>&1)
+    grep -Fq "$file: File not found by ext2_lookup" <<< "$metadata" || {
+        echo "Expected a manager-only image, cannot confirm absence of $file: $metadata" >&2
+        exit 1
+    }
 done
-# debugfs dump does not preserve the link count. Validate the actual ext4
-# metadata before copying the private receipt into the runner's 0700 directory.
-for entry in usr/libexec/agh-manager:0755 usr/libexec/agh-manager/AdGuardHome:0755 \
-    etc/luci-app-adguardhome-core:0700 etc/luci-app-adguardhome-core/active:0600; do
-    file=${entry%:*}
-    mode=${entry##*:}
-    metadata=$(sudo debugfs -R "stat /$file" "$loop")
-    grep -Eq 'User: +0 +Group: +0 ' <<< "$metadata"
-    if [[ $file == usr/libexec/agh-manager || $mode == 0700 ]]; then
-        grep -Eq "Type: directory +Mode: +$mode " <<< "$metadata"
-    else
-        grep -Eq "Type: regular +Mode: +$mode " <<< "$metadata"
-        grep -Eq '^Links: +1 ' <<< "$metadata"
-    fi
-done
-mkdir -m 0700 "$work/etc" "$work/etc/luci-app-adguardhome-core"
-# shellcheck disable=SC2024
-sudo debugfs -R 'cat /etc/luci-app-adguardhome-core/active' "$loop" > "$work/etc/luci-app-adguardhome-core/active"
+mkdir -p "$work/usr/bin"
+sudo debugfs -R "dump -p /usr/bin/xray $work/usr/bin/xray" "$loop"
+test -x "$work/usr/bin/xray"
 python3 "$project/scripts/core_releases.py" verify "${SOURCE_DIR:?}" "$work"
 # Check the delivered files even when compiled packages came from a checkpoint.
 for file in www/luci-static/resources/view/status/terry-onliner.js \

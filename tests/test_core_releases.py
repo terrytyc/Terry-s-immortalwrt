@@ -5,7 +5,6 @@ import io
 from pathlib import Path
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -103,67 +102,82 @@ class CoreReleases(unittest.TestCase):
         self.assertFalse((self.root / "unsafe").exists())
         self.assertFalse((out / "geoip.dat").exists())
 
-    def test_adguard_requires_a_valid_signature_from_expected_key(self):
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-            for name in ("AdGuardHome", "AdGuardHome.sig"):
-                item = tarfile.TarInfo("./AdGuardHome/" + name)
-                item.size = 4
-                tar.addfile(item, io.BytesIO(b"data"))
-        with patch.object(subprocess, "check_output", return_value="[GNUPG:] VALIDSIG WRONG_KEY "), \
-                self.assertRaisesRegex(ValueError, "signing key"):
-            cores.signed_adguard(buf.getvalue(), self.root)
-        with patch.object(subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "gpgv")), \
-                self.assertRaises(subprocess.CalledProcessError):
-            cores.signed_adguard(buf.getvalue(), self.root)
+    def test_no_adguard_download_even_on_xray_fallback(self):
+        with patch.object(cores.github, "get_json", return_value=dict(release(), assets=[])) as query, \
+                patch.object(cores, "fetch") as fetch, redirect_stdout(io.StringIO()):
+            cores.prepare(self.root)
+        query.assert_called_once_with("XTLS/Xray-core", "releases/latest")
+        fetch.assert_not_called()
+        self.assertEqual(cores.selected(self.root), {})
+        self.assertFalse((self.root / "files").exists())
+        self.assertNotIn("adguardhome", (self.root / ".terry-source-versions").read_text())
+        cores.verify(self.root, self.root / "image")
 
     def test_reject_incompatible_elf_and_wrong_version(self):
         for text in ("ELF64 ARM", "ELF64 X86-64 INTERP", "ELF64 X86-64 DYNAMIC"):
             with patch.object(subprocess, "check_output", return_value=text), self.assertRaises(ValueError):
-                cores.probe("adguardhome", self.root / "agh", "1.0.3")
+                cores.probe("xray-core", self.root / "xray", "26.12.22")
         with patch.object(subprocess, "check_output", side_effect=["ELF64 X86-64", "Xray 26.12.21 release"]), \
                 self.assertRaisesRegex(ValueError, "version mismatch"):
             cores.probe("xray-core", self.root / "xray", "26.12.22")
 
-    def test_no_distro_fallback_for_adguardhome(self):
-        with patch.object(cores.github, "get_json", side_effect=[dict(release("adguardhome"), assets=[]), release()]), \
-                self.assertRaisesRegex(ValueError, "Missing stable AdGuard"):
-            cores.resolve(self.root)
-        (self.root / ".config").write_text("CONFIG_PACKAGE_adguardhome=y\n")
-        with self.assertRaisesRegex(ValueError, "Legacy"):
+    def test_reject_legacy_packages_and_missing_manager(self):
+        for pkg in ("adguardhome", "luci-app-adguardhome", "luci-i18n-adguardhome-zh-cn"):
+            (self.root / ".config").write_text(f"CONFIG_PACKAGE_{pkg}=y\n")
+            with self.subTest(pkg=pkg), self.assertRaisesRegex(ValueError, "Legacy"):
+                cores.selected(self.root)
+        (self.root / ".config").write_text("CONFIG_PACKAGE_luci-app-adguardhome-manager=y\n")
+        with self.assertRaisesRegex(ValueError, "Missing AdGuard Home Manager"):
+            cores.verify(self.root, self.root / "image")
+
+    def test_reject_old_core_receipts_and_stale_overlays(self):
+        old = {"xray-core": {"fallback": "no stable release"}, "adguardhome": {}}
+        cores.write(self.root, old, "resolved")
+        with self.assertRaisesRegex(ValueError, "Incomplete upstream core receipt"):
+            cores.prepare(self.root)
+        cores.write(self.root, old, "prepared")
+        with self.assertRaisesRegex(ValueError, "Incomplete upstream core receipt"):
             cores.selected(self.root)
+        cores.write(self.root, {"xray-core": old["xray-core"]}, "prepared")
+        for path in ("usr/bin/AdGuardHome", "usr/libexec/agh-manager/AdGuardHome",
+                     "etc/luci-app-adguardhome-core/active"):
+            file = self.root / "files" / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+            for action in (cores.prepare, cores.selected):
+                with self.subTest(path=path, action=action), self.assertRaisesRegex(ValueError, "preinstalled"):
+                    action(self.root)
+            file.unlink()
+            delivered = self.root / "image" / path
+            delivered.parent.mkdir(parents=True, exist_ok=True)
+            delivered.touch()
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "preinstalled"):
+                cores.verify(self.root, self.root / "image")
+            delivered.unlink()
 
     def test_selected_receipt_binds_packaging_and_delivered_files(self):
         with self.assertRaises(FileNotFoundError):
             cores.selected(self.root)
-        with patch.object(cores.github, "get_json", side_effect=[release("adguardhome", "v1.0.3"), release()]):
+        with patch.object(cores.github, "get_json", return_value=release()) as query:
             cores.resolve(self.root)
+        query.assert_called_once_with("XTLS/Xray-core", "releases/latest")
         image = self.root / "files"
         binary = image / "usr/bin/xray"
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b"official")
         binary.chmod(0o755)
-        with patch.object(cores, "extract", return_value=binary), patch.object(cores, "probe"), \
-                redirect_stdout(io.StringIO()) as log:
+        with patch.object(cores, "extract", return_value=binary) as extract, patch.object(cores, "probe"):
             cores.prepare(self.root)
-        self.assertNotIn("adguardhome keeps ImmortalWrt", log.getvalue())
+        extract.assert_called_once()
+        self.assertEqual(extract.call_args.args[0], "xray-core")
         self.assertFalse(cores.recipe(self.root, "adguardhome").exists())
-        self.assertEqual(cores.read(self.root, "prepared")["adguardhome"]["version"], "1.0.3")
-        self.assertFalse((image / "usr/bin/AdGuardHome").exists())
-        managed = image / "usr/libexec/agh-manager/AdGuardHome"
-        active = image / "etc/luci-app-adguardhome-core/active"
-        self.assertEqual(managed.read_bytes(), b"official")
-        self.assertEqual(active.read_text(), cores.sha(b"official") + " 1.0.3\n")
-        for file, mode in ((active.parent, 0o700), (active, 0o600), (managed.parent, 0o755), (managed, 0o755)):
-            self.assertEqual(file.stat().st_mode & 0o777, mode)
+        self.assertEqual(set(cores.read(self.root, "prepared")), {"xray-core"})
+        self.assertFalse(any((image / file).exists() for file in cores.ADGUARD_FILES))
         rows = cores.selected(self.root)
         self.assertEqual(set(rows), {"xray-core"})
         self.assertEqual(rows["xray-core"]["version"], "26.12.22-r1")
         self.assertIn(cores.sha(binary.read_bytes()), cores.recipe(self.root, "xray-core").read_text())
         with redirect_stdout(io.StringIO()):
-            cores.verify(self.root, image)
-        active.write_text(cores.sha(b"official") + " 1.0.2\n")
-        with self.assertRaisesRegex(ValueError, "active receipt"):
             cores.verify(self.root, image)
         binary.write_bytes(b"corrupted")
         with self.assertRaisesRegex(ValueError, "executable mismatch"):

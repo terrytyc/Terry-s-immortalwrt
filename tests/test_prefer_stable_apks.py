@@ -300,10 +300,24 @@ class Policy(unittest.TestCase):
             stable.pin_projects(root)
             with patch.object(os, "replace", side_effect=AssertionError("unexpected world rewrite")):
                 stable.pin_projects(root)
-            tagged = "libc=1\nluci-app-adguardhome-manager@terrytyc\nluci-i18n-adguardhome-manager-zh-cn@terrytyc\nappfilter-extra\n"
-            self.assertEqual(world.read_text(), tagged + "".join(
+            expected = other + "".join(
                 name + ("@oaf" if name == "appfilter" else "") + "=" + version + "\n"
-                for name, version in versions.items()))
+                for name, version in versions.items())
+            self.assertEqual(world.read_text(), expected)
+            tagged = original
+            for name in stable.core_releases.MANAGER:
+                tagged = tagged.replace(name + "\n", name + "@terrytyc\n")
+            world.write_text(tagged)
+            stable.pin_projects(root)
+            self.assertEqual(world.read_text(), expected)
+            for invalid in (original.replace("luci-app-adguardhome-manager\n", "luci-app-adguardhome-manager=4.0.0\n"),
+                            original + "luci-app-adguardhome-manager@other\n",
+                            original + "luci-i18n-adguardhome-manager-zh-cn@terrytyc\n"):
+                world.write_text(invalid)
+                with self.assertRaisesRegex(ValueError, "Manager APK world entry"):
+                    stable.pin_projects(root)
+                self.assertEqual(world.read_text(), invalid)
+            world.write_text(original)
             receipt.write_text(json.dumps({"packages": [*rows, rows[0]]}))
             with self.assertRaisesRegex(ValueError, "Duplicate"):
                 stable.pin_projects(root)

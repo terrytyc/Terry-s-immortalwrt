@@ -118,13 +118,13 @@ release_tag=$(git describe --tags --exact-match HEAD)
 [[ $release_tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo 'Expected a stable ImmortalWrt release tag.' >&2; exit 1; }
 release=${BASH_REMATCH[1]}
 
-# Keep this feed separate from customfeeds.list, which can be restored after flashing.
+# Keep these feeds separate from customfeeds.list, which can be restored after flashing.
 install -D -m 0644 "$project/scripts/openwrt-passwall-build.pub" files/etc/apk/keys/openwrt-passwall-build.pem
 install -d files/etc/apk/repositories.d
 manager_key="$scratch/adguardhome/keys/public-key.pem"
 echo "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525  $manager_key" | sha256sum -c -
 install -m 0644 "$manager_key" files/etc/apk/keys/terrytyc-adguardhome.pem
-printf '%s\n' '@terrytyc https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb' \
+printf '%s\n' 'https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb' \
     > files/etc/apk/repositories.d/terrytyc-adguardhome.list
 printf 'https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-%s/x86_64/passwall2/packages.adb\n' \
     "${release%.*}" > files/etc/apk/repositories.d/passwall2.list

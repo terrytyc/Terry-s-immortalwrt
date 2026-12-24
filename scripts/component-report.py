@@ -123,8 +123,6 @@ def sources(path):
                 result["ImmortalWrt"] = m[1]
             elif m := re.match(r"intel-ucode \S+ (microcode-[0-9]+) ", line):
                 result["Intel microcode"] = m[1]
-            elif m := re.match(r"adguardhome-core \S+ (v[0-9]+\.[0-9]+\.[0-9]+) ", line):
-                result["AdGuard Home 核心（独立文件）"] = m[1]
     return result
 
 

@@ -32,8 +32,8 @@ class Reports(unittest.TestCase):
             GITHUB_STEP_SUMMARY=str(self.tmp / "summary")))
         self.origins = self.tmp / "apk-origins.json"
         self.origins.write_text(json.dumps(dict(schema=1, packages=[row(), row(
-            "adguardhome", "1.0.2-r1", "upstream-core",
-            "https://secret:password@github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.2/file?secret=true")])))
+            "luci-app-adguardhome-manager", "4.0.0", "third-party",
+            "https://secret:password@github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.0/file?secret=true")])))
         self.notes = self.tmp / "component-changes.md"
         self.baseline = self.tmp / "components.json"
 
@@ -49,9 +49,9 @@ class Reports(unittest.TestCase):
         self.cli(self.tmp)
         baseline = json.loads(self.baseline.read_bytes())
         self.assertEqual(baseline["sources"], {"ImmortalWrt": "v25.12.2", "base": "1"*12,
-                                               "AdGuard Home 核心（独立文件）": "v1.0.3",
                                                "Intel microcode": "microcode-20261110"})
-        self.assertEqual(baseline["packages"]["adguardhome"], ["1.0.2-r1", "upstream-core", "AdguardTeam/AdGuardHome"])
+        self.assertEqual(baseline["packages"]["luci-app-adguardhome-manager"],
+                         ["4.0.0", "third-party", "terrytyc/luci-app-adguardhome"])
         for path in (self.notes, self.baseline, self.tmp / "summary"):
             self.assertNotRegex(path.read_text(encoding="utf-8"), "secret|sensitive|password|never-export")
         self.cli(self.tmp, "--previous", self.baseline)
@@ -67,11 +67,11 @@ class Reports(unittest.TestCase):
         self.assertIn("| LuCI ubus | 项目修复 | 未记录 |", text)
         self.assertNotIn("sensitive", text)
         old.write_text(json.dumps(dict(schema=1, packages=[
-            row("removed"), row("kernel", "6.12.102", "official", "https://downloads.immortalwrt.org/x/base/kernel.apk")])))
+            row("adguardhome"), row("kernel", "6.12.102", "official", "https://downloads.immortalwrt.org/x/base/kernel.apk")])))
         self.cli(self.tmp, "--previous", old)
         text = self.notes.read_text(encoding="utf-8")
-        self.assertIn("| adguardhome | 新增", text)
-        self.assertIn("| removed | 移除", text)
+        self.assertIn("| luci-app-adguardhome-manager | 新增", text)
+        self.assertIn("| adguardhome | 移除", text)
         self.assertIn("| kernel | 版本、来源", text)
         self.assertIn("ImmortalWrt/base", text)
 

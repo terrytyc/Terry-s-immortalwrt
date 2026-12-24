@@ -126,10 +126,11 @@ bridge_ports() {
 }
 no_v6() { [ "$(cat "/proc/sys/net/ipv6/conf/$1/disable_ipv6")" = 1 ] && ! ip -6 addr show dev "$1" | grep -q 'inet6 '; }
 stable_feeds() {
-    local dir=${1:-/etc/apk} pw2 urls url official=0 found=0
+    local dir=${1:-/etc/apk} pw2 agh urls url official=0 found=0 managers=0
     pw2="https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-${release%.*}/x86_64/passwall2/packages.adb"
+    agh='https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb'
     [ "$(cat "$dir/repositories.d/passwall2.list")" = "$pw2" ] || return 1
-    [ "$(cat "$dir/repositories.d/terrytyc-adguardhome.list")" = '@terrytyc https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb' ] || return 1
+    [ "$(cat "$dir/repositories.d/terrytyc-adguardhome.list")" = "$agh" ] || return 1
     echo "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525  $dir/keys/terrytyc-adguardhome.pem" | sha256sum -c - || return 1
     echo "52802b143489214e13b78f96599a147a638205cc22d9dd6d71229504e38ddc00  $dir/keys/openwrt-passwall-build.pem" | sha256sum -c - || return 1
     urls=$(grep -hsE '^[[:space:]]*https?://' "$dir/repositories" "$dir"/repositories.d/*.list)
@@ -137,24 +138,28 @@ stable_feeds() {
         case "$url" in
             "https://downloads.immortalwrt.org/releases/$release/"*/packages.adb) official=1 ;;
             "$pw2") found=$((found + 1)) ;;
+            "$agh") managers=$((managers + 1)) ;;
             *) return 1 ;;
         esac
     done
-    [ "$official" = 1 ] && [ "$found" = 1 ]
+    [ "$official" = 1 ] && [ "$found" = 1 ] && [ "$managers" = 1 ]
 }
 adguardhome_manager() {
-    local file=/usr/libexec/agh-manager/AdGuardHome active=/etc/luci-app-adguardhome-core/active
-    local digest version
+    local file
+    for file in /usr/bin/AdGuardHome /usr/libexec/agh-manager/AdGuardHome /etc/luci-app-adguardhome-core/active; do
+        [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
+    done
     [ -x /usr/bin/gpgv2 ] && [ -x /usr/bin/curl ] && [ -s /etc/ssl/certs/ca-certificates.crt ] &&
-        [ -f "$file" ] && [ ! -L "$file" ] && [ -x "$file" ] &&
-        [ -f "$active" ] && [ ! -L "$active" ] &&
+        [ -x /etc/init.d/AdGuardHome ] && eq aghmanager.config.enabled 0 &&
         [ -s /usr/share/luci-app-adguardhome/core-release.uc ] &&
-        [ -f /etc/config/aghmanager ] && [ ! -e /etc/config/adguardhome ] &&
-        grep -Fxq 'luci-app-adguardhome-manager@terrytyc' /etc/apk/world &&
-        grep -Fxq 'luci-i18n-adguardhome-manager-zh-cn@terrytyc' /etc/apk/world || return 1
-    read -r digest version < "$active" || return 1
-    echo "$digest  $file" | sha256sum -c - &&
-        [ "$("$file" --version)" = "AdGuard Home, version v$version" ]
+        [ -f /etc/config/aghmanager ] && [ ! -e /etc/config/adguardhome ] || return 1
+    awk '
+        /^(luci-app-adguardhome-manager|luci-i18n-adguardhome-manager-zh-cn)([@=<>~]|$)/ {
+            if (/[@=<>~]/ || ++seen[$0] != 1) exit 1
+            count++
+        }
+        END { if (count != 2) exit 1 }
+    ' /etc/apk/world
 }
 oaf_pins() {
     awk '

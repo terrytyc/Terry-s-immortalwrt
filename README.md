@@ -23,13 +23,13 @@
 | 内核、kmod、工具链、定制系统包 | 内核来自 ImmortalWrt 稳定标签，模块与内核一起构建。保留本次构建的 `base-files`、`libc` 和密钥包。 |
 | LuCI 运行环境 | `luci-base`、`luci-mod-*`、`luci-lib-*`、协议模块、兼容层、Lua 运行时和基础翻译使用同一次稳定 feed 提交。官方 APK 必须与各自配方版本、架构、依赖一致，缺少匹配包时使用当前源码包。选包和镜像验收都会检查提交号。 |
 | 其他基础组件 | ubus、rpcd、ucode、uhttpd、BusyBox、OpenSSL 和 dnsmasq 等优先采用兼容的稳定 APK。需要本地补丁的模块单独处理。 |
-| AdGuard Home 管理器 | 从 [terrytyc 的稳定发布](https://github.com/terrytyc/luci-app-adguardhome/releases/latest) 选择 v4.0.0 或更高版本的 `luci-app-adguardhome-manager` 和 `luci-i18n-adguardhome-manager-zh-cn`。核对 GitHub 摘要、项目签名索引和两个 APK 的签名，两个包都指定 `@terrytyc` 软件源。 |
-| AdGuard Home 核心 | 将 [官方稳定版](https://github.com/AdguardTeam/AdGuardHome/releases/latest) 的 Linux x86_64 程序预置在 `/usr/libexec/agh-manager/AdGuardHome`，首次启用可离线运行。固件排除发行版核心 APK 和旧版插件。 |
+| AdGuard Home 管理器 | 从 [terrytyc 的稳定发布](https://github.com/terrytyc/luci-app-adguardhome/releases/latest) 选择 v4.0.0 或更高版本的 `luci-app-adguardhome-manager` 和 `luci-i18n-adguardhome-manager-zh-cn`。核对 GitHub 摘要、项目签名索引和两个 APK 的签名。固件保留普通签名源，两个包均不锁源、不锁版本。 |
+| AdGuard Home 核心 | 由管理器单独安装、更新和回滚。编译时不下载核心。固件验收会排除旧插件、发行版核心 APK、预置程序和旧的核心校验记录。 |
 | Xray 核心 | 优先采用 [Xray-core](https://github.com/XTLS/Xray-core/releases/latest) 正式版的 Linux x86_64 程序，沿用发行版 APK 配方、配置、依赖和启动脚本。缺少合格资产、上游版本较旧、配方变更无法确认或存在发行版补丁时保留发行版方案。 |
 
-对上游核心程序核验 GitHub 资产摘要、项目发布的校验和、静态 ELF 架构、程序版本和离线配置，从成品镜像读回程序并比对 SHA-256。下载重试耗尽、签名或内容校验失败会中止。
+对上游 Xray 程序核验 GitHub 资产摘要、项目发布的校验和、静态 ELF 架构、程序版本和离线配置，从成品镜像读回程序并比对 SHA-256。下载重试耗尽、签名或内容校验失败会中止。
 
-AdGuard Home 还须通过官方分离签名验证。程序及其版本和 SHA-256 记录 `/etc/luci-app-adguardhome-core/active` 均由管理器维护，独立于 APK。成品检查会核对文件权限、内容和归属。管理器使用 `/etc/config/aghmanager`，刷机后通过 `curl`、`ca-bundle` 和 `gpgv2` 直接下载并验证官方核心。固件升级时请勿将上述程序或校验记录加入配置备份清单。
+**首次启用 AdGuard Home** 时，先确保路由器能联网和解析域名，再进入「服务 → AdGuard Home → 核心管理」，检查并安装官方稳定版核心。管理器使用 `/etc/config/aghmanager`，默认关闭服务，安装时核验核心的 SHA-256 和官方签名。v4.0.0 默认每天只检查更新，安装和升级均需手动确认。LuCI 软件包页可以通过[管理器签名源](https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb)更新管理器和中文包。
 
 PushBot 随固件预装 [pushbot-bark-crypto](https://github.com/zzsj0928/pushbot-bark-crypto)。加密组件独立跟随上游稳定版，优先使用同版本的 x86_64 APK，缺少兼容包时使用该发布标签的源码构建。虚拟机验收会用测试数据离线检查加密输出，不发送 Bark 通知。
 
