@@ -117,5 +117,6 @@ runs:
                $1 ~ /^(ethtool-full|ss|tcpdump|drill|htop|fstrim|shadowsocks-rust-sslocal)$/ ||
                $1 ~ /^(i915-firmware-(guc|huc)|kmod-(i2c-i801|itco-wdt|tcp-bbr|sched|sched-cake|ifb))$/ { print }' "${manifests[0]}"
           printf '```\n'
-          echo 'AdGuard Home 仅预装管理器和中文包。首次启用前，请在「服务 → AdGuard Home → 核心管理」中安装核心。'
+          echo '固件已预置 PassWall、PassWall 2 稳定源和签名公钥。默认安装 PassWall。'
+          echo 'AdGuard Home 已预装管理器、中文包和官方核心，服务默认关闭。'
         } >> "$GITHUB_STEP_SUMMARY"

@@ -278,23 +278,37 @@ def check_passwall(local, archive, selected):
         require(command_files(archive) == {entry}, "Unexpected PassWall commands: " + name)
 
 
+def passwall_base(release):
+    require(re.fullmatch(r"\d+\.\d+\.\d+", release), "PassWall requires a stable release")
+    return f"{PASSWALL_RELEASES}/packages-{release.rsplit('.', 1)[0]}/x86_64"
+
+
+def write_passwall_feeds(root):
+    """Use the same stable release series for image assembly and subsequent APK updates."""
+    base = passwall_base(stable_version(root))
+    feeds = root / "files/etc/apk/repositories.d"
+    feeds.mkdir(parents=True, exist_ok=True)
+    (feeds / "passwall.list").write_text(
+        f"{base}/passwall_luci/packages.adb\n{base}/passwall_packages/packages.adb\n")
+    (feeds / "passwall2.list").write_text(f"{base}/passwall2/packages.adb\n")
+
+
 def passwall_candidates(apk, work, release, local, catalog, selected):
     wanted = PASSWALL.keys() & selected
     if not wanted:
         return {}
     require(wanted <= local.keys(), "Missing local PassWall package")
-    require(re.fullmatch(r"\d+\.\d+\.\d+", release), "PassWall requires a stable release")
+    source = passwall_base(release)
     keys = work / "passwall-keys"
     keys.mkdir()
     key = Path(__file__).with_name("openwrt-passwall-build.pub")
     (keys / "openwrt-passwall-build.pem").write_bytes(key.read_bytes())
-    series = release.rsplit(".", 1)[0]
     result = {}
     for feed in ("luci", "packages"):
         names = {n for n in wanted if (n == "luci-app-passwall") == (feed == "luci")}
         if not names:
             continue
-        base = f"{PASSWALL_RELEASES}/packages-{series}/x86_64/passwall_{feed}"
+        base = f"{source}/passwall_{feed}"
         folder = work / ("passwall_" + feed)
         folder.mkdir()
         index = folder / "packages.adb"
@@ -653,6 +667,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--write-passwall-feeds", dest="action", action="store_const", const=write_passwall_feeds,
+                      help="Write stable PassWall and PassWall 2 update feeds into the firmware overlay")
     mode.add_argument("--pin-projects", dest="action", action="store_const", const=pin_projects,
                       help="Pin OAF versions and keep the AdGuard Home Manager packages unpinned")
     mode.add_argument("--compile", dest="action", action="store_const", const=compile_packages,

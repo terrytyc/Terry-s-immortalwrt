@@ -118,7 +118,7 @@ release_tag=$(git describe --tags --exact-match HEAD)
 [[ $release_tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo 'Expected a stable ImmortalWrt release tag.' >&2; exit 1; }
 release=${BASH_REMATCH[1]}
 
-# Keep these feeds separate from customfeeds.list, which can be restored after flashing.
+# The firmware supplies signed third-party feeds independently of the restore profile.
 install -D -m 0644 "$project/scripts/openwrt-passwall-build.pub" files/etc/apk/keys/openwrt-passwall-build.pem
 install -d files/etc/apk/repositories.d
 manager_key="$scratch/adguardhome/keys/public-key.pem"
@@ -126,8 +126,6 @@ echo "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525  $manager
 install -m 0644 "$manager_key" files/etc/apk/keys/terrytyc-adguardhome.pem
 printf '%s\n' 'https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb' \
     > files/etc/apk/repositories.d/terrytyc-adguardhome.list
-printf 'https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-%s/x86_64/passwall2/packages.adb\n' \
-    "${release%.*}" > files/etc/apk/repositories.d/passwall2.list
 
 seed="$scratch/x86-64.config"
 cp -- "$project/configs/x86-64.config" "$seed"
@@ -154,6 +152,8 @@ while IFS= read -r setting; do
             ;;
     esac
 done < "$seed"
+
+python3 "$project/scripts/prefer-stable-apks.py" --write-passwall-feeds "$PWD"
 
 if grep -Eq '^CONFIG_PACKAGE_(luci-app-lanspeed|lanspeedd|lanspeedd-bpf|luci-theme-kucat)=[ym]$' .config; then
     printf 'An excluded package was selected by a dependency.\n' >&2

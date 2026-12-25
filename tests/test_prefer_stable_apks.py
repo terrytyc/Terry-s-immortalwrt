@@ -420,6 +420,55 @@ class Policy(unittest.TestCase):
 
 
 class PassWall(unittest.TestCase):
+    def test_firmware_feeds_follow_the_stable_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            feeds = root / "files/etc/apk/repositories.d"
+            for version, target in (("SNAPSHOT", "x86_64"), ("25.12.2", "armvirt")):
+                (root / ".config").write_text(f'CONFIG_VERSION_NUMBER="{version}"\nCONFIG_TARGET_{target}=y\n')
+                with self.assertRaises(ValueError):
+                    stable.write_passwall_feeds(root)
+                self.assertFalse(feeds.exists())
+            for version, series in (("25.12.2", "25.12"), ("26.03.1", "26.03")):
+                (root / ".config").write_text(f'CONFIG_VERSION_NUMBER="{version}"\nCONFIG_TARGET_x86_64=y\n')
+                stable.main(["--write-passwall-feeds", directory])
+                base = f"https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-{series}/x86_64"
+                self.assertEqual((feeds / "passwall.list").read_text().splitlines(),
+                                 [f"{base}/passwall_luci/packages.adb", f"{base}/passwall_packages/packages.adb"])
+                self.assertEqual((feeds / "passwall2.list").read_text(), f"{base}/passwall2/packages.adb\n")
+                self.assertFalse((feeds / "customfeeds.list").exists())
+
+    @unittest.skipUnless(shutil.which(os.environ.get("BUSYBOX", "busybox")), "requires BusyBox ash")
+    def test_guest_rejects_missing_stale_or_duplicate_passwall_feeds(self):
+        guest = (SCRIPTS / "check-guest-defaults.sh").read_text()
+        start = guest.index("stable_feed_urls() {")
+        probe = guest[start:guest.index("\n}", start) + 2] + '\nrelease=25.12.2\nstable_feed_urls "$1"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
+            stable.write_passwall_feeds(root)
+            apk = root / "files/etc/apk"
+            feeds = apk / "repositories.d"
+            (feeds / "distfeeds.list").write_text("https://downloads.immortalwrt.org/releases/25.12.2/packages/x86_64/base/packages.adb\n")
+            (feeds / "terrytyc-adguardhome.list").write_text("https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb\n")
+            main = feeds / "passwall.list"
+            original = main.read_text()
+            ui, packages = original.splitlines(keepends=True)
+
+            def accepted():
+                return subprocess.run([os.environ.get("BUSYBOX", "busybox"), "ash", "-c", probe, "test", apk]).returncode == 0
+
+            self.assertTrue(accepted())
+            for broken in (ui, packages, original.replace("25.12", "24.10"), original.replace("x86_64", "aarch64")):
+                main.write_text(broken)
+                self.assertFalse(accepted())
+            main.write_text(original)
+            for extra, line in ((feeds / "customfeeds.list", ui), (apk / "repositories", packages)):
+                extra.write_text(line)
+                self.assertFalse(accepted())
+                extra.write_text("# " + line)
+                self.assertTrue(accepted())
+
     def test_signed_release_is_scoped_to_selected_packages_and_uses_both_version_floors(self):
         self.assertEqual(set(stable.PASSWALL), {"luci-app-passwall", "dns2socks", "ipt2socks", "simple-obfs-client",
                          "shadowsocks-rust-sslocal", "sing-box", "v2ray-plugin"})

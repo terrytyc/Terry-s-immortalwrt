@@ -125,24 +125,33 @@ bridge_ports() {
     done
 }
 no_v6() { [ "$(cat "/proc/sys/net/ipv6/conf/$1/disable_ipv6")" = 1 ] && ! ip -6 addr show dev "$1" | grep -q 'inet6 '; }
-stable_feeds() {
-    local dir=${1:-/etc/apk} pw2 agh urls url official=0 found=0 managers=0
-    pw2="https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-${release%.*}/x86_64/passwall2/packages.adb"
+stable_feed_urls() {
+    local dir=$1 base ui packages pw2 agh
+    base="https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-${release%.*}/x86_64"
+    ui="$base/passwall_luci/packages.adb"
+    packages="$base/passwall_packages/packages.adb"
+    pw2="$base/passwall2/packages.adb"
     agh='https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb'
+    [ "$(cat "$dir/repositories.d/passwall.list")" = "$(printf '%s\n' "$ui" "$packages")" ] || return 1
     [ "$(cat "$dir/repositories.d/passwall2.list")" = "$pw2" ] || return 1
     [ "$(cat "$dir/repositories.d/terrytyc-adguardhome.list")" = "$agh" ] || return 1
+    # Check the complete set too, including any duplicates in customfeeds.list.
+    set -- "$dir"/repositories.d/*.list
+    [ ! -f "$dir/repositories" ] || set -- "$@" "$dir/repositories"
+    awk -v official="https://downloads.immortalwrt.org/releases/$release/" \
+        -v ui="$ui" -v packages="$packages" -v pw2="$pw2" -v agh="$agh" '
+        !NF || $1 ~ /^#/ { next }
+        index($1, official) == 1 && $1 ~ /\/packages\.adb$/ { found=1; next }
+        $1 == ui || $1 == packages || $1 == pw2 || $1 == agh { seen[$1]++; next }
+        { invalid=1 }
+        END { exit !(found && !invalid && seen[ui]==1 && seen[packages]==1 && seen[pw2]==1 && seen[agh]==1) }
+    ' "$@"
+}
+stable_feeds() {
+    local dir=${1:-/etc/apk}
     echo "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525  $dir/keys/terrytyc-adguardhome.pem" | sha256sum -c - || return 1
     echo "52802b143489214e13b78f96599a147a638205cc22d9dd6d71229504e38ddc00  $dir/keys/openwrt-passwall-build.pem" | sha256sum -c - || return 1
-    urls=$(grep -hsE '^[[:space:]]*https?://' "$dir/repositories" "$dir"/repositories.d/*.list)
-    for url in $urls; do
-        case "$url" in
-            "https://downloads.immortalwrt.org/releases/$release/"*/packages.adb) official=1 ;;
-            "$pw2") found=$((found + 1)) ;;
-            "$agh") managers=$((managers + 1)) ;;
-            *) return 1 ;;
-        esac
-    done
-    [ "$official" = 1 ] && [ "$found" = 1 ] && [ "$managers" = 1 ]
+    stable_feed_urls "$dir"
 }
 adguardhome_manager() {
     local share=/usr/share/luci-app-adguardhome
