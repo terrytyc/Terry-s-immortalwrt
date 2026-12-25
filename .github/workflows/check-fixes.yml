@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - 'AGENTS.md'
+      - '.agents/skills/terry-immortalwrt/**'
       - 'configs/**'
       - 'files/**'
       - 'scripts/**'

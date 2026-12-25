@@ -1,6 +1,8 @@
 import importlib.util
 import json
 import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,29 +21,42 @@ class ProvisionTest(unittest.TestCase):
             event = Path(temp) / "event.json"
             event.write_text(json.dumps({"inputs": submitted}), encoding="utf-8")
             raw = provision.form_credentials(event)
-            script = provision.private_script("", raw, "", from_form=True)
+            script = provision.private_script(raw)
             assignments = [shlex.split(line)[5] for line in script.splitlines() if line.startswith('uci -q -t "$stage" set ')]
             self.assertEqual(assignments, ["network.wan.username=" + submitted["pppoe_username"],
                                            "network.wan.password=" + submitted["pppoe_password"]])
             event.write_text('{"inputs":{"pppoe_username":"somebody"}}', encoding="utf-8")
             with self.assertRaises(ValueError):
-                provision.private_script("", provision.form_credentials(event), "exit 0", from_form=True)
+                provision.private_script(provision.form_credentials(event))
 
     def test_shell_literals_preserve_credentials(self):
         fields = {"username": " 例' \" $(echo fake) ", "password": "p\\$`word#🧪"}
-        script = provision.private_script("A" * 32, json.dumps(fields), "")
+        script = provision.private_script(fields)
         assignments = [shlex.split(line) for line in script.splitlines() if line.startswith('uci -q -t "$stage" set ')]
         for words, (key, value) in zip(assignments, fields.items(), strict=True):
             self.assertEqual(words, ["uci", "-q", "-t", "$stage", "set", f"network.wan.{key}={value}", "||", "exit", "1"])
         self.assertIn("[ -f /etc/.terry-network-pending ] || exit 0", script)
 
     def test_invalid_requests_never_use_another_builds_secret(self):
-        for ident, payload in [("a" * 32, "{}"), ("A" * 32, ""), ("A" * 32, "null"),
-                               ("A" * 32, json.dumps({"username": "", "password": "p"})),
-                               ("A" * 32, json.dumps({"username": "a", "password": "猫" * 86})),
-                               ("A" * 32, json.dumps({"username": "a", "password": "p\nq"}))]:
-            with self.subTest(ident=ident), self.assertRaises(ValueError):
-                provision.private_script(ident, payload, "#!/bin/sh\nexit 0")
+        for fields in ({}, None, {"username": "", "password": "p"}, {"username": "u", "password": ""},
+                       {"username": "u", "password": "猫" * 86}, {"username": "u", "password": "p\nq"}):
+            with self.assertRaises(ValueError):
+                provision.private_script(fields)
+
+    def test_blank_or_missing_inputs_ignore_legacy_secrets(self):
+        for inputs in ({}, {"pppoe_username": "", "pppoe_password": ""}):
+            with tempfile.TemporaryDirectory() as tmp:
+                event = Path(tmp) / "event"
+                event.write_text(json.dumps({"inputs": inputs}))
+                dest = Path(tmp) / "provision"
+                expected = Path(tmp) / "expected"
+                env = dict(GITHUB_EVENT_PATH=str(event), PPPOE_EXPECTED_FILE=str(expected),
+                           PPPOE_PROVISIONING_SCRIPT="exit 55", PPPOE_CREDENTIALS="invalid")
+                for arg in ("--check", dest):
+                    subprocess.run([sys.executable, path, arg], check=True, env=env, capture_output=True)
+                self.assertNotIn("exit 55", dest.read_text())
+                self.assertNotIn(" set ", dest.read_text())
+                self.assertFalse(expected.exists())
 
 
 if __name__ == "__main__":

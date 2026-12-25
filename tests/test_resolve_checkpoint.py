@@ -47,6 +47,7 @@ class History:
         key = key or (FULL if stage == "packages" else KEYS[stage])
         name = f"checkpoint-{stage}-{run_id}-{attempt}-{key}" + (f"-{domain}" if domain else "")
         self.artifacts.append({"name": name, "id": artifact_id, "expired": False, "expires_at": "2099-01-01T00:00:00Z",
+                               "created_at": self.time.isoformat(),
                                "size_in_bytes": 100, "digest": "sha256:" + "6" * 64, "workflow_run": {
                                    "id": run_id, "head_branch": "main", "head_sha": SHA, "repository_id": 10,
                                    "head_repository_id": 10}})
@@ -75,6 +76,14 @@ class History:
         self.releases.append(release)
         return release
 
+    def prebuild(self, run_id, attempt=1):
+        self.runs[run_id, attempt].update(path=".github/workflows/prebuild.yml", event="schedule")
+        for job in self.jobs[run_id, attempt]:
+            job["name"] = job["name"].removeprefix("build / ")
+            for step in job["steps"]:
+                if step["name"] == "Validate and collect the firmware":
+                    step["name"] = "Validate the precompiled packages"
+
     def api(self, url, collection=None):
         self.queries.append(url)
         if (collection or url) in self.unavailable:
@@ -96,6 +105,118 @@ class History:
 
 
 class CheckpointTest(unittest.TestCase):
+    def setUp(self):
+        # The same self-tests run on both manual and scheduled workflows.
+        self.enterContext(patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"))
+
+    def test_refresh_ignores_failed_manual_runs_and_out_of_window_artifacts(self):
+        h = History()
+        h.add_release("toolchain", 1, 10)
+        h.add("rust", 1, 11)
+        h.runs[1, 1]["conclusion"] = "failure"
+        h.add("llvm", 2, 20)
+        h.add("packages", 2, 21, domain=DOMAIN)
+        h.artifacts[-2]["created_at"] = (h.time - timedelta(seconds=1)).isoformat()
+        h.artifacts[-1]["created_at"] = (h.time + timedelta(seconds=61)).isoformat()
+        manual = h.select()
+        self.assertEqual((manual["base-id"], manual["rust-id"], manual["llvm-id"]), (10, 11, 20))
+        self.assertEqual(h.select("exact")["packages-id"], 21)
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="schedule"):
+            self.assertFalse(h.select())
+            self.assertFalse(h.select("exact"))
+            h.add("rust", 3, 30)
+            self.assertEqual(h.select()["rust-id"], 30)
+
+    def test_prebuild_needs_a_successful_scheduled_run_and_real_producers(self):
+        h = History()
+        h.add_release("toolchain", 1, 10)
+        h.add("llvm", 1, 11)
+        h.add_release("rust", 1, 12)
+        h.add("packages", 1, 13, domain=DOMAIN)
+        h.prebuild(1)
+        self.assertEqual({k: v for k, v in h.select().items() if k in ("base-id", "llvm-id", "rust-id")},
+                         {"base-id": 10, "llvm-id": 11, "rust-id": 12})
+        self.assertEqual(h.select("exact")["packages-id"], 13)
+        for field, value in [("event", "workflow_dispatch"), ("path", ".github/workflows/build.yml"),
+                             ("path", ".github/workflows/build-router.yml"), ("conclusion", "failure"),
+                             ("conclusion", "cancelled"), ("status", "in_progress"), ("head_branch", "dev")]:
+            with self.subTest(field=field, value=value), patch.dict(h.runs[1, 1], {field: value}):
+                self.assertFalse(h.select())
+                self.assertFalse(h.select("exact"))
+        job = h.jobs[1, 1][-1]
+        for step in job["steps"]:
+            with self.subTest(step=step["name"]), patch.dict(step, conclusion="skipped"):
+                self.assertFalse(h.select("exact"))
+        with patch.dict(job["steps"][-1], name="Validate and collect the firmware"):
+            self.assertFalse(h.select("partial"))
+        with patch.dict(h.runs[1, 1], path=".github/workflows/build.yml", event="workflow_dispatch"):
+            self.assertFalse(h.select("exact"))
+
+    def test_prebuild_partial_recompile_must_pack_save_and_validate(self):
+        h = History()
+        h.add_release("packages", 2, 20, domain=DOMAIN)
+        h.prebuild(2)
+        steps = h.jobs[2, 1][0]["steps"]
+        steps[0]["name"] = "Rebuild changed LuCI packages from a verified checkpoint"
+        steps.extend(dict(steps[0], name=name) for name in (
+            "Record the compiler tree before building packages", "Pack the compiled packages before provisioning"))
+        self.assertEqual(h.select("exact")["packages-id"], 20)
+        self.assertEqual(h.select("partial")["packages-id"], 20)
+        for step in steps:
+            with self.subTest(step=step["name"]), patch.dict(step, conclusion="skipped"):
+                self.assertFalse(h.select("partial"))
+
+    def test_scheduled_refresh_uses_each_save_time_and_both_backends(self):
+        h = History()
+        h.add_release("toolchain", 1, 10)
+        h.add("llvm", 1, 11)
+        h.add_release("rust", 1, 12)
+        h.add("packages", 1, 13, domain=DOMAIN)
+        h.add_release("packages", 2, 20, domain=DOMAIN)
+        h.prebuild(2)
+        with patch.object(resolver, "datetime", wraps=datetime) as clock, patch.dict(os.environ, GITHUB_EVENT_NAME="schedule"):
+            clock.now.return_value = h.time + timedelta(days=25, seconds=-1)
+            self.assertEqual(h.select()["llvm-id"], 11)
+            self.assertEqual(h.select("exact")["packages-id"], 20)
+            clock.now.return_value += timedelta(seconds=1)
+            self.assertFalse(h.select())
+            self.assertFalse(h.select("exact"))
+            self.assertFalse(h.select("partial"))
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
+                self.assertEqual(h.select()["base-id"], 10)
+                self.assertEqual(h.select()["llvm-id"], 11)
+                self.assertEqual(h.select("exact")["packages-id"], 20)
+                clock.now.return_value += timedelta(days=5)
+                self.assertFalse(h.select())
+                self.assertFalse(h.select("exact"))
+                clock.now.return_value -= timedelta(days=5)
+            h.time += timedelta(days=2)
+            h.add("rust", 3, 30)
+            self.assertEqual(h.select()["rust-id"], 30)
+            self.assertNotIn("llvm-id", h.select())
+            for bad in (None, "not-a-date", "2099-01-01T00:00:00Z"):
+                with self.subTest(created_at=bad), patch.dict(h.artifacts[-1], created_at=bad):
+                    self.assertFalse(h.select())
+
+    def test_scheduled_llvm_catalog_failure_matters_even_with_rust(self):
+        h = History()
+        h.add("toolchain", 1, 10)
+        h.add("rust", 1, 11)
+        h.unavailable.add("releases")
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "result"
+            env = dict(CACHE_KEY=KEYS["toolchain"], RUST_KEY=KEYS["rust"], LLVM_KEY=KEYS["llvm"],
+                       GITHUB_REF="refs/heads/main", GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_ID=REPO_ID,
+                       GITHUB_RUN_ID="99", GITHUB_SHA=SHA, GITHUB_OUTPUT=str(output), GITHUB_EVENT_NAME="schedule")
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver"]), \
+                    patch.object(resolver, "api", h.api), patch.object(resolver, "compatible_revision", return_value=True):
+                with self.assertRaisesRegex(SystemExit, "查询不完整"):
+                    resolver.main()
+                self.assertFalse(output.exists())
+                with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
+                    resolver.main()
+                self.assertIn("rust-id=11", output.read_text())
+
     def test_co_located_independent_keys_and_partial_source_runs(self):
         h = History()
         h.add("toolchain", 1, 11)

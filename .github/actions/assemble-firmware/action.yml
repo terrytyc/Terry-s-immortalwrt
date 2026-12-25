@@ -1,15 +1,5 @@
 name: Assemble and verify a personalized firmware image
 description: Provision and check the delivered image on one, two and four ports
-inputs:
-  request-id:
-    description: Optional provisioning request
-    required: false
-  pppoe-credentials:
-    description: Credentials for a provisioning request
-    required: false
-  pppoe-provisioning-script:
-    description: Saved provisioning script for manual dispatch
-    required: false
 runs:
   using: composite
   steps:
@@ -37,10 +27,7 @@ runs:
 
     - name: Add the PPPoE provisioning file
       env:
-        REQUEST_ID: ${{ inputs.request-id }}
-        PPPOE_CREDENTIALS: ${{ inputs.pppoe-credentials }}
-        PPPOE_EXPECTED_FILE: ${{ (inputs.request-id || github.event.inputs.pppoe_username) && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
-        PPPOE_PROVISIONING_SCRIPT: ${{ inputs.pppoe-provisioning-script }}
+        PPPOE_EXPECTED_FILE: ${{ github.event.inputs.pppoe_username != '' && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
       shell: bash
       run: python3 scripts/provision-pppoe.py "$SOURCE_DIR/files/etc/uci-defaults/99-terry-pppoe-local"
 
@@ -85,7 +72,7 @@ runs:
     - name: Validate and collect the firmware
       id: delivery
       env:
-        PPPOE_EXPECTED_FILE: ${{ (inputs.request-id || github.event.inputs.pppoe_username) && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
+        PPPOE_EXPECTED_FILE: ${{ github.event.inputs.pppoe_username != '' && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
       shell: bash
       run: |
         cd "$SOURCE_DIR/bin/targets/x86/64"

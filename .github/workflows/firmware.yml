@@ -3,9 +3,6 @@ name: Assemble ImmortalWrt firmware
 on:
   workflow_call:
     inputs:
-      request_id:
-        required: false
-        type: string
       source-ref:
         required: true
         type: string
@@ -24,10 +21,6 @@ on:
     secrets:
       PACKAGE_CHECKPOINT_KEY:
         required: true
-      PPPOE_PROVISIONING_SCRIPT:
-        required: false
-      PPPOE_CREDENTIALS:
-        required: false
 
 permissions:
   actions: read
@@ -52,10 +45,14 @@ jobs:
 
       - uses: ./.github/actions/runner-setup
 
-      - name: Install checkpoint encryption and EFI archive tools
-        run: sudo apt-get install -y --no-install-recommends python3-cryptography libarchive-tools mtools
+      - name: Install checkpoint tools and image dependencies as needed
+        run: |
+          tools=(python3-cryptography)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then tools+=(libarchive-tools mtools); fi
+          sudo apt-get install -y --no-install-recommends "${tools[@]}"
 
       - name: Prepare Intel early microcode from the latest stable release
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/intel-microcode.py prepare "$RUNNER_TEMP/intel-ucode"
@@ -137,7 +134,7 @@ jobs:
       - name: Record the compiler tree before building packages
         id: baseline
         if: steps.exact.outputs.restored != 'true'
-        continue-on-error: true
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
         run: /usr/bin/python3 scripts/package-checkpoint.py baseline
 
       - name: Rebuild changed LuCI packages from a verified checkpoint
@@ -164,18 +161,23 @@ jobs:
       - name: Pack the compiled packages before provisioning
         id: pack
         if: steps.baseline.outcome == 'success'
-        continue-on-error: true
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
         env:
           PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
           SAVE_MODE: ${{ steps.rebuilt.outputs.restored == 'true' && 'save-refreshed' || 'save' }}
         run: |
           env -u PACKAGE_CHECKPOINT_KEY bash scripts/prepare-image-space.sh "$SOURCE_DIR" --prune-only
           /usr/bin/python3 scripts/package-checkpoint.py "$SAVE_MODE" "$RUNNER_TEMP/state.tar.zst"
+          # Authenticate and restore these exact bytes before save-state removes its local copy.
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            PRIOR_SHA="$GITHUB_SHA" PRIOR_RUN_ID="$GITHUB_RUN_ID" PRIOR_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+              /usr/bin/python3 scripts/package-checkpoint.py restore "$RUNNER_TEMP/state.tar.zst"
+          fi
 
       - name: Save the compiled packages checkpoint
         id: save
         if: steps.pack.outcome == 'success'
-        continue-on-error: true
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
         uses: ./.github/actions/save-state
         with:
           stage: packages
@@ -183,7 +185,7 @@ jobs:
           partial-key: ${{ inputs.partial-key }}
 
       - name: Release the local packages archive
-        if: steps.exact.outputs.restored != 'true'
+        if: github.event_name == 'workflow_dispatch' && steps.exact.outputs.restored != 'true'
         env:
           SAVED: ${{ steps.save.outcome }}
         run: |
@@ -192,15 +194,32 @@ jobs:
             echo '::warning::Compiled packages could not be cached for the next build.'
           fi
 
+      # Selection replaces files in the runner tree, so it must follow the immutable checkpoint.
+      - name: Validate the precompiled packages
+        if: github.event_name == 'schedule'
+        env:
+          EXACT: ${{ steps.exact.outputs.restored }}
+          SAVED: ${{ steps.save.outcome }}
+          SAVED_REF: ${{ steps.save.outputs.ref }}
+        run: |
+          if [[ "$EXACT" != true && ( "$SAVED" != success || -z "$SAVED_REF" ) ]]; then
+            echo '::error::Precompilation did not produce a saved package checkpoint.'
+            exit 1
+          fi
+          python3 scripts/prefer-stable-apks.py "$SOURCE_DIR"
+          count=$(jq -er '.packages | arrays | length | select(. > 0)' "$SOURCE_DIR/.terry-apk-origins.json")
+          echo "已校验 $count 个 APK 的来源及离线安装依赖。未组装固件。" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$EXACT" == true ]]; then
+            echo '复用整套软件包检查点，原到期时间不变。' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Validate and collect the firmware
+        if: github.event_name == 'workflow_dispatch'
         id: delivery
         uses: ./.github/actions/assemble-firmware
-        with:
-          request-id: ${{ inputs.request_id }}
-          pppoe-credentials: ${{ secrets.PPPOE_CREDENTIALS }}
-          pppoe-provisioning-script: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
 
       - name: Compare verified components with the previous firmware
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_REUSED: ${{ fromJSON(inputs.base-ref).run != github.run_id }}
@@ -210,13 +229,14 @@ jobs:
         run: python3 scripts/component-report.py "$RUNNER_TEMP/firmware-artifact" --github
 
       - name: Report package reuse
-        if: steps.exact.outputs.restored == 'true' || steps.rebuilt.outputs.restored == 'true'
+        if: github.event_name == 'workflow_dispatch' && (steps.exact.outputs.restored == 'true' || steps.rebuilt.outputs.restored == 'true')
         env:
           SOURCE_RUN: ${{ steps.packages.outputs.run-id || steps.partial.outputs.run-id }}
           REUSE: ${{ steps.packages.outputs.packages-id && '整套软件包已复用' || '已复用经校验的软件包，并从源码重编发生变更的 LuCI 包' }}
         run: echo "$REUSE。来源运行 $SOURCE_RUN，本次镜像已通过单口、双口和四口验收。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Name the verified firmware bundle
+        if: github.event_name == 'workflow_dispatch'
         run: |
           shopt -s nullglob
           images=("$RUNNER_TEMP/firmware-artifact/"*.img.gz)
@@ -230,6 +250,7 @@ jobs:
           echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
 
       - name: Publish the verified firmware to GitHub Releases
+        if: github.event_name == 'workflow_dispatch'
         id: release
         continue-on-error: true
         env:
@@ -243,7 +264,7 @@ jobs:
 
       - name: Save a temporary Actions artifact if publication failed
         id: artifact
-        if: steps.release.outcome == 'failure'
+        if: github.event_name == 'workflow_dispatch' && steps.release.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ARTIFACT_NAME }}
@@ -253,6 +274,7 @@ jobs:
           compression-level: 0
 
       - name: Link the firmware bundle
+        if: github.event_name == 'workflow_dispatch'
         env:
           DOWNLOAD_URL: ${{ steps.release.outcome == 'success' && steps.release.outputs.release-url || steps.artifact.outputs.artifact-url }}
         run: |

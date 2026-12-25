@@ -9,6 +9,7 @@ on:
         description: 仅预览清理清单，不删除任何文件或标签
         type: boolean
         default: false
+  # Daily cleanup also rotates scheduled checkpoints. A no-op prebuild should not trigger another cleanup.
   workflow_run:
     workflows: ["一键更新源码并编译", "Build ImmortalWrt"]
     types: [completed]

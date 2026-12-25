@@ -12,12 +12,14 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 
-WORKFLOW_PREFIX = {".github/workflows/build.yml": "", ".github/workflows/build-router.yml": "build / "}
+PREBUILD = ".github/workflows/prebuild.yml"
+WORKFLOW_PREFIX = {".github/workflows/build.yml": "", ".github/workflows/build-router.yml": "build / ", PREBUILD: ""}
 KEY = r"[0-9a-f]{64}"
 NAME = re.compile(rf"checkpoint-(toolchain|llvm|rust|packages)-([1-9][0-9]*)-([1-9][0-9]*)-({KEY})(?:-({KEY}))?")
 COMPILERS = ("toolchain", "rust", "llvm")
 PARTIAL_CANDIDATE_LIMIT = 3
 RELEASE_LIFETIME = timedelta(days=30)
+REFRESH_AFTER = timedelta(days=25)
 BOT = "github-actions[bot]"
 CHUNK_SIZE = 1024 ** 3
 API_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
@@ -158,6 +160,7 @@ def fingerprint_miss(stage, mode, domain):
 def candidate_groups(items, repo, repo_id, current_run, keys, mode, backend, misses):
     groups = {}
     now = datetime.now(timezone.utc)
+    refresh = os.getenv("GITHUB_EVENT_NAME") == "schedule"
     for item in items:
         if not isinstance(item, dict) or not positive(item.get("id")):
             continue
@@ -172,13 +175,20 @@ def candidate_groups(items, repo, repo_id, current_run, keys, mode, backend, mis
         stage, run_id, attempt, full_key, domain = match.groups()
         if stage not in keys or run_id == current_run or (stage == "packages") != (domain is not None):
             continue
-        published = timestamp(item.get("published_at")) if backend == "release" else None
-        if backend == "release" and published and published <= now - RELEASE_LIFETIME:
-            misses[stage]["Release 超过 30 天"] += 1
+        published = timestamp(item.get("published_at" if backend == "release" else "created_at"))
+        if published and published <= now - RELEASE_LIFETIME:
+            misses[stage]["Release 超过 30 天" if backend == "release" else "Actions 产物超过 30 天"] += 1
             continue
         if backend == "artifact" and (item.get("expired") is True or
                                       (expires := timestamp(item.get("expires_at"))) and expires <= now):
             misses[stage]["Actions 产物已过期"] += 1
+            continue
+        # Reusing a checkpoint never changes its original publication time.
+        if refresh and (not published or published > now):
+            misses[stage]["无法确认检查点保存时间"] += 1
+            continue
+        if refresh and published <= now - REFRESH_AFTER:
+            misses[stage]["检查点已满 25 天，需重新编译"] += 1
             continue
         if (domain if mode == "partial" else full_key) != keys[stage]:
             misses[stage][fingerprint_miss(stage, mode, domain)] += 1
@@ -211,8 +221,10 @@ def catalog(repo, repo_id, current_run, keys, mode, backend, misses):
 
 
 def trusted_run(run, origin, repo_id):
+    prebuild = run.get("path") == PREBUILD
     return (run.get("id") == origin.run and run.get("run_attempt") == origin.attempt
-            and run.get("status") == "completed" and run.get("event") == "workflow_dispatch"
+            and run.get("status") == "completed" and run.get("event") == ("schedule" if prebuild else "workflow_dispatch")
+            and (not prebuild or run.get("conclusion") == "success")
             and run.get("head_sha") == origin.sha and run.get("head_branch") == "main"
             and run.get("path") in WORKFLOW_PREFIX
             and str((run.get("repository") or {}).get("id")) == repo_id
@@ -232,7 +244,7 @@ PRODUCERS = {
 REBUILT_PACKAGES = "Rebuild changed LuCI packages from a verified checkpoint"
 
 
-def producers(jobs, origin, prefix):
+def producers(jobs, origin, prefix, *, prebuild=False):
     stages = {}
     for job in jobs:
         if (job.get("run_id") != origin.run or job.get("run_attempt") != origin.attempt
@@ -242,6 +254,8 @@ def producers(jobs, origin, prefix):
         name = job.get("name", "")
         completed = {step["name"]: step for step in job.get("steps", []) if step.get("conclusion") == "success"}
         for stage, (producer, required) in PRODUCERS.items():
+            if stage == "packages" and prebuild:
+                required = (*required[:2], "Validate the precompiled packages")
             if (stage == "packages" and required[0] not in completed and REBUILT_PACKAGES in completed
                     and "Record the compiler tree before building packages" in completed
                     and "Pack the compiled packages before provisioning" in completed):
@@ -260,9 +274,10 @@ def during_save(stamp, saves):
     return False
 
 
-def published_during_save(obj, saves):
-    # Actions binds native artifacts to a run in its API.
-    return obj.backend == "artifact" or during_save(obj.published, saves)
+def published_during_save(obj, saves, *, refresh=False):
+    # Manual builds can rely on the native artifact's run binding. A refresh
+    # must also match the save window used by the daily checkpoint inventory.
+    return (obj.backend == "artifact" and not refresh) or during_save(obj.published, saves)
 
 
 def priority(entry):
@@ -273,6 +288,7 @@ def priority(entry):
 
 def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failures=None, misses=None):
     endpoint = f"repos/{repo}/actions"
+    refresh = os.getenv("GITHUB_EVENT_NAME") == "schedule"
     groups = {}
     if failures is None:
         failures = {}
@@ -311,18 +327,19 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failu
                 for stage in members:
                     misses[stage]["原工作流记录缺失、未完成或来源不符"] += 1
                 continue
-            if mode != "compilers" and run.get("conclusion") != "success":
-                misses["packages"]["原固件构建未成功"] += 1
+            if (refresh or mode != "compilers") and run.get("conclusion") != "success":
+                for stage in members:
+                    misses[stage]["原固件构建未成功"] += 1
                 continue
             jobs = api(f"{attempt_url}/jobs?per_page=100", "jobs")
-            stages = producers(jobs, origin, WORKFLOW_PREFIX[run["path"]])
+            stages = producers(jobs, origin, WORKFLOW_PREFIX[run["path"]], prebuild=run["path"] == PREBUILD)
         except API_ERRORS:
             failures[f"run {origin.run}/{origin.attempt}"] = set(members)
             continue
         matched = {}
         for stage, copies in members.items():
             for obj in copies:
-                if stage in stages and published_during_save(obj, stages[stage]):
+                if stage in stages and published_during_save(obj, stages[stage], refresh=refresh):
                     matched[stage] = obj
                     break
             else:
@@ -375,7 +392,8 @@ def main():
                                     os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"], keys, mode, failures, misses))
     hits = {stage for stage in keys if values["base-id" if stage == "toolchain" else stage + "-id"]}
     missing = set(keys) - hits
-    if "rust" in hits:  # A complete Rust checkpoint does not require the LLVM intermediate.
+    # Only a scheduled refresh needs to renew LLVM independently of Rust.
+    if "rust" in hits and os.getenv("GITHUB_EVENT_NAME") != "schedule":
         missing.discard("llvm")
     unavailable = missing & set().union(*failures.values())
     summary = [f"检查点查询（{mode}）"]

@@ -1,9 +1,10 @@
 ﻿#requires -Version 5.1
 
 function Get-BuildRequestJson([string]$Username, [string]$Password) {
+    if ([bool]$Username.Length -ne [bool]$Password.Length) { throw '请同时填写 PPPoE 账号和密码，或两项均留空。' }
     foreach ($value in @($Username, $Password)) {
-        if (!$value.Length -or [Text.Encoding]::UTF8.GetByteCount($value) -gt 255 -or $value -match '[\x00-\x1f\x7f]') {
-            throw '账号和密码各需 1 至 255 个 UTF-8 字节，且不能含控制字符。'
+        if ([Text.Encoding]::UTF8.GetByteCount($value) -gt 255 -or $value -match '[\x00-\x1f\x7f]') {
+            throw '账号和密码各不能超过 255 个 UTF-8 字节，且不能含控制字符。'
         }
     }
     $json = ConvertTo-Json -InputObject @{
@@ -92,7 +93,7 @@ $fields = foreach ($item in @(@('PPPoE 账号', 18), @('PPPoE 密码', 84))) {
 }
 $fields[1].UseSystemPasswordChar = $true
 $button = New-Object Windows.Forms.Button
-$button.Text = '更新源码并编译（固件含公开的拨号信息）'
+$button.Text = '编译（两项可留空，填写后随固件公开）'
 $button.SetBounds(24, 157, 368, 36)
 $form.Controls.Add($button)
 $form.AcceptButton = $button

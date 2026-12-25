@@ -564,8 +564,8 @@ check lan-members bridge_ports
 check lan-address sh -c "ip -4 addr show br-lan | grep -q 'inet 192\\.168\\.1\\.254/24'"
 check wan-port eq network.wan.device eth0
 check wan-protocol eq network.wan.proto pppoe
-check wan-credentials sh -c '[ -n "$(uci -q get network.wan.username)" ] && [ -n "$(uci -q get network.wan.password)" ]'
 if [ "$3" = 1 ]; then
+    check wan-credentials sh -c '[ -n "$(uci -q get network.wan.username)" ] && [ -n "$(uci -q get network.wan.password)" ]'
     expected=$(sed -n 's/^# TERRY_EXPECTED //p' "$0")
     check credential-verifier-input test "${#expected}" -eq 64
     digest=$({
@@ -576,6 +576,8 @@ if [ "$3" = 1 ]; then
     actual=${digest%% *}
     check credential-verifier-tool test "${#actual}" -eq 64
     check wan-credential-bytes test "$actual" = "$expected"
+else
+    check wan-no-credentials sh -c '[ -z "$(uci -q get network.wan.username)" ] && [ -z "$(uci -q get network.wan.password)" ]'
 fi
 check lan-ipv6 no_v6 br-lan
 check wan-ipv6 no_v6 eth0

@@ -46,28 +46,34 @@ class RotationTest(unittest.TestCase):
         self.assertEqual(method, "GET")
         if path.startswith("/actions/workflows/"):
             self.active_checks += 1
-            return {"total_count": int(self.busy_after_listing and self.active_checks > len(storage.BUILD_PATHS))}
+            busy = self.busy_after_listing and self.active_checks > len(storage.BUILD_PATHS)
+            return {"total_count": int(busy and "/prebuild.yml/" in path)}
         endpoint = path.split("?")[0]
         self.assertIn(endpoint, self.responses)
         return self.responses[endpoint]
 
-    def add(self, stage, number, item_id, *, age=1, attempt=1, artifact=False):
+    def add(self, stage, number, item_id, *, age=1, attempt=1, artifact=False, prebuild=False):
         # Simulate the save step and the corresponding Release or upload-artifact fallback.
         stamp = NOW - timedelta(hours=age)
         sha = f"{number:040x}"
         url = f"/actions/runs/{number}/attempts/{attempt}"
         self.responses.setdefault(url, {
-            "id": number, "head_sha": sha, "run_attempt": attempt, "path": ".github/workflows/build-router.yml",
+            "id": number, "head_sha": sha, "run_attempt": attempt,
+            "path": ".github/workflows/prebuild.yml" if prebuild else ".github/workflows/build-router.yml",
             "repository": {"id": 123}, "head_repository": {"id": 123}, "head_branch": "main",
-            "event": "workflow_dispatch", "status": "completed", "conclusion": "success",
+            "event": "schedule" if prebuild else "workflow_dispatch", "status": "completed", "conclusion": "success",
             "run_started_at": (stamp - timedelta(minutes=20)).isoformat(),
             "updated_at": (stamp + timedelta(minutes=10)).isoformat(),
         })
         jobs = self.responses.setdefault(url + "/jobs", {"jobs": []})["jobs"]
         name, *steps = STEPS[stage]
-        job = next((j for j in jobs if j["name"] == "build / " + name), None)
+        if not prebuild:
+            name = "build / " + name
+        elif stage == "packages":
+            steps[-1] = "Validate the precompiled packages"
+        job = next((j for j in jobs if j["name"] == name), None)
         if job is None:
-            job = {"name": "build / " + name, "head_sha": sha, "head_branch": "main",
+            job = {"name": name, "head_sha": sha, "head_branch": "main",
                    "run_id": number, "run_attempt": attempt, "status": "completed",
                    "conclusion": "success", "steps": []}
             jobs.append(job)
@@ -102,6 +108,56 @@ class RotationTest(unittest.TestCase):
 
     def rotation(self):
         return storage.checkpoint_rotation(self.releases, self.artifacts, 123, NOW)
+
+    def latest(self):
+        return storage.latest_checkpoints(self.releases, self.artifacts, 123, NOW)
+
+    def test_scheduled_and_formal_builds_share_rotation_and_read_only_save_times(self):
+        # The newest run ID belongs to the earliest *save*. Neither the run nor the
+        # last stage to finish may refresh a compiler reused by a later build.
+        for index, stage in enumerate(STEPS):
+            self.add(stage, 9, 90 + index, age=10)
+            self.add(stage, 4, 40 + index, age=3, prebuild=True, artifact=stage == "rust")
+        self.add("packages", 5, 50, age=1, artifact=True)
+        self.add("source", 5, 51, age=1)
+        self.assertEqual(self.latest(), {s: NOW - timedelta(hours=1 if s in ("packages", "source") else 3)
+                                         for s in STEPS})
+        self.assertFalse(self.deleted)
+        self.delete_tag.assert_not_called()
+        self.assertEqual(self.rotation(), {("release", i) for i in (40, 44, 90, 91, 92, 93, 94)})
+        storage.cleanup(self.releases, 123, NOW, self.rotation())
+        self.assertCountEqual(self.deleted, [f"/releases/{i}" for i in (40, 44, 90, 91, 92, 93, 94)])
+
+    def test_unverified_prebuild_does_not_refresh_or_displace_a_checkpoint(self):
+        self.add("packages", 1, 10, age=6)
+        self.add("packages", 2, 20, prebuild=True)
+        url = "/actions/runs/2/attempts/1"
+        run, job = self.responses[url], self.responses[url + "/jobs"]["jobs"][0]
+        self.assertEqual(self.rotation(), {("release", 10)})
+        for obj, change in [
+                (run, {"event": "workflow_dispatch"}), (run, {"path": ".github/workflows/build.yml"}),
+                (run, {"conclusion": "failure"}), (run, {"status": "in_progress"}),
+                (job["steps"][1], {"conclusion": "skipped"}),
+                (job["steps"][2], {"name": "Validate and collect the firmware"}),
+                (job["steps"][2], {"conclusion": "failure"})]:
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.assertFalse(self.rotation())
+                self.assertEqual(self.latest(), {"packages": NOW - timedelta(hours=6)})
+
+    def test_daily_check_rejects_expired_ambiguous_or_replaced_copies(self):
+        self.add("source", 1, 10, age=24, prebuild=True)
+        self.add("llvm", 2, 20, age=30 * 24)
+        self.add("toolchain", 3, 30, age=25 * 24, prebuild=True)
+        self.add("rust", 4, 40, artifact=True, prebuild=True)
+        self.add("packages", 5, 50)
+        self.add("packages", 5, 51, artifact=True)
+        self.artifacts.append(dict(self.artifacts[-1], id=52))
+        self.assertEqual(self.latest(), {"toolchain": NOW - timedelta(days=25), "rust": NOW - timedelta(hours=1)})
+        self.responses["/releases/30"] = None
+        self.responses["/actions/artifacts/40"] = dict(self.artifacts[0], digest="changed")
+        self.assertEqual(self.latest(), {})
+        self.assertFalse(self.deleted)
+        self.delete_tag.assert_not_called()
 
     def test_reused_compilers_survive_a_new_package_build(self):
         # Build 16 only produced sources and packages. Its compilers still come from 15.

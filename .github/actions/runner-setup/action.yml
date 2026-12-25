@@ -26,7 +26,7 @@ runs:
         if (( available < 25 * 1024 * 1024 * 1024 )) && [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
           echo '::notice::Low runner space. Removing unused browser and cloud tools.'
           # The firmware job checks the packaged WAN chart in headless Chrome.
-          if [[ $GITHUB_JOB != firmware ]]; then
+          if [[ $GITHUB_JOB != firmware || $GITHUB_EVENT_NAME == schedule ]]; then
             sudo rm -rf -- /opt/google/chrome
           fi
           sudo rm -rf -- /opt/microsoft/msedge /opt/az \
@@ -39,5 +39,5 @@ runs:
           echo '::error::Less than 25 GiB remains after cleanup and dependency installation.'
           exit 1
         fi
-        if [[ $GITHUB_JOB == firmware ]]; then google-chrome --version; fi
+        if [[ $GITHUB_JOB == firmware && $GITHUB_EVENT_NAME != schedule ]]; then google-chrome --version; fi
         echo "SOURCE_DIR=$GITHUB_WORKSPACE/.build/immortalwrt" >> "$GITHUB_ENV"

@@ -24,6 +24,8 @@ LEGACY_MARKER = "terry-ci-private-payload-v1"
 SHA = r"[0-9a-f]{40}"
 DIGEST = r"[0-9a-f]{64}"
 POSITIVE = r"[1-9][0-9]*"
+PREBUILD = ".github/workflows/prebuild.yml"
+BUILDS = (".github/workflows/build-router.yml", ".github/workflows/build.yml")
 
 
 class ValidationError(ValueError):
@@ -160,12 +162,21 @@ def source(api, tag, sha, *, previous_firmware=False):
     require(isinstance(sha, str) and re.fullmatch(SHA, sha), "Invalid producer commit.")
     data = api.api(f"/actions/runs/{run}/attempts/{attempt}")
     require(data["id"] == run and data["run_attempt"] == attempt and data["head_sha"] == sha and
-            data.get("event") == "workflow_dispatch" and data.get("head_branch") == "main" and
+            data.get("head_branch") == "main" and
             all((data.get(k) or {}).get("full_name", "").lower() == api.repo.lower() for k in ("repository", "head_repository")),
             "Release producer does not match its repository, commit or attempt.")
-    if previous_firmware and (data.get("path") not in (".github/workflows/build-router.yml", ".github/workflows/build.yml")
-                              or data.get("status") != "completed" or data.get("conclusion") != "success"):
+    successful = data.get("status") == "completed" and data.get("conclusion") == "success"
+    formal = data.get("event") == "workflow_dispatch" and data.get("path") in BUILDS
+    checkpoint = tag.startswith("terry-ci-checkpoint-")
+    if previous_firmware and (not formal or not successful or checkpoint):
         return None
+    if not formal:
+        # An active prebuild must pass its own snapshots to downstream jobs.
+        # Other runs may only consume checkpoints after the whole attempt succeeds.
+        current = (data.get("status") == "in_progress" and str(run) == os.getenv("GITHUB_RUN_ID")
+                   and str(attempt) == os.getenv("GITHUB_RUN_ATTEMPT") and sha == os.getenv("GITHUB_SHA"))
+        require(checkpoint and data.get("path") == PREBUILD and data.get("event") == "schedule"
+                and (current or successful), "Untrusted release producer or checkpoint attempt.")
     return dict(schema=1, repo=api.repo, tag=tag, run=run, attempt=attempt, sha=sha)
 
 
@@ -330,6 +341,8 @@ def upload(api, tag, path, name, components=None):
     require(str(run) == os.environ.get("GITHUB_RUN_ID") and str(attempt) == os.environ.get("GITHUB_RUN_ATTEMPT"),
             "Upload tag must belong to the current GitHub run and attempt.")
     src = source(api, tag, os.environ.get("GITHUB_SHA"))
+    require(not tag.startswith("terry-ci-checkpoint-") or name == "state.tar.zst",
+            "Only a checkpoint archive may be published under a checkpoint tag.")
     data = {**src, **plan(path, name)}
     if components is not None:
         # Keep the baseline in the small, sealed manifest. Checkpoints and

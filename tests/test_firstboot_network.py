@@ -1,6 +1,5 @@
 """Exercise the first-boot scripts in a temporary tree with a fake UCI store."""
 
-import json
 import os
 from pathlib import Path
 import re
@@ -14,7 +13,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 SHELL = [os.environ["BUSYBOX"], "ash"] if os.environ.get("BUSYBOX") else ["sh"]
 PROVISION = runpy.run_path(str(PROJECT / "scripts/provision-pppoe.py"))
 NETWORK = (PROJECT / "files/etc/uci-defaults/zz-terry-network-defaults").read_text()
-PPPOE = PROVISION["private_script"]("", json.dumps({"username": "test-user", "password": "dummy"}), "", from_form=True)
+PPPOE = PROVISION["private_script"]({"username": "test-user", "password": "dummy"})
 
 MOCK = r"""
 config_load() { [ "$1" = network ]; }
@@ -100,6 +99,22 @@ class FirstBoot(unittest.TestCase):
         self.execute(PPPOE)
         self.execute(NETWORK)
         self.assertEqual(conf.read_text(), original)
+
+    def test_blank_form_removes_only_factory_placeholders_and_allows_network(self):
+        blank = PROVISION["private_script"]({"username": "", "password": ""})
+        self.execute(blank, 1, fail="delete:network.wan.password")
+        self.assertFalse(self.marker.read_bytes())
+        self.assertFalse(self.written.read_bytes())
+        self.execute(blank)
+        self.assertEqual(self.written.read_text().splitlines(),
+                         ["delete network.wan.username", "delete network.wan.password"])
+        self.execute(NETWORK)
+        self.assertFalse(self.marker.exists())
+        self.marker.touch()
+        self.written.write_bytes(b"")
+        self.execute(blank, user="manual-account")
+        self.assertFalse(self.written.read_bytes())
+        self.assertEqual(self.marker.read_text().strip(), "pppoe-ready")
 
     def test_failed_credentials_block_network_until_successful_retry(self):
         self.execute(PPPOE, 1, fail="set:network.wan.password=dummy")

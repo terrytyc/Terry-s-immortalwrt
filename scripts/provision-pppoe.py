@@ -2,21 +2,16 @@
 import hashlib
 import json
 import os
-import re
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 
 
 def form_credentials(event_path):
-    if not event_path:
-        return None
-    # A reusable workflow receives the original workflow_dispatch event.
+    # Reusable workflows retain the original form. Never inherit credentials
+    # from a repository secret or a previous build.
     inputs = json.loads(Path(event_path).read_bytes()).get("inputs") or {}
-    if "pppoe_username" in inputs or "pppoe_password" in inputs:
-        return json.dumps({"username": inputs.get("pppoe_username"), "password": inputs.get("pppoe_password")})
-    return None
+    return {key: inputs.get("pppoe_" + key, "") for key in ("username", "password")}
 
 
 def first_boot(script):
@@ -34,30 +29,31 @@ def first_boot(script):
     ])
 
 
-def private_script(request_id, credentials, legacy, from_form=False):
-    if not request_id and not from_form:
-        if not legacy or subprocess.run(
-            ["/bin/sh", "-n"], input=legacy.encode(), capture_output=True
-        ).returncode:
-            raise ValueError("Missing or invalid saved PPPoE provisioning script.")
-        return first_boot(legacy)
-
-    if not from_form and not re.fullmatch(r"[0-9A-F]{32}", request_id):
-        raise ValueError("Invalid build request ID.")
-    try:
-        fields = json.loads(credentials)
-    except ValueError:
-        raise ValueError("Missing or invalid PPPoE credentials for this request.") from None
+def private_script(fields):
     if not isinstance(fields, dict) or fields.keys() != {"username", "password"}:
-        raise ValueError("The request must contain a PPPoE username and password.")
+        raise ValueError("Invalid PPPoE form.")
     for value in fields.values():
-        if (not isinstance(value, str) or not 1 <= len(value.encode("utf-8")) <= 255
+        if (not isinstance(value, str) or len(value.encode("utf-8")) > 255
                 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
             raise ValueError("Invalid character or length in PPPoE credentials.")
-    assignments = [
-        'uci -q -t "$stage" set ' + shlex.quote(f"network.wan.{key}={fields[key]}") + " || exit 1"
-        for key in ("username", "password")
-    ]
+    if bool(fields["username"]) != bool(fields["password"]):
+        raise ValueError("PPPoE 账号和密码必须同时填写或同时留空。")
+    if fields["username"]:
+        assignments = [
+            'uci -q -t "$stage" set ' + shlex.quote(f"network.wan.{key}={fields[key]}") + " || exit 1"
+            for key in ("username", "password")
+        ]
+    else:
+        # config_generate may have installed the literal defaults. Remove just
+        # those placeholders, keeping the normal first-boot acknowledgement.
+        assignments = [
+            'for key in username password; do',
+            '    if uci -q get "network.wan.$key" >/dev/null; then',
+            '        uci -q -t "$stage" delete "network.wan.$key" || exit 1',
+            '    fi',
+            'done',
+            '[ -s "$stage/network" ] || exit 0',
+        ]
     return first_boot("\n".join([
         '[ "$(uci -q get network.wan.device)" = eth0 ] || exit 1',
         '[ "$(uci -q get network.wan.proto)" = pppoe ] || exit 1',
@@ -80,12 +76,8 @@ def private_script(request_id, credentials, legacy, from_form=False):
 
 if __name__ == "__main__":
     try:
-        form = form_credentials(os.environ.get("GITHUB_EVENT_PATH"))
-        raw = form if form is not None else os.environ.pop("PPPOE_CREDENTIALS", "")
-        script = private_script(os.environ.get("REQUEST_ID", ""),
-                                raw,
-                                os.environ.pop("PPPOE_PROVISIONING_SCRIPT", ""),
-                                from_form=form is not None)
+        fields = form_credentials(os.environ["GITHUB_EVENT_PATH"])
+        script = private_script(fields)
     except (ValueError, UnicodeError) as error:
         # Encoding errors may include fragments of the input.
         sys.exit("Invalid credential encoding." if isinstance(error, UnicodeError) else str(error))
@@ -98,8 +90,7 @@ if __name__ == "__main__":
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
             handle.write(script.encode("utf-8"))
         expected_file = os.environ.get("PPPOE_EXPECTED_FILE")
-        if expected_file:
-            fields = json.loads(raw)
+        if expected_file and fields["username"]:
             credentials = (fields["username"] + "\0" + fields["password"]).encode("utf-8")
             with os.fdopen(os.open(expected_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
                 handle.write(hashlib.sha256(credentials).hexdigest())

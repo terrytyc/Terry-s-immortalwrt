@@ -3,12 +3,18 @@ name: Build ImmortalWrt
 on:
   workflow_call:
     secrets:
-      PPPOE_PROVISIONING_SCRIPT:
-        required: false
       PACKAGE_CHECKPOINT_KEY:
         required: true
   workflow_dispatch:
     inputs:
+      pppoe_username:
+        description: PPPoE 账号（两项均可留空，填写后写入公开固件）
+        required: false
+        type: string
+      pppoe_password:
+        description: PPPoE 密码（两项均可留空，填写后写入公开固件）
+        required: false
+        type: string
       expected_sha:
         description: 可选，云端请求对应的 main 提交
         required: false
@@ -36,8 +42,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify credentials before starting the compilers
-        env:
-          PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
         run: python3 scripts/provision-pppoe.py --check
 
   check-fixes:
@@ -77,5 +81,4 @@ jobs:
       packages-key: ${{ needs.toolchain.outputs.packages-key }}
       partial-key: ${{ needs.toolchain.outputs.partial-key }}
     secrets:
-      PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
       PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}

@@ -30,7 +30,7 @@ def release(stage="firmware", days=32, draft=False):
 def origin(record):
     created = datetime.fromisoformat(record["created_at"])
     return {"id": 17, "run_attempt": 2, "head_sha": SHA, "status": "completed", "repository": {"id": 123},
-            "event": "workflow_dispatch", "head_branch": "main",
+            "event": "workflow_dispatch", "head_branch": "main", "path": ".github/workflows/build.yml",
             "head_repository": {"id": 123}, "run_started_at": (created - timedelta(minutes=2)).isoformat(),
             "updated_at": (created + timedelta(hours=1)).isoformat()}
 
@@ -107,9 +107,10 @@ class CleanupTest(unittest.TestCase):
         repo = {"id": 123, "private": False, "full_name": storage.REPO}
         env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
         idle = {"total_count": 0}
-        with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=[repo, idle, idle, [], {"artifacts": []}]) as api:
+        responses = [repo, idle, idle, idle, [], {"artifacts": []}]
+        with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=responses) as api:
             storage.main()
-            self.assertEqual(api.call_count, 5)
+            self.assertEqual(api.call_count, len(responses))
         with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=[repo, {"total_count": 1}]) as api:
             storage.main()
             self.assertEqual(api.call_count, 2)
@@ -117,6 +118,28 @@ class CleanupTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 storage.main()
             api.assert_called_once_with()
+
+    def test_prebuild_blocks_cleanup_but_an_unregistered_prebuild_is_optional(self):
+        for count in (None, 0, 1):
+            def api(path, *, missing_ok=False):
+                self.assertIn("branch=main&status=in_progress", path)
+                if "/prebuild.yml/" in path:
+                    self.assertTrue(missing_ok)
+                    return None if count is None else {"total_count": count}
+                self.assertFalse(missing_ok)
+                return {"total_count": 0}
+
+            with self.subTest(count=count), patch.object(storage, "api", side_effect=api) as calls:
+                self.assertEqual(storage.build_active(), count == 1)
+                self.assertEqual(calls.call_count, 3)
+
+    def test_expired_prebuild_checkpoint_requires_the_scheduled_workflow(self):
+        r = release("packages")
+        run = dict(origin(r), path=".github/workflows/prebuild.yml", event="schedule")
+        self.assertEqual(self.simulate(r, run), [(r["tag_name"], SHA), "release"])
+        for fields in ({"path": ".github/workflows/build.yml"}, {"path": ".github/workflows/other.yml"},
+                       {"event": "workflow_dispatch"}, {"status": "in_progress"}):
+            self.assertFalse(self.simulate(r, dict(run, **fields)))
 
     def firmware(self, number, days, *, attempt=2):
         r = release(days=days)
@@ -150,6 +173,31 @@ class CleanupTest(unittest.TestCase):
                 return None
             self.fail(path)
         return patch.object(storage, "api", side_effect=api)
+
+    def test_prebuild_can_never_replace_a_firmware_copy(self):
+        old, recent = self.firmware(1, 4), self.firmware(2, 1)
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event=event), self.firmware_api([old, recent]):
+                recent[2].update(path=".github/workflows/prebuild.yml", event=event)
+                self.assertFalse(storage.firmware_rotation([old[0], recent[0]], [recent[1]], 123, NOW))
+                self.assertFalse(storage.firmware_rotation([recent[0]], [old[1], recent[1]], 123, NOW))
+            r = release()
+            self.assertFalse(self.simulate(r, dict(origin(r), path=".github/workflows/prebuild.yml", event=event)))
+
+    def test_both_formal_workflows_share_one_durable_firmware_release(self):
+        old, new, scheduled = self.firmware(1, 7), self.firmware(2, 3), self.firmware(3, 1)
+        scheduled[2].update(path=".github/workflows/prebuild.yml", event="schedule")
+        for paths in [("build", "build-router"), ("build-router", "build")]:
+            old[2]["path"], new[2]["path"] = [f".github/workflows/{name}.yml" for name in paths]
+            with self.subTest(paths=paths), self.firmware_api([old, new, scheduled]):
+                releases = [new[0], scheduled[0], old[0]]
+                artifacts = [new[1], scheduled[1]]
+                self.assertEqual(storage.firmware_rotation(releases, artifacts, 123, NOW),
+                                 {("release", 101), ("artifact", 202)})
+                # With only an Actions fallback for the newer build the old Release must survive.
+                self.assertFalse(storage.firmware_rotation(releases[1:], artifacts, 123, NOW))
+                with patch.dict(new[2], conclusion="failure"):
+                    self.assertFalse(storage.firmware_rotation(releases, artifacts, 123, NOW))
 
     def test_latest_verified_version_survives_across_backends(self):
         builds = [self.firmware(i, days) for i, days in [(1, 6), (2, 5), (3, 2), (4, 1)]]

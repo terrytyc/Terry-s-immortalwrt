@@ -23,7 +23,8 @@ HEX = r"[0-9a-f]{64}"
 TAG = re.compile(rf"terry-ci-(?:(?:checkpoint-(source|toolchain|llvm|rust|packages))|(firmware))-"
                  rf"([1-9][0-9]*)-([1-9][0-9]*)(?:-({HEX}))?(?:-({HEX}))?")
 DAYS = {"source": 1, "toolchain": 30, "llvm": 30, "rust": 30, "packages": 30, "firmware": 7}
-BUILD_PATHS = set(resolver.WORKFLOW_PREFIX)
+BUILD_PATHS = tuple(resolver.WORKFLOW_PREFIX)
+FIRMWARE_PATHS = tuple(path for path in BUILD_PATHS if path != resolver.PREBUILD)
 ARTIFACT_FIELDS = ("id", "name", "digest", "workflow_run", "created_at", "expired", "expires_at", "size_in_bytes")
 RELEASE_FIELDS = ("id", "tag_name", "target_commitish", "published_at", "assets", "name", "draft",
                   "prerelease", "author", "body")
@@ -84,14 +85,18 @@ def expired(release, now, *, rotate=False):
     return run, attempt, sha, deadline
 
 
-def matches_run(run, repo_id, identity, release):
+def matches_run(run, repo_id, identity, release, *, checkpoint=False):
+    path = run.get("path")
+    if path not in (BUILD_PATHS if checkpoint else FIRMWARE_PATHS):
+        return False
+    event = "schedule" if path == resolver.PREBUILD else "workflow_dispatch"
     number, attempt, sha, deadline = identity
     started = utc(run.get("run_started_at"))
     ended = utc(run.get("updated_at"))
     created = utc(release["created_at"])
     published = utc(release.get("published_at"))
     return (run.get("id") == int(number) and run.get("run_attempt") == int(attempt) and run.get("head_sha") == sha
-            and run.get("event") == "workflow_dispatch" and run.get("head_branch") == "main"
+            and run.get("event") == event and run.get("head_branch") == "main"
             and run.get("status") == "completed" and started is not None and started <= deadline
             and ended is not None and created <= ended and (published is None or started <= published <= ended)
             and (run.get("repository") or {}).get("id") == repo_id and (run.get("head_repository") or {}).get("id") == repo_id)
@@ -131,7 +136,7 @@ class Checkpoint(NamedTuple):
     item: dict
 
 
-def checkpoint_rotation(releases, artifacts, repo_id, now):
+def checkpoint_winners(releases, artifacts, repo_id, now):
     """Only a successful build can supersede older products of the same stage."""
     @lru_cache(maxsize=None)
     def producer(origin):
@@ -140,7 +145,8 @@ def checkpoint_rotation(releases, artifacts, repo_id, now):
         if not run or not resolver.trusted_run(run, origin, str(repo_id)):
             return None, {}
         jobs = pages(path + "/jobs", "jobs")
-        return run, resolver.producers(jobs, origin, resolver.WORKFLOW_PREFIX[run["path"]])
+        return run, resolver.producers(jobs, origin, resolver.WORKFLOW_PREFIX[run["path"]],
+                                       prebuild=run["path"] == resolver.PREBUILD)
 
     groups = {}
     for backend, items in (("release", releases), ("artifact", artifacts)):
@@ -173,7 +179,7 @@ def checkpoint_rotation(releases, artifacts, repo_id, now):
             origin = resolver.Origin(int(number), int(attempt), sha)
             run, stages = producer(origin)
             if stage not in stages or not matches_run(run, repo_id, (number, attempt, sha, now),
-                                                      {"created_at": stamp, "published_at": stamp}):
+                                                      {"created_at": stamp, "published_at": stamp}, checkpoint=True):
                 continue
             if not resolver.during_save(saved, stages[stage]):
                 continue
@@ -181,7 +187,6 @@ def checkpoint_rotation(releases, artifacts, repo_id, now):
             # A second same-backend object or a conflicting fingerprint is ambiguous.
             copies[backend] = None if backend in copies else Checkpoint(tag, saved, item)
 
-    superseded = set()
     for stage, attempts in groups.items():
         versions = {}
         for origin, copies in attempts.items():
@@ -195,14 +200,27 @@ def checkpoint_rotation(releases, artifacts, repo_id, now):
         newest = max(successful, key=versions.get)
         kept = attempts[newest]
         backend = "release" if "release" in kept else "artifact"
-        print(f"Retaining {stage}: {newest.run}/{newest.attempt} ({backend})")
         # A later failed run cannot evict a good checkpoint. Its successful stages
         # can themselves be retired once a newer verified replacement exists.
         older = {(kind, copy.item["id"]) for o in versions if versions[o] <= versions[newest]
                  for kind, copy in attempts[o].items() if (o, kind) != (newest, backend)}
+        yield stage, newest, backend, kept[backend], older
+
+
+def latest_checkpoints(releases, artifacts, repo_id, now):
+    """Read the actual save times of verified, unexpired stage winners without rotating anything."""
+    return {stage: winner.saved
+            for stage, _, backend, winner, _ in checkpoint_winners(releases, artifacts, repo_id, now)
+            if unchanged_copy(backend, winner.item)}
+
+
+def checkpoint_rotation(releases, artifacts, repo_id, now):
+    superseded = set()
+    for stage, newest, backend, winner, older in checkpoint_winners(releases, artifacts, repo_id, now):
+        print(f"Retaining {stage}: {newest.run}/{newest.attempt} ({backend})")
         if not older:
             continue
-        if unchanged_copy(backend, kept[backend].item):
+        if unchanged_copy(backend, winner.item):
             superseded.update(older)
         else:
             print(f"Skipping {stage} rotation: replacement changed or disappeared.")
@@ -218,7 +236,7 @@ def firmware_rotation(releases, artifacts, repo_id, now):
         if key not in runs:
             runs[key] = api(f"/actions/runs/{number}/attempts/{attempt}", missing_ok=True)
         run = runs[key]
-        if (run and run.get("path") in BUILD_PATHS and run.get("conclusion") == "success"
+        if (run and run.get("conclusion") == "success"
                 and matches_run(run, repo_id, (number, attempt, sha, now),
                                 {"created_at": stamp, "published_at": stamp})):
             return run
@@ -331,8 +349,8 @@ def cleanup(releases, repo_id, now, superseded=frozenset(), *, dry_run=False):
                 continue
             number, attempt, sha, _ = identity
             run = api(f"/actions/runs/{number}/attempts/{attempt}", missing_ok=True)
-            if (not run or not matches_run(run, repo_id, identity, release)
-                    or (rotate and tag.startswith("terry-ci-checkpoint-") and run.get("path") not in BUILD_PATHS)):
+            checkpoint = tag.startswith("terry-ci-checkpoint-")
+            if not run or not matches_run(run, repo_id, identity, release, checkpoint=checkpoint):
                 continue
             ref = api("/git/ref/tags/" + tag, missing_ok=True)
             if ref is not None and (ref.get("ref") != "refs/tags/" + tag or (ref.get("object") or {}).get("type") != "commit"
@@ -362,7 +380,11 @@ def cleanup(releases, repo_id, now, superseded=frozenset(), *, dry_run=False):
 
 def build_active():
     for path in BUILD_PATHS:
-        active = api(f"/actions/workflows/{path.split('/')[-1]}/runs?branch=main&status=in_progress&per_page=1")
+        active = api(f"/actions/workflows/{path.split('/')[-1]}/runs?branch=main&status=in_progress&per_page=1",
+                     missing_ok=path == resolver.PREBUILD)
+        if active is None and path == resolver.PREBUILD:
+            # A new scheduled workflow may not be registered yet.
+            continue
         if active["total_count"]:
             print("Build in progress, deferring cleanup.")
             return True

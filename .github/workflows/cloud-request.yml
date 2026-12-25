@@ -30,7 +30,6 @@ jobs:
       - name: Check the saved build settings without compiling
         if: github.event.ref == 'codex-cloud/check-firmware'
         env:
-          PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
           PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
         run: |
           [[ "$PACKAGE_CHECKPOINT_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || {

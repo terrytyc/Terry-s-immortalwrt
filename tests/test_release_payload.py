@@ -17,6 +17,7 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 SHA = "b" * 40
 TAG = "terry-ci-firmware-17-2"
+CHECKPOINT = "terry-ci-checkpoint-llvm-17-2-" + "a" * 64
 
 
 class Repo:
@@ -27,7 +28,7 @@ class Repo:
         self.blobs, self.objects, self.calls = {}, {}, []
         self.repository = dict(id=123, full_name=self.repo, private=False)
         self.workflow = dict(id=17, run_attempt=2, head_sha=SHA, repository={"full_name": self.repo},
-                             event="workflow_dispatch", head_branch="main",
+                             path=".github/workflows/build.yml", event="workflow_dispatch", head_branch="main",
                              head_repository={"full_name": self.repo})
         self.fail_after_write = False
 
@@ -96,6 +97,38 @@ class Payloads(unittest.TestCase):
 
     def upload(self):
         mod.upload(self.api, TAG, self.src, "image.zip")
+
+    def test_prebuild_allows_its_own_active_checkpoints_and_verified_history(self):
+        self.api.workflow.update(event="schedule", path=".github/workflows/prebuild.yml", status="in_progress")
+        mod.upload(self.api, CHECKPOINT, self.src, "state.tar.zst")
+        mod.download(self.api, "31", self.dest)
+        self.assertEqual(self.dest.read_bytes(), self.src.read_bytes())
+        for key, value in [("GITHUB_RUN_ID", "18"), ("GITHUB_RUN_ATTEMPT", "3"), ("GITHUB_SHA", "a" * 40)]:
+            with self.subTest(key=key), patch.dict(os.environ, {key: value}), self.assertRaises(mod.ValidationError):
+                mod.download(self.api, "31", self.dest)
+        self.api.workflow.update(status="completed", conclusion="success")
+        with patch.dict(os.environ, GITHUB_RUN_ID="18"):
+            mod.download(self.api, "31", self.dest)
+            self.assertEqual(self.dest.read_bytes(), self.src.read_bytes())
+            for field, value in [("event", "workflow_dispatch"), ("path", ".github/workflows/build.yml"),
+                                 ("path", ".github/workflows/unknown.yml"), ("conclusion", "failure"),
+                                 ("conclusion", "cancelled"), ("head_branch", "other")]:
+                with self.subTest(field=field, value=value), patch.dict(self.api.workflow, {field: value}), \
+                        self.assertRaises(mod.ValidationError):
+                    mod.download(self.api, "31", self.dest)
+
+    def test_prebuild_cannot_publish_firmware_or_supply_a_component_baseline(self):
+        self.api.workflow.update(event="schedule", path=".github/workflows/prebuild.yml",
+                                 status="completed", conclusion="success")
+        with self.assertRaises(mod.ValidationError):
+            self.upload()
+        with self.assertRaises(mod.ValidationError):
+            mod.upload(self.api, CHECKPOINT, self.src, "image.zip")
+        self.assertIsNone(self.api.release)
+        for tag in (TAG, CHECKPOINT):
+            self.assertIsNone(mod.source(self.api, tag, SHA, previous_firmware=True))
+        with patch.dict(self.api.workflow, event="workflow_dispatch"), self.assertRaises(mod.ValidationError):
+            self.upload()
 
     def test_public_repository_cli_and_legacy_download(self):
         env = dict(GITHUB_REPOSITORY=self.api.repo, GITHUB_REPOSITORY_ID="123", GH_TOKEN="fixture")

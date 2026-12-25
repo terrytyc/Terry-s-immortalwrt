@@ -1,0 +1,87 @@
+name: Precompile ImmortalWrt checkpoints
+
+on:
+  schedule:
+    # Beijing time 03:17. Monday always re-resolves the upstream inputs.
+    - cron: '17 19 * * 0'
+    - cron: '17 19 * * 1-6'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: immortalwrt-prebuild
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'terrytyc/Terry-s-immortalwrt' && github.repository_id == '1489333502' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check scheduled checkpoint refresh
+        id: plan
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/prebuild-plan.py
+      - name: Check package checkpoint encryption is configured
+        if: steps.plan.outputs.build == 'true'
+        env:
+          PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
+        run: |
+          [[ "$PACKAGE_CHECKPOINT_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || {
+            echo "::error::Package checkpoint encryption is not configured."
+            exit 1
+          }
+
+  check-fixes:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/check-fixes.yml
+
+  toolchain:
+    needs: check-fixes
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/toolchain.yml
+
+  rust:
+    needs: toolchain
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/rust.yml
+    with:
+      source-ref: ${{ needs.toolchain.outputs.source-ref }}
+      base-ref: ${{ needs.toolchain.outputs.base-ref }}
+      llvm-ref: ${{ needs.toolchain.outputs.llvm-ref }}
+      rust-ref: ${{ needs.toolchain.outputs.rust-ref }}
+      llvm-key: ${{ needs.toolchain.outputs.llvm-key }}
+      rust-key: ${{ needs.toolchain.outputs.rust-key }}
+
+  firmware:
+    needs: [toolchain, rust]
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/firmware.yml
+    with:
+      source-ref: ${{ needs.toolchain.outputs.source-ref }}
+      base-ref: ${{ needs.toolchain.outputs.base-ref }}
+      rust-ref: ${{ needs.rust.outputs.rust-ref }}
+      packages-key: ${{ needs.toolchain.outputs.packages-key }}
+      partial-key: ${{ needs.toolchain.outputs.partial-key }}
+    secrets:
+      PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
