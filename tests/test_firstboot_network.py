@@ -71,12 +71,35 @@ class FirstBoot(unittest.TestCase):
 
     def test_existing_profile_and_admin_changes_survive(self):
         self.marker.unlink()
+        conf = self.root / "etc/dnsmasq.conf"
+        conf.write_text("log-facility=/dev/null\n")
         self.execute(PPPOE)
         self.execute(NETWORK)
+        self.assertEqual(conf.read_text(), "log-facility=/dev/null\n")
         self.marker.touch()
         self.execute(PPPOE, user="manual-account")
         self.assertEqual(self.marker.read_text().strip(), "pppoe-ready")
         self.assertFalse(self.written.read_bytes())
+
+    def test_fresh_dnsmasq_only_reverts_the_null_log_destination(self):
+        conf = self.root / "etc/dnsmasq.conf"
+        conf.write_text("# example\nlog-facility=/dev/null\n")
+        self.execute(PPPOE)
+        self.execute(NETWORK, 1, fail_commit="dhcp")
+        self.assertEqual(conf.read_text(), "# example\nlog-facility=/dev/null\n")
+        self.assertTrue(self.marker.exists())
+        self.execute(NETWORK)
+        self.assertEqual(conf.read_text(), "# example\n#log-facility=/dev/null\n")
+        for option in ("logqueries", "quietdhcp", "logdhcp", "logfacility"):
+            self.assertNotIn("dhcp.@dnsmasq[0]." + option, self.written.read_text())
+
+    def test_dnsmasq_keeps_explicit_logging_destination(self):
+        conf = self.root / "etc/dnsmasq.conf"
+        original = "#log-facility=/dev/null\nlog-facility=local0\n"
+        conf.write_text(original)
+        self.execute(PPPOE)
+        self.execute(NETWORK)
+        self.assertEqual(conf.read_text(), original)
 
     def test_failed_credentials_block_network_until_successful_retry(self):
         self.execute(PPPOE, 1, fail="set:network.wan.password=dummy")

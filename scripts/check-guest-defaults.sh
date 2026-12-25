@@ -594,6 +594,7 @@ check dns-domain eq 'dhcp.@dnsmasq[0].domain' lan
 check dns-local eq 'dhcp.@dnsmasq[0].local' /lan/
 check dns-rebind eq 'dhcp.@dnsmasq[0].rebind_protection' 0
 check dns-cache grep -hsx 'cache-size=0' /var/etc/dnsmasq.conf.*
+check dnsmasq-log-target awk '/^[[:space:]]*log-facility=\/dev\/null[[:space:]]*$/ { exit 1 }' /etc/dnsmasq.conf /var/etc/dnsmasq.conf.*
 check packet-steering eq network.globals.packet_steering 2
 check fullcone eq 'firewall.@defaults[0].fullcone' 1
 check software-offload eq 'firewall.@defaults[0].flow_offloading' 0

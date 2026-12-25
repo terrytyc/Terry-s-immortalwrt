@@ -105,6 +105,8 @@ uci commit uhttpd
 
 LAN 的权威 DHCPv4 从 `192.168.1.100` 到 `192.168.1.199` 顺序分配 100 个地址，租期 24 小时。dnsmasq 为本地网络提供 DNS 服务，本地域名为 `.lan`，关闭 DNS 缓存和 DNS 重绑定保护。DHCP 租约记录在 `/tmp/dhcp.leases`。
 
+全新安装时，首次启动会注释掉 ImmortalWrt 写入 `/etc/dnsmasq.conf` 的 `log-facility=/dev/null`，让常规 DHCP 请求和续租记录进入系统日志。固件保留上游的日志详细程度。如需逐条记录 DNS 查询或额外 DHCP 明细，在本地恢复文件 `etc/config/dhcp` 的 dnsmasq 段分别设置 `logqueries` 或 `logdhcp`。
+
 IPv4 启用 Full Cone NAT，`packet_steering` 为 `2`，软件和硬件流量卸载均关闭。保留配置的升级会沿用原有设置。
 
 固件预装 WireGuard 内核模块、`wg` 命令和 LuCI 协议支持。全新安装时不创建隧道、不生成密钥，也不开放入站端口。需要时可在 LuCI 的「网络 → 接口 → 添加新接口」中选择 WireGuard VPN。

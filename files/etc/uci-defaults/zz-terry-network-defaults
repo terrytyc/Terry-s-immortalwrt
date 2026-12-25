@@ -87,4 +87,9 @@ done
 for package in network dhcp firewall; do
 	stage_uci commit "$package" || exit 1
 done
+# ImmortalWrt's 99-default-settings discards all dnsmasq messages.
+# Only undo that exact setting on a new installation.
+if [ -f /etc/dnsmasq.conf ] && grep -Fxq 'log-facility=/dev/null' /etc/dnsmasq.conf; then
+	sed -i 's|^log-facility=/dev/null$|#log-facility=/dev/null|' /etc/dnsmasq.conf || exit 1
+fi
 rm -f /etc/.terry-network-pending
