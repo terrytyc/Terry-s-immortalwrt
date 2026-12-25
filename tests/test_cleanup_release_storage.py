@@ -233,6 +233,49 @@ class CleanupTest(unittest.TestCase):
                 with self.subTest(fields=fields), patch.dict(new[1], fields):
                     self.assertFalse(storage.firmware_rotation([old[0]], [new[1]], 123, NOW))
 
+    def test_resume_after_tag_deletion_and_failed_release_delete(self):
+        old, new = builds = [self.firmware(1, 5), self.firmware(2, 1)]
+        releases = [old[0], new[0]]
+        tag = old[0]["tag_name"]
+        missing = {"/git/ref/tags/" + tag: None}
+        with self.firmware_api(builds) as mock_api, patch.object(storage, "delete_tag") as remove_tag:
+            read = mock_api.side_effect
+
+            def fail_once(path, **kwargs):
+                if kwargs.get("method") == "DELETE":
+                    raise OSError("temporary error")
+                return read(path, **kwargs)
+
+            mock_api.side_effect = fail_once
+            plan = storage.firmware_rotation(releases, [], 123, NOW)
+            with self.assertRaises(RuntimeError):
+                storage.cleanup(releases, 123, NOW, plan)
+            remove_tag.assert_called_once_with(tag, SHA)
+
+        with self.firmware_api(builds, missing) as mock_api, patch.object(storage, "delete_tag") as remove_tag:
+            plan = storage.firmware_rotation(releases, [], 123, NOW)
+            self.assertEqual(plan, {("release", 101)})
+            storage.cleanup(releases, 123, NOW, plan)
+            remove_tag.assert_not_called()
+            self.assertEqual([call.args[0] for call in mock_api.call_args_list if call.kwargs.get("method") == "DELETE"],
+                             ["/releases/101"])
+
+    def test_untagged_firmware_requires_a_newer_verified_durable_copy(self):
+        old, new = builds = [self.firmware(1, 5), self.firmware(2, 1)]
+        releases = [old[0], new[0]]
+        old_tag = "/git/ref/tags/" + old[0]["tag_name"]
+        new_tag = "/git/ref/tags/" + new[0]["tag_name"]
+        with self.firmware_api(builds, {old_tag: None}):
+            self.assertFalse(storage.firmware_rotation([old[0]], [new[1]], 123, NOW))
+            for fields in ({"body": "edited"}, {"assets": []}, {"immutable": True}):
+                with self.subTest(fields=fields), patch.dict(old[0], fields):
+                    self.assertFalse(storage.firmware_rotation(releases, [], 123, NOW))
+        for overrides in ({new_tag: None}, {old_tag: None, "/releases/102": None},
+                          {old_tag: {"ref": "refs/tags/" + old[0]["tag_name"],
+                                     "object": {"sha": "b" * 40, "type": "commit"}}}):
+            with self.subTest(overrides=overrides), self.firmware_api(builds, overrides):
+                self.assertFalse(storage.firmware_rotation(releases, [], 123, NOW))
+
     def test_rotation_revalidates_both_winners_before_deleting_anything(self):
         builds = [self.firmware(i, days) for i, days in [(1, 9), (2, 5), (3, 1)]]
         old, previous, new = builds

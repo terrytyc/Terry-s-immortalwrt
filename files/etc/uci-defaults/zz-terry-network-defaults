@@ -1,10 +1,16 @@
 #!/bin/sh
 
-[ -f /etc/.terry-network-pending ] || exit 0
-# An earlier uci-defaults failure does not stop OpenWrt's defaults loop.
-# Keep both scripts eligible for retry until the PPPoE step has succeeded.
-[ "$(cat /etc/.terry-network-pending)" = pppoe-ready ] || exit 1
-. /lib/functions.sh
+pending=/etc/.terry-network-pending
+[ -f "$pending" ] || exit 0
+# A failed uci-defaults script does not stop the defaults loop. Resume only
+# after PPPoE and never replay a completed package over later admin changes.
+case "$(cat "$pending")" in
+	pppoe-ready) remaining="network dhcp firewall" ;;
+	network-ready) remaining="dhcp firewall" ;;
+	dhcp-ready) remaining=firewall ;;
+	firewall-ready) remaining= ;;
+	*) exit 1 ;;
+esac
 
 find_lan_bridge() {
 	local name type
@@ -15,81 +21,101 @@ find_lan_bridge() {
 	fi
 }
 
-lan_bridge=
-config_load network || exit 1
-config_foreach find_lan_bridge device
-[ -n "$lan_bridge" ] || exit 1
-
-# The defaults loop commits all shared deltas even after a script fails.
-# Keep this script's changes private until the entire set is ready.
-# Flush earlier defaults first. -t reads but does not clear their shared deltas.
-for package in network dhcp firewall; do
-	uci -q commit "$package" || exit 1
-done
-stage=$(mktemp -d /tmp/terry-network.XXXXXX) || exit 1
-trap 'rm -f "$stage/network" "$stage/dhcp" "$stage/firewall"; rmdir "$stage"' EXIT
 stage_uci() { uci -q -t "$stage" "$@"; }
 delete_if_present() {
 	if stage_uci get "$1" >/dev/null; then
 		stage_uci delete "$1" || exit 1
 	fi
 }
+set_options() {
+	local setting
+	for setting do
+		stage_uci set "$setting" || exit 1
+	done
+}
 
-# Run after the drivers and the upstream x86 packet-steering defaults.
-delete_if_present "$lan_bridge.ports"
-for path in /sys/class/net/eth[1-9]*; do
-	[ -d "$path" ] || continue
-	port=${path##*/}
-	case "${port#eth}" in
-		*[!0-9]*) continue ;;
-	esac
-	stage_uci add_list "$lan_bridge.ports=$port" || exit 1
+stage_network() {
+	. /lib/functions.sh
+	lan_bridge=
+	config_load network || exit 1
+	config_foreach find_lan_bridge device
+	[ -n "$lan_bridge" ] || exit 1
+
+	# Run after the drivers and the upstream x86 packet-steering defaults.
+	delete_if_present "$lan_bridge.ports"
+	for path in /sys/class/net/eth[1-9]*; do
+		[ -d "$path" ] || continue
+		port=${path##*/}
+		case "${port#eth}" in
+			*[!0-9]*) continue ;;
+		esac
+		stage_uci add_list "$lan_bridge.ports=$port" || exit 1
+	done
+	for option in network.wan6 network.lan.ip6assign network.globals.ula_prefix; do
+		delete_if_present "$option"
+	done
+	set_options \
+		"$lan_bridge.igmp_snooping=1" \
+		"$lan_bridge.stp=0" \
+		"$lan_bridge.bridge_empty=1" \
+		"$lan_bridge.ipv6=0" \
+		network.terry_eth0=device \
+		network.terry_eth0.name=eth0 \
+		network.terry_eth0.ipv6=0 \
+		network.lan.force_link=1 \
+		network.lan.delegate=0 \
+		network.wan.ipv6=0 \
+		network.wan.delegate=0 \
+		network.globals.packet_steering=2
+}
+
+stage_dhcp() {
+	delete_if_present 'dhcp.@dnsmasq[0].interface'
+	stage_uci add_list 'dhcp.@dnsmasq[0].interface=lan' || exit 1
+	set_options \
+		dhcp.lan.ra=disabled \
+		dhcp.lan.dhcpv6=disabled \
+		dhcp.lan.ndp=disabled \
+		dhcp.lan.start=100 \
+		dhcp.lan.limit=100 \
+		dhcp.lan.leasetime=24h \
+		'dhcp.@dnsmasq[0].authoritative=1' \
+		'dhcp.@dnsmasq[0].localservice=1' \
+		'dhcp.@dnsmasq[0].domain=lan' \
+		'dhcp.@dnsmasq[0].local=/lan/' \
+		'dhcp.@dnsmasq[0].expandhosts=1' \
+		'dhcp.@dnsmasq[0].rebind_protection=0' \
+		'dhcp.@dnsmasq[0].sequential_ip=1' \
+		'dhcp.@dnsmasq[0].cachesize=0'
+}
+
+stage_firewall() {
+	set_options \
+		'firewall.@defaults[0].fullcone=1' \
+		'firewall.@defaults[0].flow_offloading=0' \
+		'firewall.@defaults[0].flow_offloading_hw=0'
+}
+
+# The defaults loop commits all shared deltas even on failure. Flush earlier
+# defaults, then stage every remaining package privately before committing any.
+stage=$(mktemp -d /tmp/terry-network.XXXXXX) || exit 1
+next=
+trap '[ -z "$next" ] || rm -f "$next"; rm -f "$stage/network" "$stage/dhcp" "$stage/firewall"; rmdir "$stage"' EXIT
+for package in $remaining; do
+	uci -q commit "$package" || exit 1
+	"stage_$package" || exit 1
 done
-
-for section_or_option in network.wan6 network.lan.ip6assign network.globals.ula_prefix 'dhcp.@dnsmasq[0].interface'; do
-	delete_if_present "$section_or_option"
-done
-stage_uci add_list 'dhcp.@dnsmasq[0].interface=lan' || exit 1
-
-for setting in \
-	"$lan_bridge.igmp_snooping=1" \
-	"$lan_bridge.stp=0" \
-	"$lan_bridge.bridge_empty=1" \
-	"$lan_bridge.ipv6=0" \
-	network.terry_eth0=device \
-	network.terry_eth0.name=eth0 \
-	network.terry_eth0.ipv6=0 \
-	network.lan.force_link=1 \
-	network.lan.delegate=0 \
-	network.wan.ipv6=0 \
-	network.wan.delegate=0 \
-	network.globals.packet_steering=2 \
-	dhcp.lan.ra=disabled \
-	dhcp.lan.dhcpv6=disabled \
-	dhcp.lan.ndp=disabled \
-	dhcp.lan.start=100 \
-	dhcp.lan.limit=100 \
-	dhcp.lan.leasetime=24h \
-	'dhcp.@dnsmasq[0].authoritative=1' \
-	'dhcp.@dnsmasq[0].localservice=1' \
-	'dhcp.@dnsmasq[0].domain=lan' \
-	'dhcp.@dnsmasq[0].local=/lan/' \
-	'dhcp.@dnsmasq[0].expandhosts=1' \
-	'dhcp.@dnsmasq[0].rebind_protection=0' \
-	'dhcp.@dnsmasq[0].sequential_ip=1' \
-	'dhcp.@dnsmasq[0].cachesize=0' \
-	'firewall.@defaults[0].fullcone=1' \
-	'firewall.@defaults[0].flow_offloading=0' \
-	'firewall.@defaults[0].flow_offloading_hw=0'; do
-	stage_uci set "$setting" || exit 1
-done
-
-for package in network dhcp firewall; do
+for package in $remaining; do
+	# Prepare the next marker first, then replace it atomically on success.
+	next=$(mktemp "$pending.XXXXXX") || exit 1
+	echo "$package-ready" > "$next" || exit 1
 	stage_uci commit "$package" || exit 1
+	mv -f "$next" "$pending" || exit 1
+	next=
 done
 # ImmortalWrt's 99-default-settings discards all dnsmasq messages.
 # Only undo that exact setting on a new installation.
 if [ -f /etc/dnsmasq.conf ] && grep -Fxq 'log-facility=/dev/null' /etc/dnsmasq.conf; then
 	sed -i 's|^log-facility=/dev/null$|#log-facility=/dev/null|' /etc/dnsmasq.conf || exit 1
 fi
-rm -f /etc/.terry-network-pending
+rm -f "$pending"

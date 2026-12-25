@@ -1,5 +1,6 @@
 name: Codex Cloud 固件请求
-run-name: Codex Cloud · ${{ github.ref_name }}
+# The completion hook must distinguish a branch from a tag with the same name.
+run-name: Codex Cloud · ${{ github.ref }}
 
 on: create
 

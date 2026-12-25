@@ -393,13 +393,15 @@ def manager_index(root, apk, work, project):
 def world(root):
     target, = root.glob("staging_dir/target-*")
     pkginfo = target / "pkginfo"
-    selected = {name for file in pkginfo.glob("*.install") for name in file.read_text().split()}
-    require(bool(selected), "Missing selected package installation list")
-    result = set()
-    for name in selected:
+    selectors = {name for file in pkginfo.glob("*.install") for name in file.read_text().split()}
+    require(bool(selectors), "Missing selected package installation list")
+    selected = set()
+    for name in selectors:
         abi = pkginfo / (name + ".version")
         suffix = "" if not abi.is_file() or name.startswith("kmod-") else abi.read_text().strip()
-        result.add(name + ("-" if suffix and name[-1].isdigit() else "") + suffix)
+        selected.add(name + ("-" if suffix and name[-1].isdigit() else "") + suffix)
+    # Dependency metadata names the actual APKs, including their ABI suffixes.
+    result = selected.copy()
     for name in ("base-files", "libc", "kernel"):
         result.add(name + "=" + (target / (name + ".version")).read_text().strip())
     return sorted(result), selected
@@ -414,18 +416,22 @@ def solve(apk, work, packages, requested):
     return subprocess.run(args, capture_output=True, text=True)
 
 
-def select_solvable(local, candidates, check):
+def select_solvable(local, candidates, check, *, required=()):
     if not candidates:
         return {}
     if check(local | candidates).returncode == 0:
         return candidates
-    baseline = check(local)
-    require(baseline.returncode == 0, "Source-built packages do not resolve: " + baseline.stderr[-1400:])
+    # Keep the signed manager pair and designated PassWall updates together.
+    # An optional UI may otherwise pin an old backend before its replacement is tried.
+    fixed = {name: p for name, p in candidates.items() if name in required}
+    baseline = check(local | fixed)
+    if not fixed:
+        require(baseline.returncode == 0, "Source-built packages do not resolve: " + baseline.stderr[-1400:])
     accepted = {}
 
     def attempt(items):
         proposed = dict(items)
-        result = check(local | accepted | proposed)
+        result = check(local | fixed | accepted | proposed)
         if result.returncode == 0:
             accepted.update(proposed)
         elif len(items) == 1:
@@ -438,14 +444,18 @@ def select_solvable(local, candidates, check):
             attempt(items[mid:])
 
     # A later accepted dependency (for example ucode) can make an earlier UI upgrade solvable.
-    pending = sorted(candidates.items())
+    pending = sorted((name, p) for name, p in candidates.items() if name not in fixed)
     while pending:
         count = len(accepted)
         attempt(pending)
         if len(accepted) == count:
             break
         pending = [(name, candidate) for name, candidate in pending if name not in accepted]
-    return accepted
+    # A required package may itself need a dependency upgrade. No accepted
+    # upgrades and an unsolved baseline means apply() must reject the selection.
+    if not accepted and baseline.returncode != 0:
+        return {}
+    return fixed | accepted
 
 
 def apply(root, apk, work, local, candidates, requested):
@@ -454,10 +464,12 @@ def apply(root, apk, work, local, candidates, requested):
         file = work / "root" / name
         file.parent.mkdir(parents=True)
         file.touch()
-    chosen = select_solvable(local, candidates, lambda packages: solve(apk, work, packages, requested))
     required = {n for n, p in candidates.items() if n in PASSWALL and p.kind == "third-party"}
+    manager = core_releases.MANAGER & local.keys()
+    chosen = select_solvable(local, candidates, lambda packages: solve(apk, work, packages, requested),
+                             required=required | manager)
     require(required <= chosen.keys(), "Unsatisfied PassWall packages: " + ", ".join(sorted(required - chosen.keys())))
-    require((core_releases.MANAGER & local.keys()) <= chosen.keys(), "Unsatisfied signed AdGuard Home Manager APKs")
+    require(manager <= chosen.keys(), "Unsatisfied signed AdGuard Home Manager APKs")
     final = local | chosen
     # Read identities from the same population consumed by the offline solver and the image installer.
     final_check = solve(apk, work, final, requested)

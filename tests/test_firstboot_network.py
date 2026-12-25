@@ -67,6 +67,7 @@ class FirstBoot(unittest.TestCase):
                              capture_output=True, timeout=10)
         self.assertEqual(run.returncode, status, run.stderr.decode(errors="replace"))
         self.assertFalse(list((self.root / "tmp").iterdir()))
+        self.assertFalse(list(self.marker.parent.glob(self.marker.name + ".*")))
 
     def test_existing_profile_and_admin_changes_survive(self):
         self.marker.unlink()
@@ -86,8 +87,11 @@ class FirstBoot(unittest.TestCase):
         self.execute(PPPOE)
         self.execute(NETWORK, 1, fail_commit="dhcp")
         self.assertEqual(conf.read_text(), "# example\nlog-facility=/dev/null\n")
-        self.assertTrue(self.marker.exists())
-        self.execute(NETWORK)
+        self.assertEqual(self.marker.read_text().strip(), "network-ready")
+        self.execute(PPPOE)
+        self.assertEqual(self.marker.read_text().strip(), "network-ready")
+        self.execute(NETWORK, fail="commit:network")
+        self.assertEqual(self.written.read_text().count("set network.globals.packet_steering="), 1)
         self.assertEqual(conf.read_text(), "# example\n#log-facility=/dev/null\n")
         for option in ("logqueries", "quietdhcp", "logdhcp", "logfacility"):
             self.assertNotIn("dhcp.@dnsmasq[0]." + option, self.written.read_text())
@@ -138,16 +142,47 @@ class FirstBoot(unittest.TestCase):
             with self.subTest(error=error):
                 self.execute(NETWORK, 1, fail=error)
                 self.assertEqual(self.written.read_bytes(), previous)
-        self.execute(NETWORK, 1, fail_commit="firewall")
+        self.execute(NETWORK, 1, fail_commit="network")
         self.assertEqual(self.marker.read_text().strip(), "pppoe-ready")
-        self.execute(NETWORK)
+        self.assertEqual(self.written.read_bytes(), previous)
+        self.execute(NETWORK, 1, fail_commit="firewall")
+        self.assertEqual(self.marker.read_text().strip(), "dhcp-ready")
+        # A later boot must keep manual edits to the two successful packages.
+        with self.written.open("a") as changes:
+            changes.write("set network.bridge.ports=eth10\nset dhcp.lan.start=150\n")
+        before = self.written.read_text()
+        self.execute(PPPOE)
+        self.execute(NETWORK, fail="commit:dhcp")
         self.assertFalse(self.marker.exists())
+        writes = self.written.read_text().removeprefix(before).splitlines()
+        self.assertEqual(len(writes), 3)
+        self.assertTrue(all(line.startswith("set firewall.") for line in writes))
         ports = [line.split("=")[1] for line in self.written.read_text().splitlines()
                  if line.startswith("add_list network.bridge.ports=")]
-        self.assertEqual(ports, ["eth1", "eth10"] * 2)
+        self.assertEqual(ports, ["eth1", "eth10"])
         written = self.written.read_bytes()
         self.execute(NETWORK)
         self.assertEqual(self.written.read_bytes(), written)
+
+    def test_log_repair_retry_skips_all_committed_packages(self):
+        conf = self.root / "etc/dnsmasq.conf"
+        conf.write_text("log-facility=/dev/null\n")
+        self.execute(PPPOE)
+        self.execute("sed() { return 1; }\n" + NETWORK, 1)
+        self.assertEqual(self.marker.read_text().strip(), "firewall-ready")
+        previous = self.written.read_bytes()
+        self.execute(PPPOE)
+        self.execute(NETWORK, fail="commit:firewall")
+        self.assertEqual(previous, self.written.read_bytes())
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(conf.read_text(), "#log-facility=/dev/null\n")
+
+    def test_unknown_progress_does_not_reapply_defaults(self):
+        self.marker.write_text("unknown\n")
+        self.execute(PPPOE, 1)
+        self.execute(NETWORK, 1)
+        self.assertFalse(self.written.read_bytes())
+        self.assertEqual(self.marker.read_text(), "unknown\n")
 
     def test_legacy_explicit_exit_is_checked(self):
         self.execute(PROVISION["first_boot"]("#!/bin/sh\nexit 1\n"), 1)

@@ -19,7 +19,8 @@ runs:
         python3 scripts/prefer-stable-apks.py "$SOURCE_DIR" || {
           status=$?
           if (( status == 75 )); then
-            echo '稳定 APK 下载重试后仍失败，保留已有检查点，跳过整套重编。可在源恢复后重试失败的作业。' >> "$GITHUB_STEP_SUMMARY"
+            echo 'TERRY_APK_TRANSFER_FAILED=true' >> "$GITHUB_ENV"
+            echo '稳定 APK 下载重试后仍失败。源恢复后可重试失败的作业，若源码快照已失效请重跑全部作业。' >> "$GITHUB_STEP_SUMMARY"
             echo '::error::Stable APK download failed after retries. Retry the failed job when the source is reachable.'
           fi
           exit "$status"

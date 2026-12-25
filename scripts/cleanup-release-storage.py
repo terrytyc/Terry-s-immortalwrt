@@ -230,6 +230,7 @@ def checkpoint_rotation(releases, artifacts, repo_id, now):
 def firmware_rotation(releases, artifacts, repo_id, now):
     # A release and an Actions artifact for the same run/attempt are one version.
     versions, copies, runs = {}, {}, {}
+    untagged = {}
 
     def verified(number, attempt, sha, stamp):
         key = (number, attempt)
@@ -280,7 +281,13 @@ def firmware_rotation(releases, artifacts, repo_id, now):
                            and re.fullmatch("sha256:" + HEX, a.get("digest") or "") for a in assets)):
             continue
         ref = api("/git/ref/tags/" + r["tag_name"], missing_ok=True)
-        if not ref or ref.get("object", {}).get("sha") != sha or ref["object"].get("type") != "commit":
+        if ref is None and not r.get("immutable"):
+            # A previous cleanup may have removed the tag before its DELETE failed.
+            # Such a copy can be retired, but must never replace a working download.
+            untagged["release", r["id"]] = (utc(r["published_at"]), int(number), int(attempt))
+            continue
+        if (not ref or ref.get("ref") != "refs/tags/" + r["tag_name"]
+                or ref.get("object", {}).get("sha") != sha or ref["object"].get("type") != "commit"):
             continue
         key = (number, attempt)
         versions[key] = utc(r["published_at"])
@@ -314,18 +321,21 @@ def firmware_rotation(releases, artifacts, repo_id, now):
 
     keep = {max(copies, key=rank)}
     durable = max((c for c in copies if c[0] == "release"), key=rank, default=None)
+    superseded = set()
     if durable:
         keep.add(durable)
+        superseded.update(item for item, version in untagged.items() if version < rank(durable)[:3])
+    superseded.update(set(copies) - keep)
     for backend, item_id in sorted(keep):
         number, attempt = copies[backend, item_id]
         print(f"Retaining firmware: {number}/{attempt} ({backend} {item_id})")
-        if len(keep) < len(copies):
+        if superseded:
             items = releases if backend == "release" else artifacts
             winner = next(item for item in items if item.get("id") == item_id)
             if not unchanged_copy(backend, winner):
                 print("Skipping firmware rotation: replacement changed or disappeared.")
                 return set()
-    return set(copies) - keep
+    return superseded
 
 
 def cleanup(releases, repo_id, now, superseded=frozenset(), *, dry_run=False):

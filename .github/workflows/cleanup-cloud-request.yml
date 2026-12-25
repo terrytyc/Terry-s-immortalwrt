@@ -1,0 +1,33 @@
+name: 清理未完成的 Codex Cloud 请求
+
+on:
+  workflow_run:
+    workflows: ["Codex Cloud 固件请求"]
+    branches: [codex-cloud/check-firmware, codex-cloud/request-firmware]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  cleanup:
+    if: >-
+      github.repository == 'terrytyc/Terry-s-immortalwrt' && github.repository_id == '1489333502' &&
+      github.event.workflow_run.event == 'create' && github.event.workflow_run.actor.id == 62924565 &&
+      github.event.workflow_run.head_repository.id == 1489333502 &&
+      contains(fromJSON('["failure", "cancelled", "timed_out"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      # Only run code from main. The request can be older than the current main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Remove an unchanged request after failure or cancellation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/cleanup-cloud-request.sh

@@ -175,6 +175,26 @@ class LeafReuseTest(unittest.TestCase):
             checkpoint.save(self.tree, refreshed, baseline, refresh=True)
         self.assertFalse(refreshed.exists())
 
+    def test_changed_recipe_owner_rejects_partial_archive_before_merge(self):
+        target = self.root / self.target
+        moved = target.with_name("luci-app-new-owner")
+        target.rename(moved)
+        target.symlink_to(moved, target_is_directory=True)
+        marker = self.apks / "root-retained-2.0-r5.apk"
+        marker.write_bytes(b"clean tree")
+        with patch.object(checkpoint, "rebuild_leaves") as rebuild:
+            self.assertFalse(checkpoint.try_restore(self.tree, self.f.archive, partial=True))
+            rebuild.assert_not_called()
+        self.assertEqual(marker.read_bytes(), b"clean tree")
+        self.assertIn("unexpected APKs", Path(self.f.env["GITHUB_STEP_SUMMARY"]).read_text())
+
+    def test_unexpected_rebuilt_apks_remain_fatal_after_merge(self):
+        with patch.object(subprocess, "run", side_effect=self.make), \
+                patch.object(checkpoint, "apk_inventory", return_value={}), \
+                self.assertRaisesRegex(ValueError, "unexpected APKs"):
+            checkpoint.try_restore(self.tree, self.f.archive, partial=True)
+        self.assertEqual(self.make_calls, [self.target + "/clean", self.target + "/compile"])
+
     def test_partial_make_failure_does_not_fall_back_after_merge(self):
         def fail_make(args, **kwargs):
             if args[0] == "make":

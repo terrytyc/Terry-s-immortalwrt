@@ -493,11 +493,34 @@ luci_empty_login() {
     luci_parallel "${url%/admin/status/overview}" "$jar"
 }
 # netifd, the firewall and dnsmasq start asynchronously after UCI defaults have run.
-printf '\nTERRY_CHECK service-startup\n'
-for i in $(seq 1 90); do
-    if [ ! -e /etc/.terry-network-pending ] && [ -d /sys/class/net/br-lan/brif ] && pidof dnsmasq >/dev/null && pidof uhttpd >/dev/null && nft list table inet fw4 >/dev/null 2>&1; then break; fi
-    sleep 1
-done
+wait_for_services() {
+    local i
+    for i in $(seq 1 90); do
+        if [ ! -e /etc/.terry-network-pending ] && [ -d /sys/class/net/br-lan/brif ] &&
+            pidof dnsmasq >/dev/null && pidof uhttpd >/dev/null &&
+            nft list table inet fw4 >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+# Exercise only local services. The guest has no uplink or DHCP client.
+dnsmasq_dhcp() {
+    local sockets
+    sockets=$(ss -4 -lunp) || return 1
+    # ss versions differ in whether they include the Netid column.
+    printf '%s\n' "$sockets" | awk '/:67[[:space:]]/ && /"dnsmasq"/ { found=1 } END { exit !found }'
+}
+dnsmasq_dns() {
+    local reply
+    reply=$(timeout 5 drill @127.0.0.1 localhost. A) || return 1
+    printf '%s\n' "$reply" | awk '
+        $1 == "localhost." && $3 == "IN" && $4 == "A" && $5 == "127.0.0.1" { found=1 }
+        END { exit !found }
+    '
+}
+check service-startup wait_for_services
 check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
 check stable-apk-feeds stable_feeds
@@ -613,5 +636,9 @@ if ! luci_empty_login >/dev/null 2>&1; then
 fi
 rm -f /tmp/terry-luci-cookies /tmp/terry-onliner-view /tmp/terry-oaf-view
 check tmpfs awk '$2=="/tmp" && $3=="tmpfs" {found=1} END {exit !found}' /proc/mounts
+# A surviving configuration file does not prove the daemon is still running.
+check dnsmasq-running pidof dnsmasq
+check dnsmasq-dhcp-listener dnsmasq_dhcp
+check dnsmasq-local-dns dnsmasq_dns
 printf '\nTERRY_DONE %s\n' "$failed"
 exit "$failed"

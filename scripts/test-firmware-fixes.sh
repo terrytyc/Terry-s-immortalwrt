@@ -13,7 +13,8 @@ done
 # Isolate environment variables, working directories and Python module caches.
 for suite in tests/test_*.py; do
     echo "Checking $suite"
-    "${PYTHON:-python3}" -B "$suite"
+    # Discover the cases even when the file has no unittest.main() entry point.
+    "${PYTHON:-python3}" -B -m unittest discover -s tests -p "${suite##*/}"
 done
 bash tests/stage-state.sh
 for suite in tests/test_*.lua; do

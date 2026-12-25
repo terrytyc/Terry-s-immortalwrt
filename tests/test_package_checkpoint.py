@@ -153,6 +153,22 @@ class PackageCheckpointTest(unittest.TestCase):
         self.assertEqual(result.read_text(), "restored=true\n")
         self.assertEqual((self.root / "staging_dir/host/bin/apk").read_text(), "staging_dir/host/bin/apk")
 
+    def test_incomplete_archive_falls_back_before_any_merge(self):
+        self.compile()
+        (self.root / self.target / "image/grub2/bootx64.efi").unlink()
+        # Simulate an older producer that did not require the EFI file.
+        with patch.dict(os.environ, self.env, clear=True):
+            tree = checkpoint.Tree()
+            with patch.object(tree, "check_complete"):
+                checkpoint.save(tree, self.archive, self.temp / ".terry-package-baseline.json")
+        self.write("staging_dir/host/bin/apk", "clean tool")
+        self.write("staging_dir/host/bin/removed", "from base")
+        self.run_step("try-restore", self.archive)
+        self.assertEqual(Path(self.env["GITHUB_OUTPUT"]).read_text(), "restored=false\n")
+        self.assertIn("EFI boot files", Path(self.env["GITHUB_STEP_SUMMARY"]).read_text())
+        self.assertEqual((self.root / "staging_dir/host/bin/apk").read_text(), "clean tool")
+        self.assertEqual((self.root / "staging_dir/host/bin/removed").read_text(), "from base")
+
     def test_disk_space_and_merge_errors_are_fatal(self):
         self.compile()
         self.run_step("save", self.archive)

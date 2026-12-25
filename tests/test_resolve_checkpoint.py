@@ -39,6 +39,7 @@ class History:
         self.repository = {"id": 10, "private": True, "full_name": REPO}
         self.runs = {}
         self.jobs = {}
+        self.refs = {}
         self.queries = []
         self.unavailable = set()
         self.time = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=30)
@@ -73,6 +74,7 @@ class History:
         for asset_id, name in enumerate(("manifest.json", "state.tar.zst"), 1):
             release["assets"].append({"id": asset_id, "name": name, "uploader": BOT, "state": "uploaded",
                                       "size": 100, "digest": "sha256:" + "a" * 64})
+        self.refs[tag] = {"ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": SHA}}
         self.releases.append(release)
         return release
 
@@ -92,6 +94,8 @@ class History:
             return self.artifacts
         if collection == "releases":
             return self.releases
+        if "/git/ref/tags/" in url:
+            return self.refs.get(url.split("/git/ref/tags/")[1], {})
         if url == f"repos/{REPO}":
             return self.repository
         run, _, attempt, *_ = url.split("/runs/")[1].split("/")
@@ -412,6 +416,75 @@ class CheckpointTest(unittest.TestCase):
             self.assertEqual(h.select()["base-id"], 10)
         h.releases.append(deepcopy(r))
         self.assertEqual(h.select()["base-id"], 10)
+
+    def test_missing_or_retargeted_tag_uses_artifact_and_never_downloads_bad_release(self):
+        h = History()
+        r = h.add_release("packages", 1, 10, domain=DOMAIN)
+        h.add("packages", 1, 11, domain=DOMAIN)
+        tag = r["tag_name"]
+        self.assertEqual(h.select("exact")["packages-id"], 10)
+        for ref in ({}, {"ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": "b"*40}},
+                    {"ref": "refs/tags/other", "object": {"type": "commit", "sha": SHA}}):
+            h.refs[tag] = ref
+            self.assertEqual(h.select("exact")["packages-id"], 11)
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="schedule"):
+                self.assertEqual(h.select("partial")["backend"], "artifact")
+        h.artifacts.clear()
+        self.assertFalse(h.select("exact"))
+        h.unavailable.add(f"repos/{REPO}/git/ref/tags/{tag}")
+        failures = {}
+        with patch.object(resolver, "api", h.api), patch.object(resolver, "compatible_revision", return_value=True):
+            self.assertFalse(resolver.select_checkpoint(REPO, REPO_ID, "99", SHA, {"packages": FULL}, "exact", failures))
+        self.assertEqual(failures, {"Release tag": {"packages"}})
+        error = subprocess.CalledProcessError(1, ["gh"], stderr=b"gh: Not Found (HTTP 404)")
+        with patch.object(resolver.subprocess, "check_output", side_effect=error) as query:
+            self.assertEqual(resolver.api(f"repos/{REPO}/git/ref/tags/{tag}"), {})
+            query.assert_called_once()
+
+    def test_only_same_run_exact_retry_after_confirmed_transfer_failure(self):
+        self.enterContext(patch.dict(os.environ, PARTIAL_KEY=DOMAIN, GITHUB_RUN_ATTEMPT="2"))
+        for backend in ("release", "artifact"):
+            h = History()
+            add = h.add_release if backend == "release" else h.add
+            add("packages", 99, 23, domain=DOMAIN)
+            prior = h.runs[99, 1]
+            job = h.jobs[99, 1][0]
+            prior["conclusion"] = job["conclusion"] = job["steps"][-1]["conclusion"] = "failure"
+            for name in (resolver.PACK, resolver.RETRY_MARKER):
+                job["steps"].append(dict(job["steps"][0], name=name))
+            self.assertEqual(h.select("exact")["backend"], backend)
+            self.assertFalse(h.select("partial"))
+            self.assertFalse(h.select("exact", "f"*64))
+            for env in (dict(GITHUB_RUN_ATTEMPT="1"), dict(PARTIAL_KEY="f"*64), dict(GITHUB_EVENT_NAME="schedule")):
+                with patch.dict(os.environ, env):
+                    self.assertFalse(h.select("exact"))
+            for step in job["steps"]:
+                with self.subTest(step=step["name"]), patch.dict(step, conclusion="skipped"):
+                    self.assertFalse(h.select("exact"))
+            for conclusion in ("cancelled", "success"):
+                with patch.dict(prior, conclusion=conclusion):
+                    self.assertFalse(h.select("exact"))
+            with patch.object(resolver, "api", h.api), patch.object(resolver, "compatible_revision", return_value=True):
+                for run, sha in (("100", SHA), ("99", "b"*40)):
+                    self.assertFalse(resolver.select_checkpoint(REPO, REPO_ID, run, sha, {"packages": FULL}, "exact"))
+            if backend == "artifact":
+                for stamp in (None, (h.time - timedelta(seconds=10)).isoformat()):
+                    h.artifacts[0]["created_at"] = stamp
+                    self.assertFalse(h.select("exact"))
+
+    def test_resaved_download_retry_needs_own_pack_save_restore_and_validation(self):
+        h = History()
+        h.add_release("packages", 12, 25, attempt=2, domain=DOMAIN)
+        steps = h.jobs[12, 2][0]["steps"]
+        steps[0]["name"] = resolver.RETRY_BASELINE
+        for name in (resolver.PACK, "Restore the compiled packages"):
+            steps.append(dict(steps[0], name=name))
+        self.assertEqual(h.select("exact")["packages-id"], 25)
+        for step in steps:
+            with patch.dict(step, conclusion="skipped"):
+                self.assertFalse(h.select("exact"))
+        h.prebuild(12, attempt=2)
+        self.assertFalse(h.select("exact"))
 
     def test_github_release_pagination_is_an_array_per_page(self):
         pages = [[{"id": 10}], [{"id": 22}]]

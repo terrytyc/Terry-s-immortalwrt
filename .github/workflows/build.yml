@@ -23,6 +23,12 @@ on:
 permissions:
   contents: read
 
+# Both formal entry points execute this workflow. Lock only here so that
+# build-router never waits for a lock it holds itself.
+concurrency:
+  group: immortalwrt-formal-build
+  cancel-in-progress: false
+
 jobs:
   check-request:
     runs-on: ubuntu-24.04

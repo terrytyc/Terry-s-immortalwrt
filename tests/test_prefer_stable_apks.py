@@ -412,6 +412,52 @@ class Policy(unittest.TestCase):
 
         self.assertEqual(set(stable.select_solvable(local, candidates, check)), {"pushbot", "ucode", "zz"})
 
+    def test_required_releases_win_over_optional_uis_pinning_the_old_versions(self):
+        manager = stable.core_releases.github.MANAGER_MAIN
+        required = stable.core_releases.MANAGER | {"sing-box"}
+        conflicts = {"luci-app-aaa": manager, "luci-app-example": "sing-box"}
+        names = required | conflicts.keys() | {"luci-app-other"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local, candidates = {}, {}
+            for name in sorted(names):
+                old = pkg(name, "1")
+                new = dict(old, version="2")
+                if name in conflicts:
+                    new["depends"] = [conflicts[name] + "=1"]
+                previous, published = root / stable.filename(old), root / (name + ".apk")
+                previous.write_bytes(b"previous")
+                published.write_bytes(b"published")
+                local[name] = stable.Package(old, previous, "source", "", "")
+                kind = "third-party" if name in required else "official"
+                candidates[name] = stable.Package(new, published, kind, "", "", identity="a" * 64)
+
+            def solve(apk, work, packages, requested):
+                clash = any(packages[ui] is candidates[ui] and packages[backend].meta["version"] != "1"
+                            for ui, backend in conflicts.items())
+                index = [dict(p.meta, hashes="a" * 64) for p in packages.values()]
+                (work / "image.adb").write_text(json.dumps({"packages": index}))
+                return subprocess.CompletedProcess("", int(clash), stderr="conflicting version")
+
+            with patch.object(stable, "solve", solve), patch.object(stable, "run", lambda args: args[-1].read_text()):
+                stable.apply(root, "apk", root, local, candidates, sorted(names))
+            rows = json.loads((root / ".terry-apk-origins.json").read_text())["packages"]
+            versions = {row["name"]: row["version"] for row in rows}
+            self.assertEqual(versions, {name: "1" if name in conflicts else "2" for name in names})
+
+    def test_required_release_can_need_an_optional_dependency_upgrade(self):
+        local = {name: stable.Package(pkg(name), Path(name), "source", "", "")
+                 for name in ("sing-box", "helper", "conflict")}
+        candidates = {name: stable.Package(pkg(name), Path(name), "official", "", "") for name in local}
+
+        def check(plan):
+            updated = {name for name in plan if plan[name] is candidates[name]}
+            conflict = "sing-box" in updated and ("conflict" in updated or "helper" not in updated)
+            return subprocess.CompletedProcess("", int(conflict), stderr="unsatisfied dependency")
+
+        chosen = stable.select_solvable(local, candidates, check, required={"sing-box"})
+        self.assertEqual(set(chosen), {"sing-box", "helper"})
+
     def test_upstream_install_abi_suffixes_and_world_pins(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -426,7 +472,14 @@ class Policy(unittest.TestCase):
             requested, selected = stable.world(root)
             self.assertEqual(set(requested), {"libdemo7", "libx2-7", "kmod-test", "mycmd",
                                              "kernel=82-r1", "libc=82-r1", "base-files=82-r1"})
-            self.assertIn("libdemo", selected)
+            self.assertEqual(selected, {"libdemo7", "libx2-7", "kmod-test", "mycmd"})
+            old = pkg("ipt2socks", "1", depends=["libdemo7"])
+            new = dict(old, version="2", depends=["libx2-7"])
+            archive = dict(payload(("usr/bin", "ipt2socks", 0o755)), info=new)
+            stable.check_passwall("x86_64", old, archive, selected)
+            for wrong in ("libx2", "libx2-8"):
+                with self.subTest(dependency=wrong), self.assertRaisesRegex(ValueError, "dependencies"):
+                    stable.check_passwall("x86_64", old, dict(archive, info=dict(new, depends=[wrong])), selected)
 
 
 class PassWall(unittest.TestCase):

@@ -22,19 +22,19 @@
 
 默认打包直接返回[一键编译](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build-router.yml)的正式运行链接。上传时若同名文件内容相同则跳过，内容不同则给新文件加上运行编号和尝试次数，保留旧文件。
 
-[云端请求](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/cloud-request.yml)仅用于验证入口或明确要求不预置拨号的打包。仓库所有者从当前主分支创建专用临时分支，GitHub Actions 校验身份和提交后调度，随后删除未被改动的请求分支。正式进度见 [Build ImmortalWrt](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build.yml)。详见 [Codex 操作说明](AGENTS.md)。
+[云端请求](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/cloud-request.yml)仅用于验证入口或明确要求不预置拨号的打包。仓库所有者从当前主分支创建专用临时分支，GitHub Actions 校验身份和提交后调度，随后删除未被改动的请求分支。如果请求因主分支前进而失败、超时或被取消，清理工作流会复核原请求、最近一次同名运行和分支提交，仅回收仍指向原提交的请求分支。正式进度见 [Build ImmortalWrt](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build.yml)。详见 [Codex 操作说明](AGENTS.md)。
 
 ## 一键更新源码并编译
 
 有仓库写入权限的用户可打开 [GitHub 一键编译](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build-router.yml) 或 **Build ImmortalWrt**，选择 **Run workflow** 和 `main`，手动运行时将可选的提交校验栏留空。验收成功后从运行摘要下载固件。成品优先发布到 GitHub Release，发布失败时才上传 Actions 产物。
 
-两个表单均只用当次输入。**PPPoE 账号和密码都留空时不预置凭据**，WAN 仍使用 PPPoE。只填一项会在编译前报错。不会读取旧仓库拨号设置。**填写的值会随运行记录保存，并写入可公开下载的固件。** 这也适用于 Codex Cloud 传入的路由器配置。
+两个正式打包入口共用并发组，新的请求排队等待，正在运行的构建不会被中断。两个表单均只用当次输入。**PPPoE 账号和密码都留空时不预置凭据**，WAN 仍使用 PPPoE。只填一项会在编译前报错。不会读取旧仓库拨号设置。**填写的值会随运行记录保存，并写入可公开下载的固件。** 这也适用于 Codex Cloud 传入的路由器配置。
 
 在本机也可以双击 [Start-Build.cmd](Start-Build.cmd)。窗口调用同一个工作流，提交后可打开本次运行链接。Windows 入口可复用已登录的 GitHub CLI 或 Git 凭据管理器。在新电脑上使用此窗口，需先安装 GitHub CLI 并登录有权运行该工作流的账户。
 
 每次点击都会重新读取 ImmortalWrt 官方公布的最新稳定版、该版发布的 APK 和对应的源码提交。指定的第三方项目按已发布的版本选择 APK 和源码。固件包里的 `source-versions.txt` 记录源码版本与提交。[官方版本信息](https://downloads.immortalwrt.org/.versions.json)
 
-组装固件时优先采用官方稳定仓库和指定上游 Release 中兼容的 APK。流程校验官方签名索引、文件哈希、架构和实际依赖。镜像验收会读取 ext4 分区里的 APK 安装数据库，归档中的 `apk-origins.json` 列出每个已安装包的版本、来源和 SHA-256。
+组装固件时优先采用官方稳定仓库和指定上游 Release 中兼容的 APK。流程按带 ABI 后缀的实际包名核对依赖，校验官方签名索引、文件哈希和架构。离线求解时优先满足已选的 PassWall 发布包和 AdGuard Home 管理器，冲突的可选升级保留本地版本。镜像验收会读取 ext4 分区里的 APK 安装数据库，归档中的 `apk-origins.json` 列出每个已安装包的版本、来源和 SHA-256。
 
 | 组件 | 选择和校验规则 |
 | --- | --- |
@@ -133,7 +133,7 @@ IPv4 启用 Full Cone NAT，`packet_steering` 为 `2`，软件和硬件流量卸
 
 针对 Intel N305，固件补齐 `i915-firmware-guc` 和 `i915-firmware-huc`，并在启动时依次加载 `kmod-i2c-i801` 和 `kmod-itco-wdt` 的驱动。硬件看门狗能否启用取决于主板和 BIOS，可在实机执行 `ubus call system watchdog` 查看状态。
 
-编译前只校验表单。保存软件包检查点并选好 APK 后，组装镜像时才生成 `/etc/uci-defaults/99-terry-pppoe-local`。全新安装首次启动时，脚本把本次账号和密码一起暂存，两项均成功才提交至 `/etc/config/network`。没有填凭据时只清除系统默认的占位值。随后分别提交网络、DHCP 和防火墙配置。失败时保留待处理标记，下一次启动重试未完成的步骤。保留现有网络配置的升级会沿用原有设置。
+编译前只校验表单。保存软件包检查点并选好 APK 后，组装镜像时才生成 `/etc/uci-defaults/99-terry-pppoe-local`。全新安装首次启动时，脚本把本次账号和密码一起暂存，两项均成功才提交至 `/etc/config/network`。没有填凭据时只清除系统默认的占位值。随后分别提交网络、DHCP 和防火墙配置。每项提交成功后更新进度标记。失败后下一次启动只重试未完成的步骤，避免覆盖已经生效的 LAN 端口和 DHCP 配置。保留现有网络配置的升级会沿用原有设置。
 
 全新安装后，在 LAN 打开 `http://192.168.1.254`，使用 `root` 登录 LuCI，密码栏留空。保留配置升级会沿用已有管理密码。
 
@@ -190,7 +190,7 @@ cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 
 更新 `main` 上的脚本、配置、固件文件、工作流或测试后，GitHub 会运行[固件修复脚本自检](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/check-fixes.yml)。也可以手动运行，不需要填写拨号信息，不会编译或发布固件。正式编译前会执行同一套检查。
 
-在 Ubuntu 上准备好 Bash、Python 3.12、Python cryptography、BusyBox、Lua 5.1、Node.js、Git、OpenSSL、zstd 和 bsdtar 后，运行 `bash scripts/test-firmware-fixes.sh` 即可离线复测。自检覆盖首次启动、LuCI 修复、流量统计、检查点、来源校验、发布和清理。缺少 apk-tools v3 时，对应的实包测试会跳过。组装阶段另用编译树中的 `apk` 验证安装求解，再验收实际安装的 LuCI 页面和 UEFI 虚拟机。
+在 Ubuntu 上准备好 Bash、Python 3.12、Python cryptography、BusyBox、Lua 5.1、Node.js、Git、jq、OpenSSL、zstd 和 bsdtar 后，运行 `bash scripts/test-firmware-fixes.sh` 即可离线复测。自检覆盖首次启动、LuCI 修复、流量统计、检查点、来源校验、发布和清理。缺少 apk-tools v3 时，对应的实包测试会跳过。组装阶段另用编译树中的 `apk` 验证安装求解，再验收实际安装的 LuCI 页面和 UEFI 虚拟机。
 
 ## 编译固件
 
@@ -207,7 +207,7 @@ cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 
 Actions 摘要和成品中的 `component-changes.md` 展示检查点、补丁状态以及对比上次成功发布的版本和来源变更。流程从上次 Release 的 `manifest.json` 读取精简清单，无需下载旧镜像。旧版没有清单时，本次建立基线。也可运行 `python3 scripts/component-report.py <解压后的成品目录> --previous <旧版的 apk-origins.json 或 components.json>` 手动对比。
 
-发布前会从实际镜像的 EFI 分区读回并核对微码、许可证和两个 GRUB 启动项，执行 ext4 只读检查，再用单网口、双网口和四网口 UEFI 虚拟机分别做首次启动测试。单网口验证空桥和管理地址，双网口和四网口验证 LAN 成员。每种拓扑都会检查网桥设置、拨号配置、DHCP、IPv6、APK 源，并实际以 `root` 空密码登录 LuCI。任一验收失败，本次运行会停止发布。
+发布前会从实际镜像的 EFI 分区读回并核对微码、许可证和两个 GRUB 启动项，执行 ext4 只读检查，再用单网口、双网口和四网口 UEFI 虚拟机分别做首次启动测试。单网口验证空桥和管理地址，双网口和四网口验证 LAN 成员。每种拓扑都会检查网桥设置、拨号配置、DHCP、IPv6、APK 源，并实际以 `root` 空密码登录 LuCI。关键服务在 90 秒内未就绪会判定失败。验收结束前还会复核 dnsmasq 进程、DHCPv4 监听端口以及本机 DNS 对 `localhost.` 的解析。任一验收失败，本次运行会停止发布。
 
 ## 定时预编译和按需复用
 
@@ -228,9 +228,9 @@ Actions 摘要和成品中的 `component-changes.md` 展示检查点、补丁状
 
 软件包检查点在写入本次拨号凭据之前保存。正式打包须通过固件验收，定时预编译须成功完成检查点和 APK 校验，之后对应的软件包检查点才可供后续运行选用。因其中包含本地 APK 签名私钥，工作流使用仓库 Actions Secret `PACKAGE_CHECKPOINT_KEY`（32 个随机字节的十六进制表示）对该检查点做 AES-256-GCM 认证加密。局部重编成功后，工作流会根据当前源码生成新的签名加密检查点，供下次直接复用。完整命中时沿用已有检查点。
 
-检查点查询最多尝试三次。查询结果不完整且未取得需要的检查点时，流程会在运行摘要中标明原因并停止。只有确认未命中或在合并前判定软件包检查点损坏、不兼容时，才从源码重新编译软件包。组装、磁盘空间、LuCI 补丁和验收失败会直接报告错误。
+检查点查询最多尝试三次。选择 Release 前会核对 Git 标签和原始提交。标签丢失或改指时跳过该副本，继续查找可用的 Actions 产物或其他匹配的检查点。查询结果不完整且未取得需要的检查点时，流程会在运行摘要中标明原因并停止。只有确认未命中或在合并前判定软件包检查点损坏、不兼容时，才从源码重新编译软件包。组装、磁盘空间、LuCI 补丁和验收失败会直接报告错误。
 
-组装时下载稳定 APK 使用临时文件，校验通过后才替换。遇到传输中断会自动重试。若重试耗尽并返回下载错误码 `75`，流程保留检查点、跳过整套重编并报告失败。等下载源恢复后，在 Actions 中重试失败的作业即可。签名、哈希和依赖检查继续生效。
+组装时下载稳定 APK 使用临时文件，校验通过后才替换。遇到传输中断会自动重试。若下载重试耗尽并返回错误码 `75`，流程会报告失败。下载源恢复后，可在同一次正式运行中重试失败作业。若上一次已成功保存软件包且有下载中断记录，重试时可按相同提交和完整指纹恢复这些包，重新保存并验收。失败尝试的包不会供其他运行使用。签名、哈希和依赖检查继续生效。源码快照已失效时请选择 **Re-run all jobs**。
 
 ## 存储与恢复
 
@@ -244,7 +244,7 @@ Actions 摘要和成品中的 `component-changes.md` 展示检查点、补丁状
 
 同一天编译同一版本时，镜像文件名相同，可通过 GitHub 运行记录和校验值区分。重试同一次运行时，仅 Actions 产物名追加 `-attempt-<尝试编号>`。
 
-两个正式入口合计只保留**最近一次验证通过的长期固件 Release**。预编译产生的检查点单独轮换，不占固件名额。如果新固件发布失败，只上传到 Actions 的临时包保留最多 7 天，便于及时下载。临时包不会淘汰上一份长期固件。同一次构建有两个副本时优先保留 Release。下次成功发布后清理旧版和临时副本。清理前会重新核实保留项，避开正在运行的正式编译，跳过来源不明或已被改动的包。
+两个正式入口合计只保留**最近一次验证通过的长期固件 Release**。预编译产生的检查点单独轮换，不占固件名额。如果新固件发布失败，只上传到 Actions 的临时包保留最多 7 天，便于及时下载。临时包不会淘汰上一份长期固件。同一次构建有两个副本时优先保留 Release。下次成功发布后清理旧版和临时副本。如果旧版的标签已删除但 Release 删除失败，后续清理在确认有更新且完整的长期固件后会继续回收。清理前会重新核实保留项，避开正在运行的正式编译，跳过来源不明或已被改动的包。
 
 GitHub 托管 Runner 在编译前不足 25 GiB 或制镜前不足 2 GiB 时，会额外清理未使用的预装工具并重新检查空间。若仍不足，流程会停止并报告失败。
 

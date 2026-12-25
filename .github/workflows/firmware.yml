@@ -119,6 +119,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/prior-packages"
           python3 scripts/release-payload.py download "$RELEASE_ID" "$RUNNER_TEMP/prior-packages/state.tar.zst"
 
+      # Only the current run may retry a checkpoint that has not yet passed
+      # image validation. Save it under the new attempt before provisioning.
+      - name: Record the compiler tree for a download retry
+        id: resume
+        if: github.event_name == 'workflow_dispatch' && steps.packages.outputs.run-id == github.run_id
+        continue-on-error: true
+        run: /usr/bin/python3 scripts/package-checkpoint.py baseline
+
       - name: Restore the compiled packages
         id: exact
         if: steps.packages.outputs.packages-id != ''
@@ -129,8 +137,7 @@ jobs:
           PRIOR_ATTEMPT: ${{ steps.packages.outputs.attempt }}
         run: /usr/bin/python3 scripts/package-checkpoint.py try-restore "$RUNNER_TEMP/prior-packages/state.tar.zst"
 
-      # Capture the clean tree before applying any partial delta. An exact hit
-      # needs neither a second snapshot nor a new signing operation.
+      # A previously validated exact hit needs no new signing operation.
       - name: Record the compiler tree before building packages
         id: baseline
         if: steps.exact.outputs.restored != 'true'
@@ -160,7 +167,7 @@ jobs:
 
       - name: Pack the compiled packages before provisioning
         id: pack
-        if: steps.baseline.outcome == 'success'
+        if: steps.baseline.outcome == 'success' || (steps.resume.outcome == 'success' && steps.exact.outputs.restored == 'true')
         continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
         env:
           PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
@@ -185,7 +192,7 @@ jobs:
           partial-key: ${{ inputs.partial-key }}
 
       - name: Release the local packages archive
-        if: github.event_name == 'workflow_dispatch' && steps.exact.outputs.restored != 'true'
+        if: github.event_name == 'workflow_dispatch' && (steps.exact.outputs.restored != 'true' || steps.resume.outcome == 'success')
         env:
           SAVED: ${{ steps.save.outcome }}
         run: |
@@ -217,6 +224,11 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         id: delivery
         uses: ./.github/actions/assemble-firmware
+
+      - name: Confirm a retryable stable APK download failure
+        if: github.event_name == 'workflow_dispatch' && failure() && steps.delivery.outcome == 'failure' &&
+          env.TERRY_APK_TRANSFER_FAILED == 'true' && steps.save.outcome == 'success' && steps.save.outputs.ref != ''
+        run: echo '已保留本次软件包，可在同一次运行中重试下载并重新验收。' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compare verified components with the previous firmware
         if: github.event_name == 'workflow_dispatch'
@@ -276,11 +288,14 @@ jobs:
       - name: Link the firmware bundle
         if: github.event_name == 'workflow_dispatch'
         env:
+          PROVISIONED: ${{ github.event.inputs.pppoe_username != '' }}
           DOWNLOAD_URL: ${{ steps.release.outcome == 'success' && steps.release.outputs.release-url || steps.artifact.outputs.artifact-url }}
         run: |
           [[ "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts/"* ||
              "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
-          printf '[下载已验收的固件 %s](%s)（含本次 PPPoE 配置）。\n' "$FIRMWARE_NAME" "$DOWNLOAD_URL" >> "$GITHUB_STEP_SUMMARY"
+          provision='未预置 PPPoE 账号和密码'
+          if [[ "$PROVISIONED" == true ]]; then provision='已预置本次 PPPoE 账号和密码'; fi
+          printf '[下载已验收的固件 %s](%s)（%s）。\n' "$FIRMWARE_NAME" "$DOWNLOAD_URL" "$provision" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$DOWNLOAD_URL" == */releases/tag/* ]]; then
             echo 'GitHub Release 只保留最新一份验收成功的固件。' >> "$GITHUB_STEP_SUMMARY"
           else

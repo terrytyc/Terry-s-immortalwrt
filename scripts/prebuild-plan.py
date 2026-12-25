@@ -19,9 +19,11 @@ def plan(schedule, now):
     if repo["id"] != 1489333502 or repo["full_name"] != storage.REPO:
         raise ValueError("Wrong repository")
     for workflow in ("build.yml", "build-router.yml"):
-        recent = storage.api(f"/actions/workflows/{workflow}/runs?branch=main&event=workflow_dispatch&per_page=100")
-        if any(run["status"] != "completed" for run in recent["workflow_runs"]):
-            return False, "已有正式打包任务，跳过本次预编译。"
+        # Re-running an old dispatch does not move it to the first page.
+        path = f"/actions/workflows/{workflow}/runs?branch=main&event=workflow_dispatch"
+        for status in ("in_progress", "queued", "waiting", "pending", "requested"):
+            if storage.api(f"{path}&status={status}&per_page=1")["workflow_runs"]:
+                return False, "已有正式打包任务，跳过本次预编译。"
     if schedule == WEEKLY:
         return True, "每周重新解析稳定版上游和依赖，按阶段指纹复用或重编。"
     latest = storage.latest_checkpoints(list(storage.pages("/releases")),

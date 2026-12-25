@@ -36,6 +36,7 @@ class Artifact(NamedTuple):
     key: str
     backend: str
     published: Optional[datetime]
+    tag: Optional[str] = None
 
 
 def api(endpoint, collection=None):
@@ -58,8 +59,8 @@ def api(endpoint, collection=None):
             return [item for page in pages for item in page]
         except API_ERRORS as exc:
             if (isinstance(exc, subprocess.CalledProcessError) and b"(HTTP 404)" in (exc.stderr or b"")
-                    and "/attempts/" in endpoint):
-                # An old release can outlive its Actions run. Never trust it.
+                    and ("/attempts/" in endpoint or "/git/ref/tags/" in endpoint)):
+                # An old release can outlive its Actions run or its Git tag.
                 return [] if collection else {}
             if attempt == 2:
                 raise
@@ -173,7 +174,13 @@ def candidate_groups(items, repo, repo_id, current_run, keys, mode, backend, mis
         if not match:
             continue
         stage, run_id, attempt, full_key, domain = match.groups()
-        if stage not in keys or run_id == current_run or (stage == "packages") != (domain is not None):
+        if stage not in keys or (stage == "packages") != (domain is not None):
+            continue
+        # Only an exact package receipt from an earlier attempt of this formal
+        # run may be considered for resuming an interrupted APK download.
+        if run_id == current_run and not (
+                mode == "exact" and stage == "packages" and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                and int(attempt) < int(os.getenv("GITHUB_RUN_ATTEMPT", "1")) and domain == os.getenv("PARTIAL_KEY")):
             continue
         published = timestamp(item.get("published_at" if backend == "release" else "created_at"))
         if published and published <= now - RELEASE_LIFETIME:
@@ -202,7 +209,8 @@ def candidate_groups(items, repo, repo_id, current_run, keys, mode, backend, mis
         # A producing attempt must identify exactly one object for this stage on each backend.
         if stage in stages:
             misses[stage]["同一构建重复发布"] += 1
-        stages[stage] = None if stage in stages else Artifact(item["id"], full_key, backend, published)
+        stages[stage] = None if stage in stages else Artifact(
+            item["id"], full_key, backend, published, tag if backend == "release" else None)
     return groups
 
 
@@ -242,31 +250,45 @@ PRODUCERS = {
                                         "Validate and collect the firmware")),
 }
 REBUILT_PACKAGES = "Rebuild changed LuCI packages from a verified checkpoint"
+RETRY_MARKER = "Confirm a retryable stable APK download failure"
+RETRY_BASELINE = "Record the compiler tree for a download retry"
+PACK = "Pack the compiled packages before provisioning"
 
 
-def producers(jobs, origin, prefix, *, prebuild=False):
+def producers(jobs, origin, prefix, *, prebuild=False, retry=False):
     stages = {}
     for job in jobs:
         if (job.get("run_id") != origin.run or job.get("run_attempt") != origin.attempt
                 or job.get("head_sha") != origin.sha or job.get("head_branch") != "main"
-                or job.get("status") != "completed" or job.get("conclusion") != "success"):
+                or job.get("status") != "completed" or job.get("conclusion") != ("failure" if retry else "success")):
             continue
         name = job.get("name", "")
         completed = {step["name"]: step for step in job.get("steps", []) if step.get("conclusion") == "success"}
         for stage, (producer, required) in PRODUCERS.items():
-            if stage == "packages" and prebuild:
+            if name != prefix + producer:
+                continue
+            if retry:
+                if (stage != "packages" or prebuild or PACK not in completed or
+                        not any(s.get("name") == required[-1] and s.get("conclusion") == "failure"
+                                for s in job.get("steps", []))):
+                    continue
+                required = (*required[:2], RETRY_MARKER)
+            elif stage == "packages" and prebuild:
                 required = (*required[:2], "Validate the precompiled packages")
-            if (stage == "packages" and required[0] not in completed and REBUILT_PACKAGES in completed
-                    and "Record the compiler tree before building packages" in completed
-                    and "Pack the compiled packages before provisioning" in completed):
-                required = (REBUILT_PACKAGES, *required[1:])
-            if name == prefix + producer and all(step in completed for step in required):
+            if stage == "packages" and required[0] not in completed and PACK in completed:
+                if REBUILT_PACKAGES in completed and "Record the compiler tree before building packages" in completed:
+                    required = (REBUILT_PACKAGES, *required[1:])
+                elif not prebuild and RETRY_BASELINE in completed and "Restore the compiled packages" in completed:
+                    required = (RETRY_BASELINE, *required[1:])
+            if all(step in completed for step in required):
                 # Each stage names its save step second. A single job may publish multiple stages.
                 stages.setdefault(stage, []).append(completed[required[1]])
     return stages
 
 
 def during_save(stamp, saves):
+    if stamp is None:
+        return False
     for step in saves:
         start, end = timestamp(step.get("started_at")), timestamp(step.get("completed_at"))
         if start and end and start <= stamp <= end:
@@ -327,23 +349,41 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failu
                 for stage in members:
                     misses[stage]["原工作流记录缺失、未完成或来源不符"] += 1
                 continue
-            if (refresh or mode != "compilers") and run.get("conclusion") != "success":
+            retry = str(origin.run) == current_run
+            if retry:
+                if origin.sha != current_sha or run["event"] != "workflow_dispatch" or run.get("conclusion") != "failure":
+                    continue
+            elif (refresh or mode != "compilers") and run.get("conclusion") != "success":
                 for stage in members:
                     misses[stage]["原固件构建未成功"] += 1
                 continue
             jobs = api(f"{attempt_url}/jobs?per_page=100", "jobs")
-            stages = producers(jobs, origin, WORKFLOW_PREFIX[run["path"]], prebuild=run["path"] == PREBUILD)
+            stages = producers(jobs, origin, WORKFLOW_PREFIX[run["path"]], prebuild=run["path"] == PREBUILD,
+                               retry=retry)
         except API_ERRORS:
             failures[f"run {origin.run}/{origin.attempt}"] = set(members)
             continue
         matched = {}
         for stage, copies in members.items():
             for obj in copies:
-                if stage in stages and published_during_save(obj, stages[stage], refresh=refresh):
-                    matched[stage] = obj
-                    break
-            else:
-                misses[stage]["发布时间与保存步骤不符" if stage in stages else "缺少成功的编译、保存或验收步骤"] += 1
+                if stage not in stages or not published_during_save(obj, stages[stage], refresh=refresh or retry):
+                    misses[stage]["发布时间与保存步骤不符" if stage in stages else "缺少成功的编译、保存或验收步骤"] += 1
+                    continue
+                if obj.tag:
+                    # Require the same lightweight tag as the rotation inventory.
+                    # A transport failure is not evidence of a deleted tag.
+                    try:
+                        ref = api(f"repos/{repo}/git/ref/tags/{obj.tag}")
+                    except API_ERRORS:
+                        failures.setdefault("Release tag", set()).add(stage)
+                        continue
+                    target = ref.get("object") or {}
+                    if (ref.get("ref") != "refs/tags/" + obj.tag or not isinstance(target, dict)
+                            or target.get("type") != "commit" or target.get("sha") != origin.sha):
+                        misses[stage]["Release 标签丢失或与原提交不符"] += 1
+                        continue
+                matched[stage] = obj
+                break
         if mode != "compilers" and "packages" in matched:
             artifact = matched["packages"]
             return {"run-id": origin.run, "attempt": origin.attempt, "sha": origin.sha,
@@ -405,6 +445,8 @@ def main():
         summary.append("查询不完整，停止本次任务以避免无依据的重编。请重试失败的作业。")
     elif missing:
         summary.append("无匹配检查点 " + "、".join(sorted(missing)))
+    if str(values["run-id"]) == os.environ["GITHUB_RUN_ID"] and mode == "exact":
+        summary.append("仅恢复同一运行下载中断前的软件包，仍须重新验收")
     message = "，".join(summary)
     if missing and not unavailable:
         # Only emit fixed reason strings. Never put repository metadata in workflow commands.

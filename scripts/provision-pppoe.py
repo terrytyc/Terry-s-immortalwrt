@@ -20,7 +20,12 @@ def first_boot(script):
     return "\n".join([
         "#!/bin/sh",
         "[ -f /etc/.terry-network-pending ] || exit 0",
-        '[ "$(cat /etc/.terry-network-pending)" != pppoe-ready ] || exit 0',
+        'progress=$(cat /etc/.terry-network-pending) || exit 1',
+        'case "$progress" in',
+        '    "") ;;',
+        '    pppoe-ready|network-ready|dhcp-ready|firewall-ready) exit 0 ;;',
+        '    *) exit 1 ;;',
+        'esac',
         "(",
         script.rstrip("\n"),
         ") || exit 1",

@@ -162,15 +162,15 @@ class Tree:
                 or (str(p.parent) == self.target and p.suffix == ".version")
                 or (str(p.parent) == self.target + "/stamp" and p.name in STAMPS))
 
-    def check_complete(self, names):
+    def check_complete(self, names, *, check=require):
         required = ["base-files.version", "libc.version", "kernel.version", "stamp/.package_compile",
                     "image/grub2/boot.img", "image/grub2/gpt-core.img", "image/grub2/bootx64.efi"]
-        require(all(self.target + "/" + f in names for f in required), "Missing package stamp, ABI metadata or EFI boot files.")
-        require("public-key.pem" in names and (not self.signed or "private-key.pem" in names), "Missing APK signing material.")
-        require(any(n.startswith(self.target + "/pkginfo/") and n.endswith(".install") for n in names), "Missing APK installation selectors.")
+        check(all(self.target + "/" + f in names for f in required), "Missing package stamp, ABI metadata or EFI boot files.")
+        check("public-key.pem" in names and (not self.signed or "private-key.pem" in names), "Missing APK signing material.")
+        check(any(n.startswith(self.target + "/pkginfo/") and n.endswith(".install") for n in names), "Missing APK installation selectors.")
         for package in ("base-files", "libc", "kernel", "kmod-oaf"):
-            require(any(PurePosixPath(n).name.startswith(package + "-") and n.endswith(".apk") for n in names),
-                    "Missing source-built APK: " + package)
+            check(any(PurePosixPath(n).name.startswith(package + "-") and n.endswith(".apk") for n in names),
+                  "Missing source-built APK: " + package)
 
 
 def origin(prior):
@@ -264,7 +264,7 @@ def verify_manifest(header, stage):
         signature.unlink(missing_ok=True)
 
 
-def produced_by(tree, target, packages, inventory):
+def produced_by(tree, target, packages, inventory, *, check=require):
     recipe = (tree.root / target).resolve(strict=True).relative_to(tree.root).as_posix()
     source = "feeds/base/" + recipe.removeprefix("package/") if recipe.startswith("package/") else recipe
     # The 25.12 buildroot also emits feeds/luci/feeds/luci/... for feed recipes.
@@ -272,10 +272,10 @@ def produced_by(tree, target, packages, inventory):
     if recipe.startswith("feeds/luci/"):
         origins.add("feeds/luci/" + recipe)
     owned = {p: a for p, a in inventory.items() if a["origin"] in origins}
-    require({a["name"] for a in owned.values()} == set(packages) and len(owned) == len(packages)
-            and all(a["arch"] == "noarch" for a in owned.values()), "LuCI recipe produced unexpected APKs.")
-    require(all(a["origin"] in origins for a in inventory.values() if a["name"] in packages),
-            "Another source provides a selected LuCI output.")
+    check({a["name"] for a in owned.values()} == set(packages) and len(owned) == len(packages)
+          and all(a["arch"] == "noarch" for a in owned.values()), "LuCI recipe produced unexpected APKs.")
+    check(all(a["origin"] in origins for a in inventory.values() if a["name"] in packages),
+          "Another source provides a selected LuCI output.")
     return owned
 
 
@@ -486,7 +486,7 @@ def restore(tree, archive, partial=False):
                     os.utime(p, (member.mtime, member.mtime))
                 check_archive(len(names) == header["files"] and total == header["size"] and not names.intersection(deleted),
                               "Incomplete package payload.")
-                tree.check_complete(names)
+                tree.check_complete(names, check=check_archive)
                 # Consume the zstd frame checksum, including bytes past tar's end-of-archive.
                 while proc.stdout.read(1024 * 1024):
                     pass
@@ -507,7 +507,7 @@ def restore(tree, archive, partial=False):
                 check_archive(name not in links and p.stat().st_size == record["size"] and file_digest(p) == record["sha256"],
                               "Package archive size or hash mismatch.")
         for target, packages in changed.items():
-            produced_by(tree, target, packages, inventory)
+            produced_by(tree, target, packages, inventory, check=check_archive)
         # All input, provenance and checksums are validated before touching the base tree.
         deleted.update(tree.complete() - names)
         for name in deleted | names:
