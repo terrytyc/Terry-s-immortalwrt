@@ -69,8 +69,9 @@ install -D -m 0644 "$project/files/etc/uci-defaults/98-terry-gpt" files/etc/uci-
 install -D -m 0644 "$project/files/etc/uci-defaults/zz-terry-luci-ucode" files/etc/uci-defaults/zz-terry-luci-ucode
 install -D -m 0644 "$project/files/etc/uci-defaults/zz-terry-network-defaults" files/etc/uci-defaults/zz-terry-network-defaults
 
-# Copy only the public controls and views, never the local PPPoE provisioning file.
-for path in etc/config/terry_performance usr/libexec/terry-net-shape \
+# Copy only the listed public files, never the local PPPoE provisioning file.
+for path in etc/apk/repositories.d/terrytyc-adguardhome.list \
+    etc/config/terry_performance usr/libexec/terry-net-shape \
     usr/share/terry-luci/uhttpd.uc \
     usr/lib/lua/luci/terry_oaf_rates.lua usr/lib/lua/luci/terry_oaf_traffic.lua \
     usr/libexec/terry-oaf-rates usr/share/terry-oaf/rates.nft \
@@ -118,14 +119,11 @@ release_tag=$(git describe --tags --exact-match HEAD)
 [[ $release_tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo 'Expected a stable ImmortalWrt release tag.' >&2; exit 1; }
 release=${BASH_REMATCH[1]}
 
-# The firmware supplies signed third-party feeds independently of the restore profile.
+# Install public keys at build time, independently of the restore profile.
 install -D -m 0644 "$project/scripts/openwrt-passwall-build.pub" files/etc/apk/keys/openwrt-passwall-build.pem
-install -d files/etc/apk/repositories.d
 manager_key="$scratch/adguardhome/keys/public-key.pem"
 echo "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525  $manager_key" | sha256sum -c -
-install -m 0644 "$manager_key" files/etc/apk/keys/terrytyc-adguardhome.pem
-printf '%s\n' 'https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb' \
-    > files/etc/apk/repositories.d/terrytyc-adguardhome.list
+install -D -m 0644 "$manager_key" files/etc/apk/keys/terrytyc-adguardhome.pem
 
 seed="$scratch/x86-64.config"
 cp -- "$project/configs/x86-64.config" "$seed"

@@ -36,6 +36,16 @@ def curl_fixture(args, **kwargs):
 
 
 class Transfers(unittest.TestCase):
+    def test_manager_rejects_passwall_key_before_download(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(stable, "download") as download:
+            root = Path(directory)
+            key = root / "files/etc/apk/keys/terrytyc-adguardhome.pem"
+            key.parent.mkdir(parents=True)
+            shutil.copyfile(SCRIPTS / "openwrt-passwall-build.pub", key)
+            with self.assertRaisesRegex(ValueError, "signing key"):
+                stable.manager_index(root, "apk", root, {})
+            download.assert_not_called()
+
     def test_manager_release_must_match_both_entries_in_the_signed_feed(self):
         gh = stable.core_releases.github
         assets = {name: {"name": gh.manager_asset(name, "4.0.2"), "size": 123}
@@ -439,7 +449,7 @@ class PassWall(unittest.TestCase):
                 self.assertFalse((feeds / "customfeeds.list").exists())
 
     @unittest.skipUnless(shutil.which(os.environ.get("BUSYBOX", "busybox")), "requires BusyBox ash")
-    def test_guest_rejects_missing_stale_or_duplicate_passwall_feeds(self):
+    def test_guest_rejects_missing_stale_or_duplicate_firmware_feeds(self):
         guest = (SCRIPTS / "check-guest-defaults.sh").read_text()
         start = guest.index("stable_feed_urls() {")
         probe = guest[start:guest.index("\n}", start) + 2] + '\nrelease=25.12.2\nstable_feed_urls "$1"\n'
@@ -450,20 +460,31 @@ class PassWall(unittest.TestCase):
             apk = root / "files/etc/apk"
             feeds = apk / "repositories.d"
             (feeds / "distfeeds.list").write_text("https://downloads.immortalwrt.org/releases/25.12.2/packages/x86_64/base/packages.adb\n")
-            (feeds / "terrytyc-adguardhome.list").write_text("https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb\n")
+            manager = feeds / "terrytyc-adguardhome.list"
+            shutil.copyfile(SCRIPTS.parent / "files/etc/apk/repositories.d" / manager.name, manager)
+            ordinary = manager.read_text()
+            firmware = ordinary.replace("/packages/", "/firmware/")
             main = feeds / "passwall.list"
             original = main.read_text()
             ui, packages = original.splitlines(keepends=True)
 
             def accepted():
-                return subprocess.run([os.environ.get("BUSYBOX", "busybox"), "ash", "-c", probe, "test", apk]).returncode == 0
+                return subprocess.run([os.environ.get("BUSYBOX", "busybox"), "ash", "-c", probe, "test", apk],
+                                      capture_output=True).returncode == 0
 
             self.assertTrue(accepted())
+            manager.unlink()
+            self.assertFalse(accepted())
+            for broken in ("@terrytyc " + ordinary, firmware):
+                manager.write_text(broken)
+                self.assertFalse(accepted())
+            manager.write_text(ordinary)
             for broken in (ui, packages, original.replace("25.12", "24.10"), original.replace("x86_64", "aarch64")):
                 main.write_text(broken)
                 self.assertFalse(accepted())
             main.write_text(original)
-            for extra, line in ((feeds / "customfeeds.list", ui), (apk / "repositories", packages)):
+            for extra, line in ((feeds / "customfeeds.list", ui), (apk / "repositories", packages),
+                                (feeds / "customfeeds.list", ordinary), (feeds / "extra.list", firmware)):
                 extra.write_text(line)
                 self.assertFalse(accepted())
                 extra.write_text("# " + line)

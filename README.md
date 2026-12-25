@@ -29,7 +29,9 @@
 
 对上游 Xray 程序核验 GitHub 资产摘要、项目发布的校验和、静态 ELF 架构、程序版本和离线配置，从成品镜像读回程序并比对 SHA-256。下载重试耗尽、签名或内容校验失败会中止。
 
-**首次启用 AdGuard Home** 时，进入「服务 → AdGuard Home → 核心管理」核对核心，修改初始密码并设置 DNS 集成方式后启用。首次开机不依赖 GitHub。LuCI 从[普通签名源](https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb)升级轻量主包与中文包，现有受管核心继续使用，后续核心升级由管理器单独处理。
+**首次启用 AdGuard Home** 时，进入「服务 → AdGuard Home → 核心管理」核对核心，修改初始密码并设置 DNS 集成方式后启用。首次开机不依赖 GitHub。
+
+固件已预置[普通升级源](files/etc/apk/repositories.d/terrytyc-adguardhome.list)和签名公钥，分别位于 `/etc/apk/repositories.d/terrytyc-adguardhome.list` 和 `/etc/apk/keys/terrytyc-adguardhome.pem`。刷机后在 LuCI 更新软件列表即可，无需再次导入公钥或在 `customfeeds.list` 中重复添加。日常升级使用轻量主包和中文包，保留现有核心，核心由管理器单独更新。
 
 PushBot 随固件预装 [pushbot-bark-crypto](https://github.com/zzsj0928/pushbot-bark-crypto)。加密组件独立跟随上游稳定版，优先使用同版本的 x86_64 APK，缺少兼容包时使用该发布标签的源码构建。虚拟机验收会用测试数据离线检查加密输出，不发送 Bark 通知。
 

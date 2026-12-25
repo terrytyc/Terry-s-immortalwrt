@@ -82,7 +82,10 @@ sudo debugfs -R "dump -p /usr/bin/xray $work/usr/bin/xray" "$loop"
 test -x "$work/usr/bin/xray"
 python3 "$project/scripts/core_releases.py" verify "${SOURCE_DIR:?}" "$work"
 # Check the delivered files even when compiled packages came from a checkpoint.
+manager_key=etc/apk/keys/terrytyc-adguardhome.pem
+sudo debugfs -R "cat /$manager_key" "$loop" | cmp - "$SOURCE_DIR/files/$manager_key"
 for file in www/luci-static/resources/view/status/terry-onliner.js \
+    etc/apk/repositories.d/terrytyc-adguardhome.list \
     etc/init.d/terry_nlbwmon \
     lib/apk/commit_hooks.d/95-terry-luci usr/libexec/terry-luci-fixes usr/share/terry-oaf/bark-check.uc \
     usr/share/terry-oaf/wan-axis.lua usr/share/terry-luci/dispatcher.lua \
