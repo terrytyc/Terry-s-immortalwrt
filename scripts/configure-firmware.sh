@@ -119,8 +119,7 @@ release_tag=$(git describe --tags --exact-match HEAD)
 [[ $release_tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo 'Expected a stable ImmortalWrt release tag.' >&2; exit 1; }
 release=${BASH_REMATCH[1]}
 
-# Install public keys at build time, independently of the restore profile.
-install -D -m 0644 "$project/scripts/openwrt-passwall-build.pub" files/etc/apk/keys/openwrt-passwall-build.pem
+# PassWall's key is fetched with its feed configuration after defconfig.
 manager_key="$scratch/adguardhome/keys/public-key.pem"
 echo "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525  $manager_key" | sha256sum -c -
 install -D -m 0644 "$manager_key" files/etc/apk/keys/terrytyc-adguardhome.pem

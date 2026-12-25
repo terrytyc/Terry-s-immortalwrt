@@ -82,8 +82,10 @@ sudo debugfs -R "dump -p /usr/bin/xray $work/usr/bin/xray" "$loop"
 test -x "$work/usr/bin/xray"
 python3 "$project/scripts/core_releases.py" verify "${SOURCE_DIR:?}" "$work"
 # Check the delivered files even when compiled packages came from a checkpoint.
-manager_key=etc/apk/keys/terrytyc-adguardhome.pem
-sudo debugfs -R "cat /$manager_key" "$loop" | cmp - "$SOURCE_DIR/files/$manager_key"
+for file in etc/apk/keys/terrytyc-adguardhome.pem etc/apk/keys/openwrt-passwall-build.pem \
+    etc/apk/repositories.d/passwall.list; do
+    sudo debugfs -R "cat /$file" "$loop" | cmp - "$SOURCE_DIR/files/$file"
+done
 for file in www/luci-static/resources/view/status/terry-onliner.js \
     etc/apk/repositories.d/terrytyc-adguardhome.list \
     etc/init.d/terry_nlbwmon \

@@ -22,7 +22,10 @@ import ucode_uloop
 
 OFFICIAL = "https://downloads.immortalwrt.org/releases"
 FEEDS = ("base", "luci", "packages", "routing", "telephony")
-PASSWALL_RELEASES = "https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases"
+PASSWALL_KEY_URL = "https://master.dl.sourceforge.net/project/openwrt-passwall-build/apk.pub"
+PASSWALL_KEY_SHA256 = "52802b143489214e13b78f96599a147a638205cc22d9dd6d71229504e38ddc00"
+PASSWALL_KEY = Path("etc/apk/keys/openwrt-passwall-build.pem")
+PASSWALL_LIST = Path("etc/apk/repositories.d/passwall.list")
 # Explicitly select only these recipes and entry points from the two PassWall feeds.
 PASSWALL = {
     "luci-app-passwall": ("luci-app-passwall", "usr/lib/lua/luci/controller/passwall.lua"),
@@ -247,12 +250,12 @@ def older(apk, version, floor):
     return result == "<"
 
 
-def check_passwall(local, archive, selected):
+def check_passwall(arch, local, archive, selected):
     name = local["name"]
     recipe, entry = PASSWALL[name]
     meta = archive["info"]
     ui = name == "luci-app-passwall"
-    require(meta["name"] == name and meta["arch"] == local["arch"] == ("noarch" if ui else "x86_64"),
+    require(meta["name"] == name and meta["arch"] == local["arch"] == ("noarch" if ui else arch),
             "Wrong PassWall package or architecture: " + name)
     for record in (local, meta):
         require(record["origin"].split("/")[-1] == recipe, "Wrong PassWall recipe: " + name)
@@ -278,41 +281,62 @@ def check_passwall(local, archive, selected):
         require(command_files(archive) == {entry}, "Unexpected PassWall commands: " + name)
 
 
-def passwall_base(release):
-    require(re.fullmatch(r"\d+\.\d+\.\d+", release), "PassWall requires a stable release")
-    return f"{PASSWALL_RELEASES}/packages-{release.rsplit('.', 1)[0]}/x86_64"
+def passwall_feeds(root):
+    """Render only the release series and the target APK architecture from defconfig."""
+    config = (root / ".config").read_text()
+    series = stable_release(config).rsplit(".", 1)[0]
+    architectures = re.findall(r'^CONFIG_TARGET_ARCH_PACKAGES="([^"]*)"$', config, re.M)
+    require(len(architectures) == 1 and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_+.-]*", architectures[0]),
+            "Missing or invalid target APK architecture")
+    arch = architectures[0]
+    require("CONFIG_TARGET_x86_64=y" not in config.splitlines() or arch == "x86_64",
+            "Target APK architecture disagrees with x86_64")
+    template = (Path(__file__).resolve().parents[1] / "files" / PASSWALL_LIST).read_text()
+    urls = template.replace("@SERIES@", series).replace("@ARCH@", arch).splitlines()
+    names = ("passwall_luci", "passwall_packages", "passwall2")
+    require(len(urls) == len(names) and all(
+        url.startswith("https://") and url.endswith(f"/releases/packages-{series}/{arch}/{name}/packages.adb")
+        for name, url in zip(names, urls)), "Unexpected PassWall feed template")
+    return arch, dict(zip(names, urls))
 
 
 def write_passwall_feeds(root):
-    """Use the same stable release series for image assembly and subsequent APK updates."""
-    base = passwall_base(stable_version(root))
-    feeds = root / "files/etc/apk/repositories.d"
-    feeds.mkdir(parents=True, exist_ok=True)
-    (feeds / "passwall.list").write_text(
-        f"{base}/passwall_luci/packages.adb\n{base}/passwall_packages/packages.adb\n")
-    (feeds / "passwall2.list").write_text(f"{base}/passwall2/packages.adb\n")
+    """Download once, then share the verified key between assembly and installed APK."""
+    _, urls = passwall_feeds(root)
+    key = root / "files" / PASSWALL_KEY
+    key.parent.mkdir(parents=True, exist_ok=True)
+    download(PASSWALL_KEY_URL, key, PASSWALL_KEY_SHA256)
+    key.chmod(0o644)
+    feeds = root / "files" / PASSWALL_LIST
+    feeds.parent.mkdir(parents=True, exist_ok=True)
+    feeds.write_text("\n".join(urls.values()) + "\n")
+    feeds.chmod(0o644)
 
 
-def passwall_candidates(apk, work, release, local, catalog, selected):
+def passwall_candidates(root, apk, work, local, catalog, selected):
     wanted = PASSWALL.keys() & selected
     if not wanted:
         return {}
     require(wanted <= local.keys(), "Missing local PassWall package")
-    source = passwall_base(release)
+    arch, urls = passwall_feeds(root)
+    require((root / "files" / PASSWALL_LIST).read_text().splitlines() == list(urls.values()),
+            "PassWall firmware feeds differ from the target")
+    key = root / "files" / PASSWALL_KEY
+    require(digest(key) == PASSWALL_KEY_SHA256, "Unexpected PassWall signing key")
     keys = work / "passwall-keys"
     keys.mkdir()
-    key = Path(__file__).with_name("openwrt-passwall-build.pub")
-    (keys / "openwrt-passwall-build.pem").write_bytes(key.read_bytes())
+    (keys / key.name).write_bytes(key.read_bytes())
     result = {}
     for feed in ("luci", "packages"):
         names = {n for n in wanted if (n == "luci-app-passwall") == (feed == "luci")}
         if not names:
             continue
-        base = f"{source}/passwall_{feed}"
+        index_url = urls["passwall_" + feed]
+        base = index_url.rsplit("/", 1)[0]
         folder = work / ("passwall_" + feed)
         folder.mkdir()
         index = folder / "packages.adb"
-        download(base + "/packages.adb", index, verify=[apk, "--keys-dir", keys, "verify"])
+        download(index_url, index, verify=[apk, "--keys-dir", keys, "verify"])
         entries = json.loads(run([apk, "adbdump", "--format", "json", index]))["packages"]
         for name in sorted(names):
             matches = [row for row in entries if row["name"] == name]
@@ -320,7 +344,7 @@ def passwall_candidates(apk, work, release, local, catalog, selected):
             row = matches[0]
             path = folder / filename(row)
             require(HEX.fullmatch(row["hashes"]) and row["file-size"] > 0, "Invalid PassWall index: " + name)
-            official = catalog.get(("packages/x86_64", feed, name))
+            official = catalog.get((f"packages/{arch}", feed, name))
             if any(p and older(apk, row["version"], p.meta["version"]) for p in (local[name], official)):
                 print(f"::warning::Skipping older PassWall release {path.name}")
                 continue
@@ -332,7 +356,7 @@ def passwall_candidates(apk, work, release, local, catalog, selected):
             meta = archive["info"]
             require(all(meta[k] == row[k] for k in ("name", "version", "arch", "origin")),
                     "PassWall archive disagrees with its index: " + name)
-            check_passwall(local[name].meta, archive, selected)
+            check_passwall(arch, local[name].meta, archive, selected)
             result[name] = Package(meta, path, "third-party", url, "signed PassWall release index",
                                    digest(path), row["hashes"])
     return result
@@ -521,11 +545,17 @@ def pin_projects(root):
     patches.commit()
 
 
+def stable_release(config):
+    versions = re.findall(r'^CONFIG_VERSION_NUMBER="([^"]*)"$', config, re.M)
+    require(len(versions) == 1 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", versions[0]),
+            "Expected a stable release")
+    return versions[0]
+
+
 def stable_version(root):
     config = (root / ".config").read_text()
-    version = re.search(r'^CONFIG_VERSION_NUMBER="([0-9]+\.[0-9]+\.[0-9]+)"$', config, re.M)
-    require(version and "CONFIG_TARGET_x86_64=y" in config.splitlines(), "Expected a stable x86_64 build")
-    return version[1]
+    require("CONFIG_TARGET_x86_64=y" in config.splitlines(), "Expected an x86_64 build")
+    return stable_release(config)
 
 
 def preselect(root, apk, work, planned):
@@ -590,7 +620,7 @@ def prefer(root):
             require(core_releases.MANAGER <= selected & local.keys(), "Missing AdGuard Home Manager packages")
             manager = manager_index(root, apk, work, receipt["sources"]["adguardhome"])
         catalog = official_catalog(root, apk, work, release)
-        passwall = passwall_candidates(apk, work, release, local, catalog, selected)
+        passwall = passwall_candidates(root, apk, work, local, catalog, selected)
 
         def lookup(pkg):
             name = pkg.meta["name"]

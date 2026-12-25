@@ -1,0 +1,3 @@
+https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-@SERIES@/@ARCH@/passwall_luci/packages.adb
+https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-@SERIES@/@ARCH@/passwall_packages/packages.adb
+https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-@SERIES@/@ARCH@/passwall2/packages.adb

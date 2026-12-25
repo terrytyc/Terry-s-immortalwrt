@@ -126,14 +126,15 @@ bridge_ports() {
 }
 no_v6() { [ "$(cat "/proc/sys/net/ipv6/conf/$1/disable_ipv6")" = 1 ] && ! ip -6 addr show dev "$1" | grep -q 'inet6 '; }
 stable_feed_urls() {
-    local dir=$1 base ui packages pw2 agh
-    base="https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-${release%.*}/x86_64"
+    local dir=$1 arch=$2 base ui packages pw2 agh
+    [ -n "$arch" ] || return 1
+    base="https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-${release%.*}/$arch"
     ui="$base/passwall_luci/packages.adb"
     packages="$base/passwall_packages/packages.adb"
     pw2="$base/passwall2/packages.adb"
     agh='https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb'
-    [ "$(cat "$dir/repositories.d/passwall.list")" = "$(printf '%s\n' "$ui" "$packages")" ] || return 1
-    [ "$(cat "$dir/repositories.d/passwall2.list")" = "$pw2" ] || return 1
+    [ "$(cat "$dir/repositories.d/passwall.list")" = "$(printf '%s\n' "$ui" "$packages" "$pw2")" ] || return 1
+    [ ! -e "$dir/repositories.d/passwall2.list" ] || return 1
     [ "$(cat "$dir/repositories.d/terrytyc-adguardhome.list")" = "$agh" ] || return 1
     # Check the complete set too, including any duplicates in customfeeds.list.
     set -- "$dir"/repositories.d/*.list
@@ -148,10 +149,11 @@ stable_feed_urls() {
     ' "$@"
 }
 stable_feeds() {
-    local dir=${1:-/etc/apk}
+    local dir=${1:-/etc/apk} arch
+    arch=$(. /etc/openwrt_release && printf '%s' "$DISTRIB_ARCH") || return 1
     echo "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525  $dir/keys/terrytyc-adguardhome.pem" | sha256sum -c - || return 1
     echo "52802b143489214e13b78f96599a147a638205cc22d9dd6d71229504e38ddc00  $dir/keys/openwrt-passwall-build.pem" | sha256sum -c - || return 1
-    stable_feed_urls "$dir"
+    stable_feed_urls "$dir" "$arch"
 }
 adguardhome_manager() {
     local share=/usr/share/luci-app-adguardhome

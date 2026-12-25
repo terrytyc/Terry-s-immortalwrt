@@ -41,7 +41,9 @@ OpenAppFilter 随固件更新。组装镜像时，流程将 [destan19/OpenAppFil
 
 每次组装镜像时，流程按固件主次版本和 x86_64 架构读取 [PassWall 稳定发布源](https://sourceforge.net/projects/openwrt-passwall-build/files/releases/)，即使复用编译缓存也会重新比对。优先使用项目发布的 `luci-app-passwall`、`sing-box`、`v2ray-plugin`、`shadowsocks-rust-sslocal`、`simple-obfs-client`、`ipt2socks` 和 `dns2socks`。项目版本低于现有候选时保留较新版本。校验签名索引、包内容、接口和依赖失败会中止组装。
 
-固件在 `/etc/apk/repositories.d/passwall.list` 中预置 `passwall_luci` 和 `passwall_packages` 两个稳定源，另在 `passwall2.list` 中保留 [PassWall 2 稳定源](https://github.com/Openwrt-Passwall/openwrt-passwall2#readme)。三个源按固件主次版本选用 x86_64 索引，共用 PassWall 项目的签名公钥。刷机后无需恢复 `customfeeds.list`，可在 LuCI 手动更新软件列表。默认只安装 PassWall，PassWall 2 可按需安装。
+固件用一个独立的 [passwall.list 模板](files/etc/apk/repositories.d/passwall.list) 管理 `passwall_luci`、`passwall_packages` 和 `passwall2` 三个稳定源。构建时读取 `make defconfig` 生成的 `CONFIG_VERSION_NUMBER` 和 `CONFIG_TARGET_ARCH_PACKAGES`，用主次版本和目标 APK 架构替换 `@SERIES@`、`@ARCH@`，写入 `/etc/apk/repositories.d/passwall.list`。默认只安装 PassWall，PassWall 2 可按需安装。刷机后可直接在 LuCI 更新软件列表，无需恢复 `customfeeds.list`。
+
+配置固件时从 [PassWall 官方发布站](https://sourceforge.net/projects/openwrt-passwall-build/files/apk.pub) 下载一次共用的 APK 公钥，核对预设的 SHA-256 后用于编译选包和固件内的 `/etc/apk/keys/openwrt-passwall-build.pem`。公钥改变时停止构建，确认上游换钥后再更新构建和首启验收中的指纹。镜像验收会读回源文件和公钥，首次启动时按系统报告的架构复核三个地址并检查重复源。
 
 PassWall 默认保留 Shadowsocks 客户端，关闭 SmartDNS、HAProxy 和 Shadowsocks 服务端的编译选项。构建时同时检查最终镜像的包清单，避免预编译包通过依赖重新引入这些组件。
 

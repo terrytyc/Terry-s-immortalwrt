@@ -36,12 +36,12 @@ def curl_fixture(args, **kwargs):
 
 
 class Transfers(unittest.TestCase):
-    def test_manager_rejects_passwall_key_before_download(self):
+    def test_manager_rejects_unexpected_key_before_download(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(stable, "download") as download:
             root = Path(directory)
             key = root / "files/etc/apk/keys/terrytyc-adguardhome.pem"
             key.parent.mkdir(parents=True)
-            shutil.copyfile(SCRIPTS / "openwrt-passwall-build.pub", key)
+            key.write_bytes(b"unexpected key")
             with self.assertRaisesRegex(ValueError, "signing key"):
                 stable.manager_index(root, "apk", root, {})
             download.assert_not_called()
@@ -430,33 +430,64 @@ class Policy(unittest.TestCase):
 
 
 class PassWall(unittest.TestCase):
+    def write_feeds(self, root, version="25.12.2", arch="x86_64"):
+        (root / ".config").write_text(
+            f'CONFIG_VERSION_NUMBER="{version}"\nCONFIG_TARGET_ARCH_PACKAGES="{arch}"\n'
+            + ("CONFIG_TARGET_x86_64=y\n" if arch == "x86_64" else ""))
+        with patch.object(stable, "PASSWALL_KEY_SHA256", hashlib.sha256(b"apk").hexdigest()), \
+                patch.object(subprocess, "run", side_effect=curl_fixture) as fetch:
+            stable.main(["--write-passwall-feeds", str(root)])
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(fetch.call_args.args[0][-1],
+                             "https://master.dl.sourceforge.net/project/openwrt-passwall-build/apk.pub")
+        self.assertEqual((root / "files" / stable.PASSWALL_KEY).read_bytes(), b"apk")
+
     def test_firmware_feeds_follow_the_stable_target(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             feeds = root / "files/etc/apk/repositories.d"
-            for version, target in (("SNAPSHOT", "x86_64"), ("25.12.2", "armvirt")):
-                (root / ".config").write_text(f'CONFIG_VERSION_NUMBER="{version}"\nCONFIG_TARGET_{target}=y\n')
-                with self.assertRaises(ValueError):
+            for version, arch in (("SNAPSHOT", "x86_64"), ("25.12.2", ""), ("25.12.2", "../bad"),
+                                  ("25.12.2", "aarch64_generic")):
+                (root / ".config").write_text(f'CONFIG_VERSION_NUMBER="{version}"\nCONFIG_TARGET_x86_64=y\n'
+                                              f'CONFIG_TARGET_ARCH_PACKAGES="{arch}"\n')
+                with patch.object(stable, "download") as fetch, self.assertRaises(ValueError):
                     stable.write_passwall_feeds(root)
+                fetch.assert_not_called()
                 self.assertFalse(feeds.exists())
-            for version, series in (("25.12.2", "25.12"), ("26.03.1", "26.03")):
-                (root / ".config").write_text(f'CONFIG_VERSION_NUMBER="{version}"\nCONFIG_TARGET_x86_64=y\n')
-                stable.main(["--write-passwall-feeds", directory])
-                base = f"https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-{series}/x86_64"
+            for version, series, arch in (("25.12.2", "25.12", "x86_64"), ("26.03.1", "26.03", "aarch64_cortex-a53")):
+                self.write_feeds(root, version, arch)
+                base = f"https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-{series}/{arch}"
                 self.assertEqual((feeds / "passwall.list").read_text().splitlines(),
-                                 [f"{base}/passwall_luci/packages.adb", f"{base}/passwall_packages/packages.adb"])
-                self.assertEqual((feeds / "passwall2.list").read_text(), f"{base}/passwall2/packages.adb\n")
+                                 [f"{base}/{name}/packages.adb" for name in ("passwall_luci", "passwall_packages", "passwall2")])
+                self.assertFalse((feeds / "passwall2.list").exists())
                 self.assertFalse((feeds / "customfeeds.list").exists())
+
+    def test_changed_key_or_feed_cannot_be_used_to_select_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_feeds(root)
+            key = root / "files" / stable.PASSWALL_KEY
+            key.write_bytes(b"previous")
+            with patch.object(subprocess, "run", side_effect=curl_fixture), self.assertRaisesRegex(ValueError, "SHA256"):
+                stable.write_passwall_feeds(root)
+            self.assertEqual(key.read_bytes(), b"previous")
+            local = {"ipt2socks": None}
+            with patch.object(stable, "download") as fetch:
+                with self.assertRaisesRegex(ValueError, "signing key"):
+                    stable.passwall_candidates(root, "apk", root, local, {}, set(local))
+                (root / "files" / stable.PASSWALL_LIST).write_text("https://example.invalid/packages.adb\n")
+                with self.assertRaisesRegex(ValueError, "firmware feeds"):
+                    stable.passwall_candidates(root, "apk", root, local, {}, set(local))
+                fetch.assert_not_called()
 
     @unittest.skipUnless(shutil.which(os.environ.get("BUSYBOX", "busybox")), "requires BusyBox ash")
     def test_guest_rejects_missing_stale_or_duplicate_firmware_feeds(self):
         guest = (SCRIPTS / "check-guest-defaults.sh").read_text()
         start = guest.index("stable_feed_urls() {")
-        probe = guest[start:guest.index("\n}", start) + 2] + '\nrelease=25.12.2\nstable_feed_urls "$1"\n'
+        probe = guest[start:guest.index("\n}", start) + 2] + '\nrelease=25.12.2\nstable_feed_urls "$1" "$2"\n'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
-            stable.write_passwall_feeds(root)
+            self.write_feeds(root)
             apk = root / "files/etc/apk"
             feeds = apk / "repositories.d"
             (feeds / "distfeeds.list").write_text("https://downloads.immortalwrt.org/releases/25.12.2/packages/x86_64/base/packages.adb\n")
@@ -466,20 +497,26 @@ class PassWall(unittest.TestCase):
             firmware = ordinary.replace("/packages/", "/firmware/")
             main = feeds / "passwall.list"
             original = main.read_text()
-            ui, packages = original.splitlines(keepends=True)
+            ui, packages, pw2 = original.splitlines(keepends=True)
 
-            def accepted():
-                return subprocess.run([os.environ.get("BUSYBOX", "busybox"), "ash", "-c", probe, "test", apk],
+            def accepted(arch="x86_64"):
+                return subprocess.run([os.environ.get("BUSYBOX", "busybox"), "ash", "-c", probe, "test", apk, arch],
                                       capture_output=True).returncode == 0
 
             self.assertTrue(accepted())
+            self.assertFalse(accepted("aarch64_generic"))
+            legacy = feeds / "passwall2.list"
+            legacy.write_text(pw2)
+            self.assertFalse(accepted())
+            legacy.unlink()
             manager.unlink()
             self.assertFalse(accepted())
             for broken in ("@terrytyc " + ordinary, firmware):
                 manager.write_text(broken)
                 self.assertFalse(accepted())
             manager.write_text(ordinary)
-            for broken in (ui, packages, original.replace("25.12", "24.10"), original.replace("x86_64", "aarch64")):
+            for broken in (ui + packages, ui + pw2, packages + pw2, original.replace("25.12", "24.10"),
+                           original.replace("x86_64", "aarch64")):
                 main.write_text(broken)
                 self.assertFalse(accepted())
             main.write_text(original)
@@ -511,7 +548,10 @@ class PassWall(unittest.TestCase):
 
         def select():
             with tempfile.TemporaryDirectory() as directory:
-                return stable.passwall_candidates("apk", Path(directory), "26.03.1", local, catalog, selected)
+                root = Path(directory)
+                self.write_feeds(root, "26.03.1")
+                with patch.object(stable, "PASSWALL_KEY_SHA256", hashlib.sha256(b"apk").hexdigest()):
+                    return stable.passwall_candidates(root, "apk", root, local, catalog, selected)
 
         verify = Mock()
 
@@ -547,29 +587,29 @@ class PassWall(unittest.TestCase):
             with self.subTest(helper=helper):
                 self.assertIn("unselected", stable.compatible(local, candidate, selected))
                 with self.assertRaisesRegex(ValueError, "dependencies"):
-                    stable.check_passwall(local, {"info": candidate}, selected)
+                    stable.check_passwall("x86_64", local, {"info": candidate}, selected)
 
     def test_only_selected_dependency_changes_and_matching_recipes_and_entry_points(self):
         old = pkg("luci-app-passwall", "1", "noarch", depends=["libc", "smartdns"])
         new = dict(old, version="2", depends=["libc", "dnsmasq-full"])
         ui = dict(payload(("usr/lib/lua/luci/controller", "passwall.lua", 0o644)), info=new)
         selected = {"dnsmasq-full", "smartdns"}
-        stable.check_passwall(old, ui, selected)
+        stable.check_passwall("x86_64", old, ui, selected)
         for missing in selected:
             with self.assertRaisesRegex(ValueError, "dependencies"):
-                stable.check_passwall(old, ui, selected - {missing})
+                stable.check_passwall("x86_64", old, ui, selected - {missing})
         with self.assertRaisesRegex(ValueError, "LuCI entry"):
-            stable.check_passwall(old, dict(ui, paths=[]), selected)
+            stable.check_passwall("x86_64", old, dict(ui, paths=[]), selected)
         old = pkg("simple-obfs-client", "1", origin="net/simple-obfs", provides=["simple-obfs=1"])
         new = dict(old, version="2", provides=["simple-obfs=2"])
         archive = dict(payload(("usr/bin", "obfs-local", 0o755)), info=new)
-        stable.check_passwall(old, archive, selected)
+        stable.check_passwall("x86_64", old, archive, selected)
         for change in ({"provides": ["simple-obfs=3"]}, {"arch": "arm"}, {"origin": "wrong"},
                        {"tags": ["openwrt:abiversion=3"]}):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                stable.check_passwall(old, dict(archive, info=dict(new, **change)), selected)
+                stable.check_passwall("x86_64", old, dict(archive, info=dict(new, **change)), selected)
         with self.assertRaisesRegex(ValueError, "commands"):
-            stable.check_passwall(old, dict(archive, **payload(("usr/bin", "other", 0o755))), selected)
+            stable.check_passwall("x86_64", old, dict(archive, **payload(("usr/bin", "other", 0o755))), selected)
 
     def test_only_sing_box_any_can_omit_priority_100(self):
         for name in ("sing-box", "ipt2socks"):
@@ -577,16 +617,16 @@ class PassWall(unittest.TestCase):
             old = {**new, "provider-priority": 100}
             archive = dict(payload(("usr/bin", name, 0o755)), info=new)
             if name == "sing-box":
-                stable.check_passwall(old, archive, set())
+                stable.check_passwall("x86_64", old, archive, set())
                 for previous, candidate in (({**old, "provider-priority": 99}, new),
                                             (old, {**new, "provider-priority": 0}),
                                             (new, old),
                                             (dict(old, provides=["other"]), dict(new, provides=["other"]))):
                     with self.assertRaisesRegex(ValueError, "ABI"):
-                        stable.check_passwall(previous, dict(archive, info=candidate), set())
+                        stable.check_passwall("x86_64", previous, dict(archive, info=candidate), set())
             else:
                 with self.assertRaisesRegex(ValueError, "ABI"):
-                    stable.check_passwall(old, archive, set())
+                    stable.check_passwall("x86_64", old, archive, set())
 
     def test_rejects_solver_fallback_and_mismatched_signed_identity(self):
         name = "sing-box"
