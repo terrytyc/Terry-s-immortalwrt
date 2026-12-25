@@ -4,7 +4,8 @@
 
 ## 日常修改
 
-- 默认只改代码和自检。使用 `bash scripts/test-firmware-fixes.sh`，依赖见 `.github/workflows/check-fixes.yml`。缺少本地依赖时可查看对应 PR 的 GitHub 自检。用户询问打包、查看状态、要求测试或明确不编译时，都不要发起正式编译。
+- 若云机检出的是旧版，在工作区干净、当前分支为 main 且能快进时同步最新 main。保留其他分支和未提交改动。
+- 默认只改代码和自检。Ubuntu CI 依赖见 `.github/workflows/check-fixes.yml`。云机缺少依赖时执行 `bash scripts/setup-cloud.sh`，再用 `PATH="$HOME/.local/bin:$PATH" PYTHON=/usr/bin/python3 bash scripts/test-firmware-fixes.sh` 自检。用户询问打包、查看状态、要求测试或明确不编译时，都不要发起正式编译。
 - 不把本机文件、路由器配置、SSH 私钥、拨号信息写入 Git、分支名、日志或回复。云端任务无需连接个人电脑和路由器。
 
 ## 用户明确说“打包”或要求正式编译时
