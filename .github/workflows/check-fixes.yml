@@ -3,9 +3,12 @@ name: 固件修复脚本自检
 on:
   workflow_call:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
     paths:
+      - 'AGENTS.md'
       - 'configs/**'
       - 'files/**'
       - 'scripts/**'

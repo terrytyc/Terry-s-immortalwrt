@@ -1,0 +1,56 @@
+name: Codex Cloud 固件请求
+run-name: Codex Cloud · ${{ github.ref_name }}
+
+on: create
+
+permissions: {}
+
+jobs:
+  request:
+    if: >-
+      github.repository == 'terrytyc/Terry-s-immortalwrt' && github.repository_id == '1489333502' &&
+      github.actor_id == '62924565' && github.run_attempt == '1' &&
+      github.event.ref_type == 'branch' &&
+      (github.event.ref == 'codex-cloud/check-firmware' || github.event.ref == 'codex-cloud/request-firmware')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency: codex-cloud-firmware-request
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      # Only use the trusted default branch, never scripts from a request ref.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Match the request to the current main commit
+        id: pinned
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Check the saved build settings without compiling
+        if: github.event.ref == 'codex-cloud/check-firmware'
+        env:
+          PPPOE_PROVISIONING_SCRIPT: ${{ secrets.PPPOE_PROVISIONING_SCRIPT }}
+          PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
+        run: |
+          [[ "$PACKAGE_CHECKPOINT_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || {
+            echo '::error::Missing or invalid package checkpoint key'
+            exit 1
+          }
+          unset PACKAGE_CHECKPOINT_KEY
+          python3 scripts/provision-pppoe.py --check
+      - name: Request one workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/cloud-request.sh
+      - name: Remove only the unchanged request ref
+        if: "!cancelled() && steps.pinned.outcome == 'success'"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/codex-cloud/check-firmware|refs/heads/codex-cloud/request-firmware) ;;
+            *) exit 1 ;;
+          esac
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --force-with-lease="$GITHUB_REF:$GITHUB_SHA" origin ":$GITHUB_REF"

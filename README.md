@@ -6,6 +6,20 @@
 - 仓库名称：`Terry-s-immortalwrt`
 - 仓库可见性：公开
 
+## 手机使用 Codex Cloud
+
+在手机的 Codex 中选择云环境 **Terry-s-immortalwrt**，新建任务并指定本仓库。电脑可以关机。
+
+| 发给 Codex 的指令 | 执行内容 |
+| --- | --- |
+| 调整配置并自检 | 修改代码，运行测试。PR 和主分支代码变更只触发自检。 |
+| 验证云端入口 | 检查保存的拨号脚本语法及检查点密钥格式，调度自检，不出包。 |
+| 打包 | 使用已合入 `main` 的版本和 GitHub 保存的拨号设置，调用现有正式流程，复用检查点并验收。 |
+
+[云端请求记录](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/cloud-request.yml)的摘要包含实际运行链接。正式进度见 [Build ImmortalWrt](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build.yml)。**成品按现有规则公开发布，镜像含拨号信息。** 不会自动同步到个人电脑或路由器。
+
+请求由仓库所有者从当前主分支创建专用临时分支，GitHub Actions 校验身份和提交后调度，随后删除未被改动的请求分支。普通分支、PR、标签和定时提醒不会发起编译。详见 [Codex 操作说明](AGENTS.md)。
+
 ## 一键更新源码并编译
 
 有仓库写入权限的用户可打开 [GitHub 一键编译](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build-router.yml)，选择 **Run workflow**，在 `main` 下填写 **PPPoE 账号** 和 **PPPoE 密码**，点击运行。验收成功后从运行摘要下载固件。成品优先发布到 GitHub Release，发布失败时才上传 Actions 产物。

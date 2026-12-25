@@ -8,6 +8,11 @@ on:
       PACKAGE_CHECKPOINT_KEY:
         required: true
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: 可选，云端请求对应的 main 提交
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -18,9 +23,15 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Check build repository and branch
+        env:
+          EXPECTED_SHA: ${{ github.event.inputs.expected_sha }}
         run: |
           [[ "$GITHUB_REPOSITORY" == terrytyc/Terry-s-immortalwrt && "$GITHUB_REPOSITORY_ID" == 1489333502 ]]
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+          [[ -z "$EXPECTED_SHA" || "$GITHUB_SHA" == "$EXPECTED_SHA" ]] || {
+            echo '::error::main changed after the build was requested'
+            exit 1
+          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
