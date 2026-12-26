@@ -57,7 +57,11 @@ PushBot 随固件预装 [pushbot-bark-crypto](https://github.com/zzsj0928/pushbo
 
 OpenAppFilter 随固件更新。组装镜像时，流程将 [destan19/OpenAppFilter](https://github.com/destan19/OpenAppFilter) 的 `appfilter`、`kmod-oaf`、`luci-app-oaf` 和中文翻译包按本次实际版本锁入 `/etc/apk/world`，避免日常 `apk upgrade` 用官方源中按日期编号的旧版覆盖。首次启动测试会逐一核对版本锁。
 
-每次组装镜像时，流程按固件主次版本和 x86_64 架构读取 [PassWall 稳定发布源](https://sourceforge.net/projects/openwrt-passwall-build/files/releases/)，即使复用编译缓存也会重新比对。优先使用项目发布的 `luci-app-passwall`、`sing-box`、`v2ray-plugin`、`shadowsocks-rust-sslocal`、`simple-obfs-client`、`ipt2socks` 和 `dns2socks`。项目版本低于现有候选时保留较新版本。校验签名索引、包内容、接口和依赖失败会中止组装。
+预编译验收和正式组装时都会重新查询 [PassWall 最新正式版](https://github.com/Openwrt-Passwall/openwrt-passwall/releases/latest)，即使复用编译缓存也会重新选包。25.12 及以上版本优先使用同一正式版的 `luci-app-passwall` 和 `luci-i18n-passwall-zh-cn`，逐一核对下载地址、大小和 GitHub 提供的 SHA-256。GitHub 缺少配套 APK 或[签名稳定源](https://sourceforge.net/projects/openwrt-passwall-build/files/releases/)版本更新时，改用签名源中配套的两个包。以主包版本防止降级，成品验收会核对两个包的来源和版本。固件内的日常升级规则保持不变。手动运行 `apk upgrade` 时，ImmortalWrt 按日期编号的中文包可能覆盖同版翻译，建议先用 `apk upgrade --simulate` 检查。
+
+`sing-box`、`v2ray-plugin`、`shadowsocks-rust-sslocal`、`simple-obfs-client`、`ipt2socks` 和 `dns2socks` 继续按固件主次版本和 x86_64 架构从 PassWall 签名稳定源选包，保留较新的现有候选。下载重试耗尽，或签名索引、摘要、包内容、接口和依赖校验失败时停止。
+
+对当前稳定源中的旧版 Argon 和 `msd_lite` 做两处定向更新。Argon 使用 ImmortalWrt [3.2.3 的主题目录](https://github.com/immortalwrt/luci/tree/d350e7c51abb1a82488bc9c90ba65e4c5604e8b9/themes/luci-theme-argon)，保留内置配置页和对应中文翻译。多播服务 `msd_lite` 使用[包含崩溃修复的源码](https://github.com/rozhuk-im/msd_lite/commit/4543cb88e138af872b4aa57fcefc218149cde108)，核对含子模块的源码归档哈希，沿用现有启动脚本和配置。两处更新都会写入 `source-versions.txt`，参与软件包检查点计算，组装时保留本次源码构建的包。
 
 固件用一个独立的 [passwall.list 模板](files/etc/apk/repositories.d/passwall.list) 管理 `passwall_luci`、`passwall_packages` 和 `passwall2` 三个稳定源。构建时读取 `make defconfig` 生成的 `CONFIG_VERSION_NUMBER` 和 `CONFIG_TARGET_ARCH_PACKAGES`，用主次版本和目标 APK 架构替换 `@SERIES@`、`@ARCH@`，写入 `/etc/apk/repositories.d/passwall.list`。默认只安装 PassWall，PassWall 2 可按需安装。刷机后可直接在 LuCI 更新软件列表，无需恢复 `customfeeds.list`。
 

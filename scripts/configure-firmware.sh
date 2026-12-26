@@ -12,6 +12,10 @@ python3 "$project/scripts/ucode_uloop.py" --install package/utils/ucode
 # Limit the bundled LLVM build without changing Rust's upstream download policy.
 python3 "$project/scripts/rust_llvm.py" feeds/packages/lang/rust/Makefile
 
+# Keep the stable feeds and patch only the two selected recipes before defconfig.
+python3 "$project/scripts/argon_theme.py" "$PWD"
+python3 "$project/scripts/msd_lite.py" "$PWD"
+
 custom_packages="$PWD/package/terry"
 mkdir -p -- "$custom_packages"
 scratch=$(mktemp -d)

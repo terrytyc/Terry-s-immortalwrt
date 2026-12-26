@@ -44,6 +44,17 @@ class VerifyApkOrigins(unittest.TestCase):
     def test_complete_provenance_includes_both_digests(self):
         self.assertEqual(self.collect(), [{k: v for k, v in self.row.items() if k != "path"}])
 
+    def test_passwall_image_requires_a_matching_release_pair(self):
+        base = "https://github.com/Openwrt-Passwall/openwrt-passwall/releases/download/26.12.26-1/"
+        main = dict(name="luci-app-passwall", version="26.12.26-r1", kind="third-party", arch="noarch",
+                    source=base + "main.apk")
+        zh = dict(main, name="luci-i18n-passwall-zh-cn", version="26.12.26", source=base + "translation.apk")
+        origins.verify_passwall([main, zh])
+        for pair in ([main], [zh], [main, dict(zh, version="26.12.13")], [main, dict(zh, kind="source")],
+                     [main, dict(zh, source=base.replace("26-1/", "26-2/") + "translation.apk")]):
+            with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, "PassWall"):
+                origins.verify_passwall(pair)
+
     def test_apks_cannot_ship_an_adguard_core_or_receipt(self):
         for files in ("F:usr/libexec/agh-manager\nR:AdGuardHome\n", "F:etc/luci-app-adguardhome-core\nR:active\n",
                       "F:usr/bin\nR:AdGuardHome\n"):

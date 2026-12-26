@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -302,6 +303,38 @@ class Policy(unittest.TestCase):
                 stable.prefer(root)
                 self.assertEqual(set(apply.call_args.args[4]), set(local))
 
+    def test_backported_software_keeps_its_own_artefacts_and_provenance(self):
+        theme, msd = stable.argon_theme, stable.msd_lite
+        versions = {"luci-theme-argon": theme.VERSION, "luci-i18n-argon-config-zh-cn": "26.358.08250~5dac2a4",
+                    "msd_lite": msd.VERSION}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
+            sources = dict.fromkeys(stable.THIRD.values(), {})
+            (root / ".terry-third-party-releases.json").write_text(json.dumps(dict(schema=1, sources=sources)))
+            local, catalog = {}, {}
+            for name, version in versions.items():
+                feed = "luci" if name in theme.PACKAGES else "packages"
+                meta = pkg(name, version, "noarch" if feed == "luci" else "x86_64")
+                path = root / "bin/packages/x86_64" / feed / (name + ".apk")
+                local[name] = stable.Package(meta, path, "source", "", "")
+                catalog["packages/x86_64", feed, name] = stable.Package(
+                    dict(meta, version="1"), root / path.name, "official", "", "")
+            with (patch.object(stable, "world", return_value=(list(local), set(local))),
+                  patch.object(stable, "local_packages", return_value=local),
+                  patch.object(stable, "official_catalog", return_value=catalog),
+                  patch.object(theme, "backported", return_value=True),
+                  patch.object(msd, "backported", return_value=True),
+                  patch.object(stable, "download") as download, patch.object(stable, "apply") as apply):
+                stable.prefer(root)
+                self.assertFalse(apply.call_args.args[4])
+                download.assert_not_called()
+                for name in versions:
+                    self.assertEqual(local[name].source, theme.SOURCE if name in theme.PACKAGES else msd.SOURCE)
+                for name in ("luci-theme-argon", "msd_lite"):
+                    with patch.dict(local[name].meta, version="1"), self.assertRaisesRegex(ValueError, "APK version"):
+                        stable.prefer(root)
+
     def test_oaf_world_tracks_the_selected_release_and_rejects_other_providers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -581,7 +614,8 @@ class PassWall(unittest.TestCase):
                 self.assertTrue(accepted())
 
     def test_signed_release_is_scoped_to_selected_packages_and_uses_both_version_floors(self):
-        self.assertEqual(set(stable.PASSWALL), {"luci-app-passwall", "dns2socks", "ipt2socks", "simple-obfs-client",
+        self.assertEqual(set(stable.PASSWALL), {"luci-app-passwall", "luci-i18n-passwall-zh-cn",
+                         "dns2socks", "ipt2socks", "simple-obfs-client",
                          "shadowsocks-rust-sslocal", "sing-box", "v2ray-plugin"})
         name = "ipt2socks"
         old = pkg(name, "1.1.4-r2")
@@ -603,7 +637,8 @@ class PassWall(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 self.write_feeds(root, "26.03.1")
-                with patch.object(stable, "PASSWALL_KEY_SHA256", hashlib.sha256(b"apk").hexdigest()):
+                with patch.object(stable, "PASSWALL_KEY_SHA256", hashlib.sha256(b"apk").hexdigest()), \
+                     patch.object(stable.core_releases.github, "get_json", side_effect=AssertionError("Unexpected GitHub lookup")):
                     return stable.passwall_candidates(root, "apk", root, local, catalog, selected)
 
         verify = Mock()
@@ -629,6 +664,145 @@ class PassWall(unittest.TestCase):
             verify.side_effect = subprocess.CalledProcessError(1, "apk verify")
             with self.assertRaises(subprocess.CalledProcessError):
                 select()
+
+    def luci_release(self):
+        asset = {"name": "25.12+_luci-app-passwall-26.12.26-r1.apk", "state": "uploaded", "size": 3,
+                 "browser_download_url": "https://github.com/Openwrt-Passwall/openwrt-passwall/releases/download/"
+                                         "26.12.26-1/25.12%2B_luci-app-passwall-26.12.26-r1.apk",
+                 "digest": "sha256:" + hashlib.sha256(b"apk").hexdigest()}
+        return {"tag_name": "26.12.26-1", "draft": False, "prerelease": False,
+                "published_at": "2026-12-26T08:29:30Z", "assets": [asset]}
+
+    def select_luci(self, release, *, feed="26.12.13-r1", floor="26.12.10-r1", official=None, change=None,
+                    target="25.12.2", pair=False, feed_zh="26.12.13", change_zh=None):
+        name = "luci-app-passwall"
+        old = pkg(name, floor, "noarch")
+        local = {name: stable.Package(old, Path("local.apk"), "source", "", "")}
+        catalog = {}
+        if official:
+            catalog[("packages/x86_64", "luci", name)] = stable.Package(
+                dict(old, version=official), Path("official.apk"), "official", "", "")
+        row = dict(old, version=feed, hashes="a" * 64, **{"file-size": 3})
+        rows = [row] if feed else []
+        zh = "luci-i18n-passwall-zh-cn"
+        translation = pkg(zh, "26.358.08250~5dac2a4", "noarch", origin=old["origin"], depends=["libc", name])
+        if pair:
+            local[zh] = stable.Package(translation, Path("zh.apk"), "source", "", "")
+            if feed_zh:
+                rows.append(dict(translation, version=feed_zh, hashes="b" * 64, **{"file-size": 3}))
+
+        def read(args):
+            if args[1:3] == ["version", "-t"]:
+                # All fixture versions use fixed-width dates and a single revision digit.
+                return "<" if args[-2] < args[-1] else "=" if args[-2] == args[-1] else ">"
+            if args[-1].suffix == ".adb":
+                return json.dumps({"packages": rows})
+            if args[-1].name.startswith(zh):
+                version = args[-1].name.removeprefix(zh + "-").removesuffix(".apk")
+                meta = dict(translation, version=version)
+                return json.dumps(dict(payload(("usr/lib/lua/luci/i18n", "passwall.zh-cn.lmo", 0o644)),
+                                       info=meta | (change_zh or {})))
+            meta = (dict(old, version="26.12.26-r1", origin="/feed/" + name)
+                    if args[-1].name == "luci-app-passwall-26.12.26-r1.apk" else row)
+            return json.dumps(dict(payload(("usr/lib/lua/luci/controller", "passwall.lua", 0o644)),
+                                   info=meta | (change or {})))
+
+        def execute(args, **kwargs):
+            if args[0] == "curl":
+                curl_fixture(args)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_feeds(root, target)
+            with (patch.object(stable, "PASSWALL_KEY_SHA256", hashlib.sha256(b"apk").hexdigest()),
+                  patch.object(stable.core_releases.github, "get_json", side_effect=[release]) as query,
+                  patch.object(subprocess, "run", side_effect=execute),
+                  patch.object(stable, "run", read)):
+                result = stable.passwall_candidates(root, "apk", root, local, catalog, set(local) | {"libc"})
+                if target == "24.10.1":
+                    query.assert_not_called()
+                else:
+                    query.assert_called_once_with("Openwrt-Passwall/openwrt-passwall", "releases/latest")
+                return result if pair else result.get(name)
+
+    def test_passwall_pair_uses_one_release_and_the_main_version_floor(self):
+        release = self.luci_release()
+        asset = release["assets"][0]
+        zh = "25.12+_luci-i18n-passwall-zh-cn-26.12.26.apk"
+        release["assets"].append(dict(asset, name=zh, browser_download_url=
+            asset["browser_download_url"].rsplit("/", 1)[0] + "/" + zh.replace("+", "%2B")))
+        pair = self.select_luci(release, pair=True)
+        self.assertEqual(pair[stable.PASSWALL_MAIN].meta["version"], "26.12.26-r1")
+        self.assertEqual(pair[stable.PASSWALL_ZH].meta["version"], "26.12.26")
+        for item in pair.values():
+            self.assertIn("/releases/download/26.12.26-1/", item.source)
+            self.assertFalse(item.identity)
+        for change in ({"version": "26.12.13"}, {"depends": ["libc"]}, {"origin": "feeds/other"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.select_luci(release, pair=True, change_zh=change)
+        with self.assertRaisesRegex(ValueError, "downgrade"):
+            self.select_luci(release, pair=True, official="26.12.27-r1")
+        release["assets"][1]["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(ValueError, "SHA256"):
+            self.select_luci(release, pair=True)
+
+    def test_missing_github_translation_uses_only_a_complete_matching_signed_pair(self):
+        release = self.luci_release()
+        pair = self.select_luci(release, pair=True)
+        self.assertEqual(pair[stable.PASSWALL_MAIN].identity, "a" * 64)
+        self.assertEqual(pair[stable.PASSWALL_ZH].identity, "b" * 64)
+        for item in pair.values():
+            self.assertIn("/passwall_luci/", item.source)
+        for version in (None, "26.12.12"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                self.select_luci(release, pair=True, feed_zh=version)
+
+    def test_prefer_latest_luci_asset_without_reusing_signed_feed_identity(self):
+        release = self.luci_release()
+        asset = release["assets"][0]
+        release["assets"] += [dict(asset, name=n) for n in ("25.12+_luci-i18n-passwall-zh-cn-26.12.26.apk",
+                                                            "23.05-24.10_luci-app-passwall_26.12.26-r1_all.ipk")]
+        for feed in ("26.12.13-r1", "26.12.26-r1", None):
+            with self.subTest(feed=feed):
+                chosen = self.select_luci(release, feed=feed)
+                self.assertEqual(chosen.source, asset["browser_download_url"])
+                self.assertEqual(chosen.meta["version"], "26.12.26-r1")
+                self.assertEqual(chosen.path.name, "luci-app-passwall-26.12.26-r1.apk")
+                self.assertEqual(chosen.identity, "")
+                self.assertEqual(chosen.sha256, asset["digest"][7:])
+        self.assertIsNone(self.select_luci(release, floor="26.12.27-r1"))
+        self.assertIsNone(self.select_luci(release, official="26.12.27-r1"))
+        self.assertEqual(self.select_luci(release, feed="26.12.27-r1").meta["version"], "26.12.27-r1")
+
+    def test_unavailable_or_inapplicable_luci_asset_keeps_signed_feed(self):
+        release = self.luci_release()
+        for change in ({"draft": True}, {"prerelease": True}, {"published_at": None}, {"tag_name": "nightly"},
+                       {"tag_name": "26.12.26-2"}, {"assets": []},
+                       {"assets": [dict(release["assets"][0], state="starter")]}):
+            with self.subTest(change=change):
+                chosen = self.select_luci(release | change)
+                self.assertIn("/passwall_luci/luci-app-passwall-26.12.13-r1.apk", chosen.source)
+                self.assertEqual(chosen.identity, "a" * 64)
+        self.assertEqual(self.select_luci(release, target="24.10.1").identity, "a" * 64)
+        self.assertEqual(self.select_luci(HTTPError("", 404, "", {}, None)).identity, "a" * 64)
+        with self.assertRaisesRegex(ValueError, "Missing PassWall package"):
+            self.select_luci(dict(release, assets=[]), feed=None)
+        with self.assertRaises(stable.DownloadError):
+            self.select_luci(stable.core_releases.github.NetworkError("timed out"))
+
+    def test_invalid_luci_release_does_not_fall_back_to_signed_feed(self):
+        release = self.luci_release()
+        asset = release["assets"][0]
+        for change in ({"browser_download_url": "https://example.test/app.apk"}, {"digest": None},
+                       {"digest": "sha256:" + "b" * 64}, {"size": 4}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.select_luci(dict(release, assets=[asset | change]))
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            self.select_luci(dict(release, assets=[asset, asset]))
+        for change in ({"version": "26.12.13-r1"}, {"arch": "x86_64"}, {"origin": "/feed/other"},
+                       {"depends": ["libc", "smartdns"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.select_luci(release, change=change)
 
     def test_passwall_fallback_cannot_restore_disabled_helpers(self):
         local = pkg("luci-app-passwall", "1", "noarch", depends=["libc", "shadowsocks-rust-sslocal"])

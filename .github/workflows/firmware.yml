@@ -205,6 +205,7 @@ jobs:
       - name: Validate the precompiled packages
         if: github.event_name == 'schedule'
         env:
+          GH_TOKEN: ${{ github.token }}
           EXACT: ${{ steps.exact.outputs.restored }}
           SAVED: ${{ steps.save.outcome }}
           SAVED_REF: ${{ steps.save.outputs.ref }}

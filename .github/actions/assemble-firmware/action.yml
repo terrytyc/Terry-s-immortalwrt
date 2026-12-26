@@ -15,6 +15,8 @@ runs:
 
     - name: Select and verify published stable APKs
       shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         python3 scripts/prefer-stable-apks.py "$SOURCE_DIR" || {
           status=$?

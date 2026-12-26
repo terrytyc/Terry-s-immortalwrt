@@ -11,11 +11,14 @@ import re
 import subprocess
 import sys
 import tempfile
+from urllib.error import HTTPError
 from urllib.parse import quote
 
 from luci_patch_files import PatchSet
+import argon_theme
 import core_releases
 import luci_cohort
+import msd_lite
 import standalone_apks
 import ucode_uloop
 
@@ -26,9 +29,14 @@ PASSWALL_KEY_URL = "https://master.dl.sourceforge.net/project/openwrt-passwall-b
 PASSWALL_KEY_SHA256 = "52802b143489214e13b78f96599a147a638205cc22d9dd6d71229504e38ddc00"
 PASSWALL_KEY = Path("etc/apk/keys/openwrt-passwall-build.pem")
 PASSWALL_LIST = Path("etc/apk/repositories.d/passwall.list")
-# Explicitly select only these recipes and entry points from the two PassWall feeds.
+PASSWALL_REPO = "Openwrt-Passwall/openwrt-passwall"
+PASSWALL_MAIN = "luci-app-passwall"
+PASSWALL_ZH = "luci-i18n-passwall-zh-cn"
+PASSWALL_UI = {PASSWALL_MAIN, PASSWALL_ZH}
+# Explicitly select only these recipes and entry points from PassWall.
 PASSWALL = {
-    "luci-app-passwall": ("luci-app-passwall", "usr/lib/lua/luci/controller/passwall.lua"),
+    PASSWALL_MAIN: (PASSWALL_MAIN, "usr/lib/lua/luci/controller/passwall.lua"),
+    PASSWALL_ZH: (PASSWALL_MAIN, "usr/lib/lua/luci/i18n/passwall.zh-cn.lmo"),
     "dns2socks": ("dns2socks", "usr/bin/dns2socks"),
     "ipt2socks": ("ipt2socks", "usr/bin/ipt2socks"),
     "shadowsocks-rust-sslocal": ("shadowsocks-rust", "usr/bin/sslocal"),
@@ -254,7 +262,7 @@ def check_passwall(arch, local, archive, selected):
     name = local["name"]
     recipe, entry = PASSWALL[name]
     meta = archive["info"]
-    ui = name == "luci-app-passwall"
+    ui = name in PASSWALL_UI
     require(meta["name"] == name and meta["arch"] == local["arch"] == ("noarch" if ui else arch),
             "Wrong PassWall package or architecture: " + name)
     for record in (local, meta):
@@ -274,6 +282,8 @@ def check_passwall(arch, local, archive, selected):
     require(all(relation(local, k) == relation(meta, k) for k in RELATIONS), "Changed PassWall ABI: " + name)
     changed = set(local.get("depends", ())) ^ set(meta.get("depends", ()))
     require(changed <= selected, "Changed PassWall dependencies outside the image: " + name)
+    if name == PASSWALL_ZH:
+        require(PASSWALL_MAIN in meta.get("depends", ()), "Missing PassWall translation dependency")
     if ui:
         require(any(d.get("name", "") + "/" + f["name"] == entry and not f.get("target")
                     for d in archive["paths"] for f in d.get("files", ())), "Missing PassWall LuCI entry")
@@ -313,6 +323,68 @@ def write_passwall_feeds(root):
     feeds.chmod(0o644)
 
 
+def passwall_luci_release(root, folder, names):
+    """Resolve the LuCI APKs together from one immutable release response."""
+    release = stable_release((root / ".config").read_text())
+    if tuple(map(int, release.split(".")[:2])) < (25, 12):
+        return None
+    github = core_releases.github
+    try:
+        latest = github.get_json(PASSWALL_REPO, "releases/latest")
+    except HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+    except github.NetworkError as error:
+        raise DownloadError(str(error)) from error
+    tag = latest.get("tag_name")
+    if (latest.get("draft") is not False or latest.get("prerelease") is not False
+            or not latest.get("published_at") or not github.match(r"\d+\.\d+\.\d+-\d+", tag)):
+        return None
+    versions = {PASSWALL_MAIN: tag.replace("-", "-r"), PASSWALL_ZH: tag.split("-")[0]}
+    result = {}
+    for name in sorted(names):
+        meta = {"name": name, "version": versions[name], "arch": "noarch"}
+        path = folder / filename(meta)
+        asset_name = "25.12+_" + path.name
+        assets = [a for a in latest["assets"] if a["name"] == asset_name and a["state"] == "uploaded"]
+        if not assets:
+            return None
+        require(len(assets) == 1, "Ambiguous PassWall release APK")
+        asset = assets[0]
+        url = github.public_url(PASSWALL_REPO, tag, quote(asset_name))
+        require(asset["browser_download_url"] == url and github.positive(asset["size"])
+                and github.match("sha256:" + github.DIGEST, asset.get("digest")), "Invalid PassWall release asset")
+        meta["file-size"] = asset["size"]
+        result[name] = Package(meta, path, "third-party", url, "PassWall GitHub release SHA256", asset["digest"][7:])
+    return result
+
+
+def passwall_sources(root, apk, folder, names, entries, base):
+    signed = {}
+    for row in entries:
+        name = row["name"]
+        if name not in names:
+            continue
+        require(name not in signed, "Ambiguous PassWall package: " + name)
+        path = folder / filename(row)
+        require(HEX.fullmatch(row["hashes"]) and row["file-size"] > 0, "Invalid PassWall index: " + name)
+        signed[name] = Package(row, path, "third-party", base + "/" + quote(path.name),
+                               "signed PassWall release index", identity=row["hashes"])
+    if names & PASSWALL_UI:
+        require(PASSWALL_MAIN in names, "PassWall translation requires the main package")
+        latest = passwall_luci_release(root, folder, names)
+        if latest and (PASSWALL_MAIN not in signed or not older(
+                apk, latest[PASSWALL_MAIN].meta["version"], signed[PASSWALL_MAIN].meta["version"])):
+            return latest
+    require(names == signed.keys(), "Missing PassWall package: " + ", ".join(sorted(names - signed.keys())))
+    if PASSWALL_ZH in names:
+        version = signed[PASSWALL_MAIN].meta["version"]
+        require(re.fullmatch(re.escape(signed[PASSWALL_ZH].meta["version"]) + r"-r[0-9]+", version),
+                "PassWall signed translation and main package versions differ")
+    return signed
+
+
 def passwall_candidates(root, apk, work, local, catalog, selected):
     wanted = PASSWALL.keys() & selected
     if not wanted:
@@ -328,7 +400,7 @@ def passwall_candidates(root, apk, work, local, catalog, selected):
     (keys / key.name).write_bytes(key.read_bytes())
     result = {}
     for feed in ("luci", "packages"):
-        names = {n for n in wanted if (n == "luci-app-passwall") == (feed == "luci")}
+        names = wanted & PASSWALL_UI if feed == "luci" else wanted - PASSWALL_UI
         if not names:
             continue
         index_url = urls["passwall_" + feed]
@@ -338,27 +410,33 @@ def passwall_candidates(root, apk, work, local, catalog, selected):
         index = folder / "packages.adb"
         download(index_url, index, verify=[apk, "--keys-dir", keys, "verify"])
         entries = json.loads(run([apk, "adbdump", "--format", "json", index]))["packages"]
+        candidates = passwall_sources(root, apk, folder, names, entries, base)
         for name in sorted(names):
-            matches = [row for row in entries if row["name"] == name]
-            require(len(matches) == 1, "Missing or ambiguous PassWall package: " + name)
-            row = matches[0]
-            path = folder / filename(row)
-            require(HEX.fullmatch(row["hashes"]) and row["file-size"] > 0, "Invalid PassWall index: " + name)
+            candidate = candidates[name]
+            expected = candidate.meta
             official = catalog.get((f"packages/{arch}", feed, name))
-            if any(p and older(apk, row["version"], p.meta["version"]) for p in (local[name], official)):
-                print(f"::warning::Skipping older PassWall release {path.name}")
+            # LuCI dates translations by feed commit. Only the main package
+            # version is comparable to the PassWall release version.
+            if name != PASSWALL_ZH and any(p and older(apk, expected["version"], p.meta["version"])
+                                           for p in (local[name], official)):
+                require(PASSWALL_ZH not in names, "Refusing to downgrade the PassWall main/translation pair")
+                print(f"::warning::Skipping older PassWall release {candidate.path.name}")
                 continue
-            url = base + "/" + quote(path.name)
-            # The project signs the index. Check unsigned archive payloads here and bind
-            # their mkndx identities to the signed hashes in apply() before installation.
-            download(url, path, size=row["file-size"], verify=[apk, "--allow-untrusted", "verify"])
-            archive = json.loads(run([apk, "adbdump", "--format", "json", path]))
+            # GitHub binds the archive bytes. Only the signed feed binds an mkndx
+            # identity, checked in apply() before installation.
+            download(candidate.source, candidate.path, candidate.sha256 or None, size=expected["file-size"],
+                     verify=[apk, "--allow-untrusted", "verify"])
+            archive = json.loads(run([apk, "adbdump", "--format", "json", candidate.path]))
             meta = archive["info"]
-            require(all(meta[k] == row[k] for k in ("name", "version", "arch", "origin")),
-                    "PassWall archive disagrees with its index: " + name)
+            require(all(meta[k] == expected[k] for k in ("name", "version", "arch"))
+                    and (not candidate.identity or meta["origin"] == expected["origin"]),
+                    "PassWall archive disagrees with its release: " + name)
             check_passwall(arch, local[name].meta, archive, selected)
-            result[name] = Package(meta, path, "third-party", url, "signed PassWall release index",
-                                   digest(path), row["hashes"])
+            if name in PASSWALL_UI:
+                print(f"Verified {candidate.path.name} from {candidate.source}")
+            candidate.meta = meta
+            candidate.sha256 = candidate.sha256 or digest(candidate.path)
+            result[name] = candidate
     return result
 
 
@@ -641,6 +719,15 @@ def prefer(root):
             if name == ucode_uloop.MODULE and ucode_uloop.backported(root):
                 pkg.reason = ucode_uloop.REASON
                 return None
+            if name in argon_theme.PACKAGES and argon_theme.backported(root):
+                require(name != "luci-theme-argon" or pkg.meta["version"] == argon_theme.VERSION,
+                        "Unexpected Argon APK version")
+                pkg.source, pkg.reason = argon_theme.SOURCE, argon_theme.REASON
+                return None
+            if name == msd_lite.PACKAGE and msd_lite.backported(root):
+                require(pkg.meta["version"] == msd_lite.VERSION, "Unexpected msd_lite APK version")
+                pkg.source, pkg.reason = msd_lite.SOURCE, msd_lite.REASON
+                return None
             if name in passwall:
                 return passwall[name]
             if protected(pkg.meta):
@@ -679,7 +766,7 @@ def prefer(root):
                 if pkg.kind == "official" and candidate.sha256 == pkg.sha256:
                     require(candidate.identity == pkg.identity, "Stable index changed for " + name)
                     return None
-                if (name in PASSWALL or name == "xray-core") and name in selected and older(
+                if (name in PASSWALL or name in {"xray-core", msd_lite.PACKAGE, "luci-theme-argon"}) and name in selected and older(
                         apk, candidate.meta["version"], pkg.meta["version"]):
                     pkg.reason = "local package is newer than both stable releases"
                     return None

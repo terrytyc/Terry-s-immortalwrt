@@ -61,6 +61,20 @@ def payload_identities(root, archives):
     return identities
 
 
+def verify_passwall(packages):
+    main, zh = "luci-app-passwall", "luci-i18n-passwall-zh-cn"
+    pair = {p["name"]: p for p in packages if p["name"] in (main, zh)}
+    if not pair:
+        return
+    require(len(pair) == 2 and all(p["kind"] == "third-party" and p["arch"] == "noarch" for p in pair.values()),
+            "Incomplete PassWall release pair")
+    version = pair[zh]["version"]
+    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+            and re.fullmatch(re.escape(version) + r"-r[0-9]+", pair[main]["version"])
+            and pair[main]["source"].rsplit("/", 1)[0] == pair[zh]["source"].rsplit("/", 1)[0],
+            "PassWall translation and main package must come from the same release")
+
+
 def collect(root, manifest, database):
     receipt = json.loads((root / ".terry-apk-origins.json").read_bytes())
     require(receipt.get("schema") == 1, "Unexpected APK origins schema.")
@@ -103,6 +117,7 @@ def collect(root, manifest, database):
         packages.append({k: v for k, v in row.items() if k != "path"})
     require(packages, "Empty firmware manifest.")
     require(seen == installed.keys(), "Image package manifest and installed APK database list different packages.")
+    verify_passwall(packages)
     if seen & core_releases.MANAGER:
         manager = [p for p in packages if p["name"] in core_releases.MANAGER]
         gh = core_releases.github
