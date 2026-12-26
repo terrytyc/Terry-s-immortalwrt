@@ -85,6 +85,18 @@ class Reports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report.packages(dict(schema=1, packages=bad))
 
+    def test_geo_versions_in_component_changes(self):
+        (self.tmp / "source-versions.txt").write_text(
+            "geoip.dat https://example.org/geoip.dat 202612240016 sha256=" + "a"*64 + "\n"
+            "geosite.dat https://example.org/geosite.dat 202612252203 sha256=" + "b"*64 + "\n")
+        self.cli(self.tmp)
+        baseline = json.loads(self.baseline.read_bytes())
+        self.assertEqual(baseline["sources"], {"GeoIP": "202612240016", "GeoSite": "202612252203"})
+        baseline["sources"]["GeoSite"] = "202612242203"
+        self.baseline.write_text(json.dumps(baseline))
+        self.cli(self.tmp, "--previous", self.baseline)
+        self.assertIn("GeoSite 202612242203 → 202612252203", self.notes.read_text())
+
     def test_checkpoints_and_independent_fixes(self):
         for exact, partial, expected in (("true", "", "完整命中"), ("", "true", "部分命中"),
                                          ("false", "", "未通过"), ("", "false", "未通过"), ("", "", "未找到")):

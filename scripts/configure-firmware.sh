@@ -152,6 +152,7 @@ while IFS= read -r setting; do
 done < "$seed"
 
 python3 "$project/scripts/prefer-stable-apks.py" --write-passwall-feeds "$PWD"
+python3 "$project/scripts/passwall_pair.py" --install package/system/apk files/etc/apk/repositories.d/passwall.list
 
 if grep -Eq '^CONFIG_PACKAGE_(luci-app-lanspeed|lanspeedd|lanspeedd-bpf|luci-theme-kucat)=[ym]$' .config; then
     printf 'An excluded package was selected by a dependency.\n' >&2

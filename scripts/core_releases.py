@@ -101,7 +101,7 @@ def fetch(info, prefix=""):
         data = response.read(size + 1)
         if len(data) < size and response.headers.get("Content-Length") == str(size):
             raise IncompleteRead(b"", size - len(data))
-    require(len(data) == size and sha(data) == info[prefix + "sha256"], "Core asset size or SHA256 mismatch")
+    require(len(data) == size and sha(data) == info[prefix + "sha256"], "Release asset size or SHA256 mismatch")
     return data
 
 

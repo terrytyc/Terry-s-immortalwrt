@@ -28,6 +28,12 @@ runs:
           exit "$status"
         }
 
+    - name: Fetch and verify fresh PassWall GeoIP and GeoSite data
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python3 scripts/passwall_geodata.py "$RUNNER_TEMP/passwall-geo"
+
     - name: Add the PPPoE provisioning file
       env:
         PPPOE_EXPECTED_FILE: ${{ github.event.inputs.pppoe_username != '' && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
@@ -50,6 +56,11 @@ runs:
         python3 scripts/prefer-stable-apks.py --pin-projects "$SOURCE_DIR"
         roots=("$SOURCE_DIR"/build_dir/target-*/root-x86)
         [[ ${#roots[@]} -eq 1 && -d "${roots[0]}" ]]
+        # The current release data belongs to the image, outside APK checkpoints.
+        geo_dir="${roots[0]}/usr/share/v2ray"
+        [[ ! -L "$geo_dir" && "$(realpath -m "$geo_dir")" == "$(realpath "${roots[0]}")/usr/share/v2ray" ]]
+        install -d -m 0755 "$geo_dir"
+        install -m 0644 -t "$geo_dir" "$RUNNER_TEMP/passwall-geo"/{geoip,geosite}.dat
         python3 scripts/component-report.py --snapshot "${roots[0]}"
         python3 scripts/patch-oaf.py --install-hook "${roots[0]}"
         node tests/test_oaf_rates.js "${roots[0]}"
@@ -89,21 +100,22 @@ runs:
         image=${images[0]}
         python3 "$GITHUB_WORKSPACE/scripts/normalize-image-gpt.py" "$image"
         release=$(sed -n 's/^CONFIG_VERSION_NUMBER="\([0-9.]*\)"$/\1/p' "$SOURCE_DIR/.config")
-        bash "$GITHUB_WORKSPACE/scripts/verify-firmware.sh" "$image" "${manifests[0]}" "$release" "$RUNNER_TEMP/intel-ucode"
+        bash "$GITHUB_WORKSPACE/scripts/verify-firmware.sh" "$image" "${manifests[0]}" "$release" \
+          "$RUNNER_TEMP/intel-ucode" "$RUNNER_TEMP/passwall-geo"
         artifact="$RUNNER_TEMP/firmware-artifact"
         build_date=$(TZ=Asia/Shanghai date +%F)
         bash "$GITHUB_WORKSPACE/scripts/collect-firmware.sh" "$image" "${manifests[0]}" \
           "$SOURCE_DIR/.terry-source-versions" "$artifact" "$build_date"
-        cat "$RUNNER_TEMP/intel-ucode/version.txt" >> "$artifact/source-versions.txt"
+        cat "$RUNNER_TEMP"/{intel-ucode,passwall-geo}/version.txt >> "$artifact/source-versions.txt"
         cp "$RUNNER_TEMP/intel-ucode"/intel-ucode.{license,tsv} "$artifact/"
         python3 "$GITHUB_WORKSPACE/scripts/verify-apk-origins.py" \
           "$SOURCE_DIR" "${manifests[0]}" "$RUNNER_TEMP/terry-apk-installed" "$artifact/apk-origins.json"
         {
           printf '### Firmware verified\n\n```text\n'
           cat "$artifact/SHA256SUMS"
-          cat "$RUNNER_TEMP/intel-ucode/version.txt"
+          cat "$RUNNER_TEMP"/{intel-ucode,passwall-geo}/version.txt
           printf '\nSelected package versions:\n'
-          awk '$1 ~ /^(apk-openssl|dnsmasq-full|luci-app-adguardhome-manager|luci-i18n-adguardhome-manager-zh-cn|luci-app-passwall|luci-app-oaf|luci-app-pushbot|pushbot-bark-crypto|sing-box|xray-core|kmod-wireguard|wireguard-tools|luci-proto-wireguard)$/ ||
+          awk '$1 ~ /^(apk-openssl|apk-mbedtls|dnsmasq-full|luci-app-adguardhome-manager|luci-i18n-adguardhome-manager-zh-cn|luci-app-passwall|luci-i18n-passwall-zh-cn|luci-app-oaf|luci-app-pushbot|pushbot-bark-crypto|sing-box|xray-core|kmod-wireguard|wireguard-tools|luci-proto-wireguard)$/ ||
                $1 ~ /^(ethtool-full|ss|tcpdump|drill|htop|fstrim|shadowsocks-rust-sslocal)$/ ||
                $1 ~ /^(i915-firmware-(guc|huc)|kmod-(i2c-i801|itco-wdt|tcp-bbr|sched|sched-cake|ifb))$/ { print }' "${manifests[0]}"
           printf '```\n'

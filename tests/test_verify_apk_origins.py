@@ -44,6 +44,12 @@ class VerifyApkOrigins(unittest.TestCase):
     def test_complete_provenance_includes_both_digests(self):
         self.assertEqual(self.collect(), [{k: v for k, v in self.row.items() if k != "path"}])
 
+    def test_apk_manager_must_retain_target_upgrade_policy(self):
+        for name in ("apk-openssl", "apk-mbedtls"):
+            self.manifest.write_text(name + " - 1.2.5-r5\n")
+            with self.assertRaisesRegex(ValueError, "source-built APK manager"):
+                self.collect([dict(self.row, name=name)])
+
     def test_passwall_image_requires_a_matching_release_pair(self):
         base = "https://github.com/Openwrt-Passwall/openwrt-passwall/releases/download/26.12.26-1/"
         main = dict(name="luci-app-passwall", version="26.12.26-r1", kind="third-party", arch="noarch",

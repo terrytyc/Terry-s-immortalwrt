@@ -19,6 +19,7 @@ import argon_theme
 import core_releases
 import luci_cohort
 import msd_lite
+import passwall_pair
 import standalone_apks
 import ucode_uloop
 
@@ -189,7 +190,8 @@ def local_packages(root, apk, third):
 
 def protected(meta):
     name = meta["name"]
-    return (name in PROTECTED or name.startswith(("kmod-", "default-settings"))
+    return (name in PROTECTED or name in {"apk-openssl", "apk-mbedtls"}
+            or name.startswith(("kmod-", "default-settings"))
             or meta["origin"].endswith(("/toolchain", "/default-settings", "/base-files")))
 
 
@@ -610,7 +612,7 @@ def pin_projects(root):
     selected = [p for p in receipt["packages"] if THIRD.get(p["name"]) in {"oaf", "adguardhome"}]
     rows = {p["name"]: p for p in selected}
     require(len(rows) == len(selected), "Duplicate project APK provider")
-    content = patches.read_text(world)
+    content = passwall_pair.pin_world(patches.read_text(world), receipt["packages"])
     for name, project in THIRD.items():
         if project == "adguardhome":
             require(rows.get(name, {}).get("kind") == "third-party", "Missing signed AdGuard Home Manager APK")
@@ -799,7 +801,7 @@ def main(argv=None):
     mode.add_argument("--write-passwall-feeds", dest="action", action="store_const", const=write_passwall_feeds,
                       help="Write stable PassWall and PassWall 2 update feeds into the firmware overlay")
     mode.add_argument("--pin-projects", dest="action", action="store_const", const=pin_projects,
-                      help="Pin OAF versions and keep the AdGuard Home Manager packages unpinned")
+                      help="Pin OAF and paired PassWall versions and keep AdGuard Home Manager unpinned")
     mode.add_argument("--compile", dest="action", action="store_const", const=compile_packages,
                       help="Check standalone APKs and compile the remaining packages")
     parser.set_defaults(action=prefer)

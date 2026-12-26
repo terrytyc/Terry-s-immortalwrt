@@ -13,6 +13,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import luci_cohort
 import core_releases
+from passwall_pair import verify_passwall
 
 
 def require(condition, message):
@@ -61,20 +62,6 @@ def payload_identities(root, archives):
     return identities
 
 
-def verify_passwall(packages):
-    main, zh = "luci-app-passwall", "luci-i18n-passwall-zh-cn"
-    pair = {p["name"]: p for p in packages if p["name"] in (main, zh)}
-    if not pair:
-        return
-    require(len(pair) == 2 and all(p["kind"] == "third-party" and p["arch"] == "noarch" for p in pair.values()),
-            "Incomplete PassWall release pair")
-    version = pair[zh]["version"]
-    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
-            and re.fullmatch(re.escape(version) + r"-r[0-9]+", pair[main]["version"])
-            and pair[main]["source"].rsplit("/", 1)[0] == pair[zh]["source"].rsplit("/", 1)[0],
-            "PassWall translation and main package must come from the same release")
-
-
 def collect(root, manifest, database):
     receipt = json.loads((root / ".terry-apk-origins.json").read_bytes())
     require(receipt.get("schema") == 1, "Unexpected APK origins schema.")
@@ -99,6 +86,8 @@ def collect(root, manifest, database):
         seen.add(name)
         row = by_identity.get((name, version))
         require(row, f"No matching APK provenance for installed {name} {version}.")
+        if name in {"apk-openssl", "apk-mbedtls"}:
+            require(row["kind"] == "source", "PassWall pair protection requires the source-built APK manager")
         record = installed.get(name)
         require(record and record["V"] == version and record["A"] == row["arch"],
                 f"Installed package version or architecture disagrees with the manifest or receipt for {name}.")

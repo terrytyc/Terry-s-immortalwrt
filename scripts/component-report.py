@@ -123,6 +123,8 @@ def sources(path):
                 result["ImmortalWrt"] = m[1]
             elif m := re.match(r"intel-ucode \S+ (microcode-[0-9]+) ", line):
                 result["Intel microcode"] = m[1]
+            elif m := re.fullmatch(r"(geoip|geosite)\.dat \S+ ([0-9]{12}) sha256=[a-f0-9]{64}", line):
+                result[{"geoip": "GeoIP", "geosite": "GeoSite"}[m[1]]] = m[2]
     return result
 
 

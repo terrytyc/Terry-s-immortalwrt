@@ -6,6 +6,7 @@ image=${1:?Expected compressed UEFI firmware}
 manifest=${2:?Expected APK manifest}
 release=${3:?Expected stable release number}
 microcode=${4:?Expected the prepared Intel microcode directory}
+geodata=${5:?Expected the verified PassWall Geo data directory}
 [[ $release =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 umask 077
 work=$(mktemp -d)
@@ -78,9 +79,21 @@ for file in /usr/bin/AdGuardHome /usr/libexec/agh-manager/AdGuardHome /etc/luci-
     }
 done
 mkdir -p "$work/usr/bin"
+sudo debugfs -R "dump -p /usr/bin/apk $work/usr/bin/apk" "$loop"
+test -x "$work/usr/bin/apk"
+# A stock package manager would leave the two world constraints frozen.
+index=$(head -n 1 "${SOURCE_DIR:?}/files/etc/apk/repositories.d/passwall.list")
+[[ -n $index ]] && LC_ALL=C grep -aFq -- "$index" "$work/usr/bin/apk" || {
+    echo "Missing PassWall paired upgrade support in target apk" >&2
+    exit 1
+}
 sudo debugfs -R "dump -p /usr/bin/xray $work/usr/bin/xray" "$loop"
 test -x "$work/usr/bin/xray"
 python3 "$project/scripts/core_releases.py" verify "${SOURCE_DIR:?}" "$work"
+for name in geoip.dat geosite.dat; do
+    test -s "$geodata/$name"
+    sudo debugfs -R "cat /usr/share/v2ray/$name" "$loop" | cmp - "$geodata/$name"
+done
 # Check the delivered files even when compiled packages came from a checkpoint.
 for file in etc/apk/keys/terrytyc-adguardhome.pem etc/apk/keys/openwrt-passwall-build.pem \
     etc/apk/repositories.d/passwall.list; do

@@ -33,6 +33,20 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             busybox bsdextrautils lua5.1 libarchive-tools openssl python3-cryptography zstd
+      - name: Prepare pinned apk-tools source for the isolated upgrade tests
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev zlib1g-dev wget
+          # ImmortalWrt v25.12.2, package/system/apk/Makefile PKG_MIRROR_HASH
+          curl -fsSL --proto '=https' --retry 3 --max-time 45 \
+            https://sources.openwrt.org/apk-3.0.5.tar.zst -o apk.tar.zst
+          echo 'bdb70571302d4baeafd4558522a49ce4c834c2acb51b954a19a3eea7f20b01b7  apk.tar.zst' | sha256sum -c -
+          mkdir apk-source
+          bsdtar -xf apk.tar.zst --strip-components 1 -C apk-source
+          test -f apk-source/src/commit.c
+          echo "TERRY_TEST_APK_SOURCE=$RUNNER_TEMP/apk-source" >> "$GITHUB_ENV"
       - name: Check repairs and first-boot behavior in isolated fixtures
         env:
           PYTHON: /usr/bin/python3

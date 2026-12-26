@@ -57,7 +57,20 @@ PushBot 随固件预装 [pushbot-bark-crypto](https://github.com/zzsj0928/pushbo
 
 OpenAppFilter 随固件更新。组装镜像时，流程将 [destan19/OpenAppFilter](https://github.com/destan19/OpenAppFilter) 的 `appfilter`、`kmod-oaf`、`luci-app-oaf` 和中文翻译包按本次实际版本锁入 `/etc/apk/world`，避免日常 `apk upgrade` 用官方源中按日期编号的旧版覆盖。首次启动测试会逐一核对版本锁。
 
-预编译验收和正式组装时都会重新查询 [PassWall 最新正式版](https://github.com/Openwrt-Passwall/openwrt-passwall/releases/latest)，即使复用编译缓存也会重新选包。25.12 及以上版本优先使用同一正式版的 `luci-app-passwall` 和 `luci-i18n-passwall-zh-cn`，逐一核对下载地址、大小和 GitHub 提供的 SHA-256。GitHub 缺少配套 APK 或[签名稳定源](https://sourceforge.net/projects/openwrt-passwall-build/files/releases/)版本更新时，改用签名源中配套的两个包。以主包版本防止降级，成品验收会核对两个包的来源和版本。固件内的日常升级规则保持不变。手动运行 `apk upgrade` 时，ImmortalWrt 按日期编号的中文包可能覆盖同版翻译，建议先用 `apk upgrade --simulate` 检查。
+预编译验收和正式组装时都会重新查询 [PassWall 最新正式版](https://github.com/Openwrt-Passwall/openwrt-passwall/releases/latest)，即使复用编译缓存也会重新选包。25.12 及以上版本优先使用同一正式版的 `luci-app-passwall` 和 `luci-i18n-passwall-zh-cn`，逐一核对下载地址、大小和 GitHub 提供的 SHA-256。GitHub 缺少配套 APK 或[签名稳定源](https://sourceforge.net/projects/openwrt-passwall-build/files/releases/)版本更新时，改用签名源中配套的两个包。以主包版本防止降级，成品验收会核对两个包的来源和版本。
+
+**刷机后的 PassWall 更新**。LuCI 软件包页面和 `apk upgrade` 共用固件内的 APK 升级计划，可用 `apk --simulate upgrade` 预览。固件在 `/etc/apk/world` 记录两包的已装版本，防止 ImmortalWrt 日期编号的中文包单独覆盖翻译。只要预置的 PassWall 签名源提供更新的主包及配套中文包（例如 `26.12.27-r1` 和 `26.12.27`），且依赖可满足，升级任一包就会同步更新两包及版本记录。签名源可能晚于 GitHub。缺包、版本不配套、依赖冲突或指定忽略其中一包时，保留当前组合，其他软件包照常升级。
+
+默认缓存模式下会先下载并验证两包，下载失败就中止该次安装。APK 在解包或运行安装脚本时出错仍需手动处理。手动指定版本或安装本地文件沿用 APK 自身规则。软件包管理器本身可以正常更新，若被上游原版替换，现有版本约束仍有效，自动配对功能需随本项目固件恢复。
+
+每次正式组装都从 PassWall「规则管理」中的两个来源获取最新正式版，原样预置到 `/usr/share/v2ray/`，刷机后即可使用。定时预编译跳过这一步，复用软件包检查点时也会获取新数据。PassWall 的更新开关保持原设置。
+
+| PassWall 选项 | 发布项目 | 文件 |
+| --- | --- | --- |
+| Loyalsoldier/geoip | [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip/releases/latest) | `geoip.dat` |
+| Loyalsoldier/geosite | [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest) | `geosite.dat` |
+
+构建时分别固定发布标签，核对下载地址、大小、GitHub SHA-256 和上游 `.sha256sum`，并从成品 ext4 分区读回比对。双网口虚拟机还会用固件内的 Xray 离线加载 `geoip:cn` 和 `geosite:cn`。任一文件缺失或校验失败都会停止发布。下载地址、标签和摘要见 `source-versions.txt`。
 
 `sing-box`、`v2ray-plugin`、`shadowsocks-rust-sslocal`、`simple-obfs-client`、`ipt2socks` 和 `dns2socks` 继续按固件主次版本和 x86_64 架构从 PassWall 签名稳定源选包，保留较新的现有候选。下载重试耗尽，或签名索引、摘要、包内容、接口和依赖校验失败时停止。
 
@@ -195,6 +208,8 @@ cat /sys/devices/system/cpu/cpu*/microcode/version | sort | uniq -c
 更新 `main` 上的脚本、配置、固件文件、工作流或测试后，GitHub 会运行[固件修复脚本自检](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/check-fixes.yml)。也可以手动运行，不需要填写拨号信息，不会编译或发布固件。正式编译前会执行同一套检查。
 
 在 Ubuntu 上准备好 Bash、Python 3.12、Python cryptography、BusyBox、Lua 5.1、Node.js、Git、jq、OpenSSL、zstd 和 bsdtar 后，运行 `bash scripts/test-firmware-fixes.sh` 即可离线复测。自检覆盖首次启动、LuCI 修复、流量统计、检查点、来源校验、发布和清理。缺少 apk-tools v3 时，对应的实包测试会跳过。组装阶段另用编译树中的 `apk` 验证安装求解，再验收实际安装的 LuCI 页面和 UEFI 虚拟机。
+
+推送和 PR 自检还会按 ImmortalWrt 记录的 SHA-256 校验 apk-tools 3.0.5 源码，临时编译测试用的 APK 管理器，在本机临时软件源上验证配套升级、依赖冲突和下载失败。离线复测时可将 `TERRY_TEST_APK_SOURCE` 指向已解压的干净源码目录，需安装 GCC、Make、pkg-config、wget 以及 OpenSSL 和 zlib 开发包。
 
 ## 编译固件
 

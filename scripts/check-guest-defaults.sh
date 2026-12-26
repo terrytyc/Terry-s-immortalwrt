@@ -14,6 +14,19 @@ check() {
     failed=1
 }
 eq() { [ "$(uci -q get "$1")" = "$2" ]; }
+passwall_geodata() {
+    local dir
+    dir=$(uci -q get 'passwall.@global_rules[0].v2ray_location_asset') || return 1
+    [ "${dir%/}" = /usr/share/v2ray ] && [ -s "$dir/geoip.dat" ] && [ -s "$dir/geosite.dat" ] || return 1
+    # Parse real rules offline once. -test opens no listeners.
+    [ "$ports" = 2 ] || return 0
+    XRAY_LOCATION_ASSET="$dir" timeout 60 /usr/bin/xray run -test -format json -c stdin: <<'JSON'
+{"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[
+  {"type":"field","ip":["geoip:cn"],"outboundTag":"direct"},
+  {"type":"field","domain":["geosite:cn"],"outboundTag":"direct"}
+]}}
+JSON
+}
 pushbot_bark_crypto() {
     # Offline probe: a two-byte payload plus a 16-byte GCM tag encodes to 24 characters.
     local reply iv ciphertext
@@ -174,8 +187,9 @@ adguardhome_manager() {
         END { if (count != 2) exit 1 }
     ' /etc/apk/world
 }
-oaf_pins() {
+project_pins() {
     awk '
+        BEGIN { main = "luci-app-passwall"; zh = "luci-i18n-passwall-zh-cn" }
         NR == FNR {
             if (/^P:/) pkg = substr($0, 3)
             if (/^V:/) version[pkg] = substr($0, 3)
@@ -184,12 +198,17 @@ oaf_pins() {
         {
             pkg = $0
             sub(/[@=<>~].*$/, "", pkg)
-            if (pkg !~ /^(appfilter|kmod-oaf|luci-app-oaf|luci-i18n-oaf-zh-cn)$/) next
-            sub(/@[A-Za-z0-9_.+-]+/, "")
+            if (pkg ~ /^(appfilter|kmod-oaf|luci-app-oaf|luci-i18n-oaf-zh-cn)$/)
+                sub(/@[A-Za-z0-9_.+-]+/, "")
+            else if (pkg != main && pkg != zh) next
             if (++seen[pkg] != 1 || !version[pkg] || $0 != pkg "=" version[pkg]) exit 1
             count++
         }
-        END { if (count != 4) exit 1 }
+        END {
+            base = version[main]
+            if (count != 6 || !sub(/-r[0-9]+$/, "", base) ||
+                base !~ /^[0-9]+[.][0-9]+[.][0-9]+$/ || base != version[zh]) exit 1
+        }
     ' /lib/apk/db/installed /etc/apk/world
 }
 nlbwmon_ready() {
@@ -524,8 +543,9 @@ check service-startup wait_for_services
 check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
 check stable-apk-feeds stable_feeds
+check passwall-geodata passwall_geodata
 check adguardhome-manager adguardhome_manager
-check oaf-version-locks oaf_pins
+check project-version-locks project_pins
 check luci-apk-repairs luci_repairs
 check pushbot-bark-crypto pushbot_bark_crypto
 if [ "$ports" = 2 ]; then

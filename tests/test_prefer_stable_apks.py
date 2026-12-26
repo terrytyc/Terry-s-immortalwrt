@@ -346,10 +346,15 @@ class Policy(unittest.TestCase):
                      "source": "https://github.com/destan19/OpenAppFilter/tree/abc"} for name, version in versions.items()]
             rows[2].update(kind="third-party", source="https://github.com/destan19/OpenAppFilter/releases/download/v7.1.4/luci.apk")
             rows.extend(dict(name=n, kind="third-party") for n in sorted(stable.core_releases.MANAGER))
+            pair = {stable.PASSWALL_MAIN: "26.12.26-r1", stable.PASSWALL_ZH: "26.12.26"}
+            rows.extend(dict(name=n, version=v, kind="third-party", arch="noarch",
+                             source="https://example.org/passwall_luci/" + n + ".apk") for n, v in pair.items())
+            versions.update(pair)
             receipt = root / ".terry-apk-origins.json"
             receipt.write_text(json.dumps({"packages": rows}))
             other = "libc=1\nluci-app-adguardhome-manager\nluci-i18n-adguardhome-manager-zh-cn\nappfilter-extra\n"
             original = other + "appfilter@oaf=7.0.2-r1\nkmod-oaf\nluci-app-oaf\nluci-i18n-oaf-zh-cn\n"
+            original += "".join(name + "\n" for name in pair)
             world.write_text(original)
             stable.pin_projects(root)
             with patch.object(os, "replace", side_effect=AssertionError("unexpected world rewrite")):
@@ -384,7 +389,8 @@ class Policy(unittest.TestCase):
                 self.assertEqual(world.read_text(), original)
 
     def test_image_kernel_and_designated_sources(self):
-        for name in ("base-files", "kernel", "libc", "kmod-oaf", "kmod-nft-fullcone", "default-settings-chn"):
+        for name in ("base-files", "kernel", "libc", "kmod-oaf", "kmod-nft-fullcone", "default-settings-chn",
+                     "apk-openssl", "apk-mbedtls"):
             self.assertTrue(stable.protected(pkg(name)))
         self.assertNotIn("adguardhome", stable.THIRD)
         self.assertEqual(stable.THIRD["luci-app-adguardhome-manager"], "adguardhome")
