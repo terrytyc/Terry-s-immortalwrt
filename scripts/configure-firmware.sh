@@ -9,11 +9,8 @@ test -f feeds/luci/luci.mk
 # Include the prepare hook and its implementation in the package checkpoint inputs.
 python3 "$project/scripts/ucode_uloop.py" --install package/utils/ucode
 
-# Rust's matching LLVM CI archive can expire. Build the bundled LLVM for x86 instead.
-rust_recipe=feeds/packages/lang/rust/Makefile
-if grep -Fq -- '--set=llvm.download-ci-llvm=true' "$rust_recipe"; then
-    sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false --set=llvm.targets=X86 --set=llvm.link-jobs=1/' "$rust_recipe"
-fi
+# Limit the bundled LLVM build without changing Rust's upstream download policy.
+python3 "$project/scripts/rust_llvm.py" feeds/packages/lang/rust/Makefile
 
 custom_packages="$PWD/package/terry"
 mkdir -p -- "$custom_packages"
