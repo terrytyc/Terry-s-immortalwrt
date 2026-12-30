@@ -208,6 +208,7 @@ class DHCPRead(unittest.TestCase):
 
     def test_sync_only_updates_the_requested_device_file(self):
         item, domain = "etc/config/dhcp", "fixture.example.org"
+        self.enterContext(patch.object(store.delivery_config, "load")).return_value.suffix = "example.org"
         files = {"domain": (domain + "\n").encode(), "authorized_keys": b"fixture",
                  "etc/config/aghmanager": b"unchanged", item: b"old"}
         expected = files | {item: CLEAN}

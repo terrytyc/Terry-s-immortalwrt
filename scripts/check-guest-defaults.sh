@@ -623,6 +623,68 @@ check_wan() {
         check wan-no-credentials sh -c '[ -z "$(uci -q get network.wan.username)" ] && [ -z "$(uci -q get network.wan.password)" ]'
     fi
 }
+# This guest boots only the synthetic two-port disk. Observe the production
+# procd worker without starting it or applying any changes from the test.
+restore_ready() {
+    local i
+    for i in $(seq 1 120); do
+        [ ! -f "$pending/failed" ] || return 1
+        if [ ! -e /etc/uci-defaults/98-terry-restore ] && [ ! -d "$pending" ]; then
+            return 1
+        fi
+        if [ -f "$pending/running" ] &&
+            logread -e terry-restore | grep -Eq 'terry-restore(\[[0-9]+\])?: network$'; then
+            /etc/init.d/terry_restore running
+            return $?
+        fi
+        sleep 2
+    done
+    return 1
+}
+restore_login() {
+    local expected actual
+    expected=$(sed -n 's/^# TERRY_LOGIN //p' "$0")
+    [ "${#expected}" = 64 ] || return 1
+    awk -F: '$1=="root" || $1=="boot_fixture" {
+        if (++seen[$1] != 1 || $3 != "0") exit 1
+    } END { if (!seen["root"] || !seen["boot_fixture"]) exit 1 }' /etc/passwd || return 1
+    actual=$({
+        awk -F: '$1=="root" || $1=="boot_fixture" { seen[$1]++; print $2 }
+            END { if (seen["root"]!=1 || seen["boot_fixture"]!=1) exit 1 }' /etc/shadow &&
+            cat /etc/dropbear/authorized_keys
+    } | sha256sum)
+    [ "${actual%% *}" = "$expected" ] && [ ! -e "$pending/admin" ] &&
+        [ ! -e "$pending/admin_name" ] && [ ! -e "$pending/authorized_keys" ]
+}
+restore_still_offline() {
+    local service
+    [ ! -f "$pending/failed" ] && [ ! -e "$pending/ready" ] && [ -f "$pending/running" ] &&
+        /etc/init.d/terry_restore running && eq aghmanager.config.enabled 0 &&
+        eq acme.fixture.enabled 0 && eq acme.fixture.domains restore.example.invalid || return 1
+    for service in uhttpd passwall; do
+        [ -s "$pending/etc/config/$service" ] && uci -q export "$service" || return 1
+        if uci -q get "$service.deferred_fixture"; then return 1; fi
+    done
+    [ "$(uci -q get 'passwall.@global[0].enabled')" != 1 ] &&
+        ! pidof AdGuardHome xray sing-box sslocal &&
+        ! logread -e terry-restore | grep -Eq 'terry-restore(\[[0-9]+\])?: (acme|adguardhome|passwall|reboot)$'
+}
+if [ "$4" = restore ]; then
+    pending=/etc/terry-restore.pending
+    check restore-profile sh -c '[ "$1" = 2 ] && [ "$2" = 1 ]' sh "$ports" "$3"
+    check restore-configuration restore_ready
+    check restore-login restore_login
+    check restore-slot-consumed test ! -e /etc/terry-restore.bin
+    check restore-early-consumed test ! -e /etc/uci-defaults/98-terry-restore
+    check_wan "$3"
+    check restore-bridge eq network.bridge.ports eth1
+    check restore-lan eq network.lan.ipaddr 192.0.2.254
+    check restore-dhcp eq dhcp.lan.start 113
+    check restore-firewall eq 'firewall.@defaults[0].input' REJECT
+    check restore-waiting-wan restore_still_offline
+    printf '\nTERRY_DONE %s\n' "$failed"
+    exit "$failed"
+fi
 # netifd, the firewall and dnsmasq start asynchronously after UCI defaults have run.
 # dnsmasq can serve DNS before the LAN is ready for DHCP. Wait for its socket too.
 wait_for_services() {

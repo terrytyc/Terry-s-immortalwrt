@@ -28,6 +28,8 @@ class PlanTest(unittest.TestCase):
             runs = [{"status": status}] if workflow in self.active and status == self.state else []
             return {"total_count": len(runs), "workflow_runs": runs}
         self.enterContext(patch.object(plan.storage, "api", side_effect=api))
+        self.tip = self.enterContext(patch.object(plan.storage.resolver, "checkout_revision", return_value="b" * 40))
+        self.compatible = self.enterContext(patch.object(plan.storage.resolver, "compatible_revision", return_value=True))
         self.path = plan.storage.resolver.PREBUILD
         self.history = []
         self.jobs = []
@@ -57,6 +59,24 @@ class PlanTest(unittest.TestCase):
         name = plan.storage.resolver.WORKFLOW_PREFIX[path] + plan.storage.resolver.PRODUCERS[stage][0]
         step = dict(name=label, conclusion="success", completed_at="2026-12-24T16:00:00Z")
         self.jobs[:] = [dict(common, id=45, run_id=44, name=name, steps=[step])]
+
+    def test_history_rewrite_invalidates_both_weekly_markers(self):
+        self.compatible.return_value = False
+        self.assertTrue(plan.plan(plan.DAILY, NOW)[0])
+        self.compatible.assert_called_once_with("a" * 40, "b" * 40)
+        self.add_history(".github/workflows/build-router.yml", "packages", plan.WEEKLY_BOOT)
+        self.assertTrue(plan.reboot_due(NOW))
+        self.assertFalse(any("/jobs" in call.args[0] for call in self.pages.call_args_list))
+        self.tip.side_effect = ValueError("history unavailable")
+        self.assertTrue(plan.reboot_due(NOW))
+        with self.assertRaises(ValueError):
+            plan.plan(plan.DAILY, NOW)
+
+    def test_inventory_and_weekly_jobs_fetch_full_history(self):
+        for name in ("prebuild", "cleanup-storage", "firmware", "toolchain"):
+            with self.subTest(name=name):
+                text = (ROOT / f".github/workflows/{name}.yml").read_text()
+                self.assertIn("fetch-depth: 0", text)
 
     def test_daily_backfills_a_skipped_week_without_counting_plan_only_or_stale_jobs(self):
         self.assertFalse(plan.plan(plan.DAILY, NOW)[0])

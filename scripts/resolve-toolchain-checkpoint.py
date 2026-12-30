@@ -94,6 +94,18 @@ def git_ok(*args):
     return subprocess.run(["git", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
+def checkout_revision():
+    """Do not treat a shallow or mismatched checkout as proof of a history rewrite."""
+    result = subprocess.run(["git", "rev-parse", "--is-shallow-repository", "HEAD"],
+                            capture_output=True, text=True)
+    fields = result.stdout.splitlines()
+    if (result.returncode or len(fields) != 2 or fields[0] != "false"
+            or not re.fullmatch(r"[0-9a-f]{40}", fields[1])
+            or fields[1] != os.environ.get("GITHUB_SHA", fields[1])):
+        raise ValueError("Cannot verify complete Git history for this workflow revision.")
+    return fields[1]
+
+
 @lru_cache(maxsize=None)
 def compatible_revision(prior, current):
     # Before this helper existed compiler artifacts used a single, different fingerprint format.
@@ -273,7 +285,8 @@ def catalog(repo, repo_id, backend):
 
 def trusted_run(run, origin, repo_id):
     prebuild = run.get("path") == PREBUILD
-    return (run.get("id") == origin.run and run.get("run_attempt") == origin.attempt
+    return (isinstance(origin.sha, str) and re.fullmatch(r"[0-9a-f]{40}", origin.sha) is not None
+            and run.get("id") == origin.run and run.get("run_attempt") == origin.attempt
             and run.get("status") == "completed" and run.get("event") == ("schedule" if prebuild else "workflow_dispatch")
             and (not prebuild or run.get("conclusion") == "success")
             and run.get("head_sha") == origin.sha and run.get("head_branch") == "main"

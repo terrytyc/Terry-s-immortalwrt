@@ -435,6 +435,34 @@ class CheckpointTest(unittest.TestCase):
                 h.jobs[2, 1][0]["steps"][0]["conclusion"] = "skipped"
                 self.assertFalse(h.select())
 
+    def test_revision_checks_with_unrelated_roots_and_shallow_checkout(self):
+        resolver.compatible_revision.cache_clear()
+        self.addCleanup(resolver.compatible_revision.cache_clear)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = ["git", "-C", tmp, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"]
+            def run(*args):
+                return subprocess.check_output(git + list(args), text=True).strip()
+            run("init", "-q", "-b", "main")
+            (root / "scripts").mkdir()
+            (root / "scripts/checkpoint-inputs.py").touch()
+            run("add", "scripts")
+            tree = run("write-tree")
+            old = run("commit-tree", tree, "-m", "old")
+            base = run("commit-tree", tree, "-m", "new root")
+            current = run("commit-tree", tree, "-p", base, "-m", "tip")
+            run("update-ref", "refs/heads/main", current)
+            with patch.dict(os.environ, GIT_DIR=str(root / ".git"), GITHUB_SHA=current):
+                self.assertEqual(resolver.checkout_revision(), current)
+                self.assertFalse(resolver.compatible_revision(old, current))
+                self.assertTrue(resolver.compatible_revision(base, current))
+                self.assertTrue(resolver.compatible_revision(current, current))
+                with patch.dict(os.environ, GITHUB_SHA=old), self.assertRaises(ValueError):
+                    resolver.checkout_revision()
+                (root / ".git/shallow").write_text(current + "\n")
+                with self.assertRaises(ValueError):
+                    resolver.checkout_revision()
+
     def test_previous_format_or_non_ancestor_is_rejected(self):
         resolver.compatible_revision.cache_clear()
         self.addCleanup(resolver.compatible_revision.cache_clear)

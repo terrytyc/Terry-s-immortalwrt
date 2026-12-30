@@ -70,6 +70,49 @@ class DeliverySettingsTest(unittest.TestCase):
                 config.load()
             self.assertNotIn("example/settings", str(raised.exception))
 
+    def test_short_and_full_names_use_one_private_suffix(self):
+        os.environ["TERRY_RESTORE_CONFIG"] = self.raw
+        with self.assertRaises(ValueError):
+            router_profile.select("edge")
+        config.load.cache_clear()
+        suffix = self.path.with_name("router-suffix")
+        suffix.write_text("Example.ORG.\n")
+        suffix.chmod(0o600)
+        for label in ("edge", "site-2"):
+            host = label + ".example.org"
+            for router in (label, label.upper(), host, host.upper() + "."):
+                self.assertEqual(config.router_host(router), host)
+                self.assertEqual(router_profile.select(router), label)
+        self.assertIsNone(router_profile.select("site-2.example.org.invalid"))
+        self.assertIsNone(router_profile.select("site-2.otherexample.org"))
+        for bad in ("common", "common.example.org", "example.org", "site.sub.example.org",
+                    "bad-.example.org", "site..example.org", "site.example.org..", "-bad", "x"*33):
+            with self.subTest(host=bad), self.assertRaises((ValueError, router_profile.ProfileError)):
+                router_profile.select(bad)
+        for address in ("192.0.2.7", "2001:db8::7"):
+            with self.assertRaises(router_profile.ProfileError):
+                router_profile.select(address)
+            self.assertEqual(router_profile.select(address, "site-2"), "site-2")
+        with self.assertRaises(router_profile.ProfileError):
+            router_profile.select("site-2", "edge")
+
+    def test_suffix_permissions_format_and_override(self):
+        os.environ["TERRY_RESTORE_CONFIG"] = self.raw
+        path = self.path.with_name("router-suffix")
+        path.write_text("other.example\n")
+        path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            config.load()
+        for bad in ("", ".example.org", "bad..example.org", "localhost", "192.0.2.7",
+                    "x.org\n", "x.org/other", "x.org..", "*.example.org", "x"*64+".org"):
+            os.environ["TERRY_ROUTER_SUFFIX"] = bad
+            with self.assertRaises(ValueError):
+                config.load()
+        os.environ["TERRY_ROUTER_SUFFIX"] = "example.org"
+        self.assertEqual(config.router_host("new"), "new.example.org")
+        self.assertNotIn("TERRY_ROUTER_SUFFIX", gh_environment())
+        self.assertNotIn("TERRY_ROUTER_SUFFIX", router_ssh.CLEAN_ENV)
+
     def test_private_pin_is_checked_independently_before_connecting(self):
         os.environ["TERRY_RESTORE_CONFIG"] = self.raw
         self.assertNotIn("TERRY_RESTORE_CONFIG", gh_environment())

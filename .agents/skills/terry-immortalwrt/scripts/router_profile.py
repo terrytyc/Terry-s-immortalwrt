@@ -45,7 +45,7 @@ def shared(name):
 REQUIRED = DATA | {"domain", "authorized_keys"}
 ITEMS = REQUIRED | {"icons.tar"}
 MAX = 4 * 1024 * 1024 - 4096
-DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+DOMAIN = delivery_config.DOMAIN
 
 
 class ProfileError(Exception):
@@ -79,22 +79,32 @@ class RouterAccess:
         return cls(int(match[1]), match[2].decode("ascii"))
 
 
+def check_label(label):
+    check(isinstance(label, str) and label != "common" and delivery_config.LABEL.fullmatch(label),
+          "配置代号无效。")
+
+
 def select(router, explicit=None):
-    host = router.lower().rstrip(".")
-    default = host and hashlib.sha256(host.encode()).hexdigest() == delivery_config.load().target
-    if default:
-        check(explicit in (None, host.split(".")[0]), "设备与指定的配置不符。")
-        return host.split(".")[0]
+    host = delivery_config.router_host(router)
     if explicit is not None:
-        check(explicit != "common" and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", explicit), "配置代号无效。")
+        check_label(explicit)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        check(DOMAIN.fullmatch(host), "目标域名格式错误。")
     else:
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            pass
-        else:
-            raise ProfileError("临时 IP 交付需指定 --restore-profile 或明确选择 --pppoe-only。")
-    return explicit
+        check(explicit is not None, "临时 IP 需明确指定设备代号或上传模式。")
+        return explicit
+
+    settings = delivery_config.load()
+    label, _, suffix = host.partition(".")
+    check(explicit is None or explicit == label, "设备与指定的配置不符。")
+    if settings.suffix and (host == settings.suffix or host.endswith("." + settings.suffix)):
+        check(suffix == settings.suffix, "设备域名须在私有后缀前恰好有一级子域名。")
+    elif hashlib.sha256(host.encode()).hexdigest() != settings.target:
+        return explicit
+    check_label(label)
+    return label
 
 
 def public_key(key):
@@ -108,54 +118,64 @@ def public_key(key):
 
 
 def uci_lines(data):
-    # A deliberately narrow reader for the single-line packages we modify.
-    for line in data.decode().splitlines(keepends=True):
-        words = shlex.split(line, comments=True)
-        if words:
-            check(len(words) in (2, 3) and words[0] in ("config", "option", "list"))
-        yield line, words
+    # Keep exact source spans for the settings we rewrite. A quoted PassWall
+    # rule can include newlines, comments, semicolons and whole UCI commands.
+    # Only unquoted delimiters end a statement. Never join a missing argument
+    # to the following statement, even if it happens to be a valid word.
+    boundary = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|#[^\n]*|[;\n'"\\]|\Z""", re.S)
+    error = "无法解析 UCI 配置。"
+    try:
+        text = data.decode()
+        start = part = 0
+        fragments, section = [], False
+        for match in boundary.finditer(text):
+            token = match[0]
+            check(token not in ("'", '"', "\\"), error)
+            if token == "\\\n":
+                # Strip only unquoted line continuations, preserving raw data.
+                fragments.append(text[part:match.start()])
+                part = match.end()
+                continue
+            if token not in (";", "\n", "") or match.end() == start:
+                continue
+            fragments.append(text[part:match.start()])
+            words = shlex.split("".join(fragments), comments=True)
+            fragments.clear()
+            if words:
+                if words[0] == "config":
+                    check(len(words) in (2, 3) and re.fullmatch(r"[a-zA-Z0-9_-]+", words[1])
+                          and (len(words) == 2 or re.fullmatch(r"[a-zA-Z0-9_]+", words[2])), error)
+                    section = True
+                else:
+                    check(section and words[0] in ("option", "list") and len(words) == 3
+                          and re.fullmatch(r"[a-zA-Z0-9_]+", words[1]), error)
+            yield text[start:match.end()], words
+            start = part = match.end()
+    except ValueError:
+        raise ProfileError(error) from None
 
 
-def passwall_rows(data):
-    # Quoted rules may span lines and even contain text resembling UCI commands.
-    # Read whole tokens without treating lines inside a rule as new sections.
-    tokens = shlex.split(data.decode(), comments=True)
-    index = 0
-    while index < len(tokens):
-        command = tokens[index]
-        check(command in ("config", "option", "list"), "PassWall 配置格式不兼容。")
-        end = index + 3
-        if command == "config" and (end > len(tokens) or tokens[index+2] in ("config", "option", "list")):
-            end -= 1
-        check(end <= len(tokens))
-        yield tokens[index:end]
-        index = end
-
-
-def config_sections(data, *, passwall=False):
+def config_sections(data):
     # Keep lists separate from scalar options, and reject ambiguous names.
     sections, names, options = [], set(), None
-    try:
-        rows = passwall_rows(data) if passwall else (w for _, w in uci_lines(data) if w)
-        for row in rows:
-            if row[0] == "config":
-                name = row[2] if len(row) == 3 else None
-                if name is not None:
-                    check(name and name not in names, "UCI 配置段名称为空或重复。")
-                    names.add(name)
-                options = {}
-                sections.append((row[1], name, options))
+    for _, row in uci_lines(data):
+        if not row:
+            continue
+        if row[0] == "config":
+            name = row[2] if len(row) == 3 else None
+            if name is not None:
+                check(name not in names, "UCI 配置段名称重复。")
+                names.add(name)
+            options = {}
+            sections.append((row[1], name, options))
+        else:
+            command, name, value = row
+            if command == "list":
+                check(isinstance(options.setdefault(name, []), list))
+                options[name].append(value)
             else:
-                check(options is not None and len(row) == 3)
-                command, name, value = row
-                if command == "list":
-                    check(isinstance(options.setdefault(name, []), list))
-                    options[name].append(value)
-                else:
-                    check(name not in options, "UCI 配置项重复。")
-                    options[name] = value
-    except ValueError:
-        raise ProfileError("无法解析 UCI 配置。") from None
+                check(name not in options, "UCI 配置项重复。")
+                options[name] = value
     return sections
 
 
@@ -214,7 +234,7 @@ def validate_services(files):
         check(isinstance(servers, list) and all(map(conditional_dns, servers)),
               "DHCP 中的默认上游与 ADG 接管模式冲突。")
 
-    sections = config_sections(files["etc/config/passwall"], passwall=True)
+    sections = config_sections(files["etc/config/passwall"])
     global_settings = [opts for kind, _, opts in sections if kind == "global"]
     check(len(global_settings) == 1, "PassWall 全局配置缺失或重复。")
     selected = global_settings[0].get("node")
@@ -272,6 +292,25 @@ def network_template(data):
     bridge = [opts for kind, _, opts in network if kind == "device" and opts.get("name") == "br-lan"]
     check(lan.get("device") == "br-lan" and len(bridge) == 1
           and bridge[0].get("type") == "bridge", "LAN 网桥模板不兼容。")
+    # The installer rebuilds br-lan from all physical eth1+ links. Do not
+    # silently move a guest port into the management LAN. VLAN subinterfaces
+    # such as eth2.50 and per-device attributes such as MTU are independent.
+    for kind, _, options in network:
+        if kind == "interface":
+            fields = ("device", "ifname")
+        elif kind == "device" and options.get("name") != "br-lan":
+            fields = ("ports", "ifname")
+        elif kind == "bridge-vlan" and options.get("device") != "br-lan":
+            fields = ("ports",)
+        else:
+            continue
+        for key in fields:
+            bindings = options.get(key, [])
+            if isinstance(bindings, str):
+                bindings = [bindings]
+            for binding in bindings:
+                check(not any(re.fullmatch(r"eth[1-9][0-9]*(?::[tu*]+)?", port) for port in binding.split()),
+                      "其他接口或网桥占用了首启将加入 br-lan 的物理网口。")
     return template
 
 
@@ -286,6 +325,12 @@ def normalize(path, data):
         if path in EMPTY_CONFIGS and not re.search(rb"(?m)^[ \t]*[^# \t\n]", data):
             return data
         check(re.search(rb"(?m)^[ \t]*config[ \t]+", data), "缺少有效的 UCI 配置段。")
+        # Check every statement, including packages without field-level checks
+        # (e.g. firewall), before an import, a sync or a delivery can proceed.
+        named = {}
+        for _, row in uci_lines(data):
+            if len(row) == 3 and row[0] == "config":
+                check(named.setdefault(row[2], row[1]) == row[1], "同名 UCI 配置段类型冲突。")
     if path == NETWORK:
         return network_template(data)
     if path == "etc/config/dhcp":
@@ -358,17 +403,43 @@ def adg_tls(data):
     return config["tls"]
 
 
+def https_listener(value):
+    # uHTTPd supports a bare port, an IPv4 address:port, or [IPv6]:port.
+    host, sep, port = value.rpartition(":")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        return False
+    if not sep:
+        return True
+    try:
+        if host.startswith("[") and host.endswith("]"):
+            ipaddress.IPv6Address(host[1:-1])
+        else:
+            ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return True
+
+
 def check_tls(files, domain):
     base = "/etc/ssl/acme/" + domain
     cert, key = base + ".fullchain.crt", base + ".key"
     tls = adg_tls(files[YAML])
     check(tls.get("enabled") is True and tls.get("certificate_path") == cert
           and tls.get("private_key_path") == key, "ADG 的 TLS 配置与证书不匹配。")
+    server = tls.get("server_name")
+    check(server in (None, "") or (isinstance(server, str) and server.lower().removesuffix(".") == domain),
+          "ADG 的 TLS 服务域名与证书不匹配。")
+    # Zero disables ADG's HTTPS listener while other TLS protocols remain usable.
+    port = tls.get("port_https", 0)
+    check(type(port) is int and 0 <= port <= 65535, "ADG 的 HTTPS 端口无效。")
 
     main = next((opts for kind, name, opts in config_sections(files["etc/config/uhttpd"])
                  if (kind, name) == ("uhttpd", "main")), {})
     listeners = main.get("listen_https", [])
-    check(main.get("enabled", "1") in ON and (any(listeners) if isinstance(listeners, list) else listeners)
+    if isinstance(listeners, str):
+        listeners = [listeners]
+    check(listeners and all(map(https_listener, listeners)), "uHTTPd 的 HTTPS 监听地址或端口无效。")
+    check(main.get("enabled", "1") in ON
           and main.get("cert") == cert and main.get("key") == key, "uHTTPd 的 HTTPS 配置与证书不匹配。")
     # The uHTTPd service uses config_list_foreach for ucode_prefix.
     prefix = "/cgi-bin/luci"
@@ -431,14 +502,11 @@ def validate(files, domain, *, access=None):
     check("CF_Token" in variables and settings.get("dns") == "dns_cf" and settings.get("domains") == domain
           and settings.get("validation_method") == "dns" and settings.get("enabled") == "1"
           and settings.get("debug", "0") == "0", "ACME 与目标设备不匹配。")
-    services, hosts = 0, []
-    for _, row in uci_lines(files["etc/config/ddns"]):
-        if row[:2] == ["config", "service"]:
-            services += 1
-        elif services == 1 and row[:2] == ["option", "lookup_host"]:
-            check(len(row) == 3)
-            hosts.append(row[2])
-    check(hosts == [domain], "DDNS 与目标设备不匹配。")
+    # Match verify_target's ddns.@service[0].lookup_host exactly.
+    first = next((opts for kind, _, opts in config_sections(files["etc/config/ddns"])
+                  if kind == "service"), {})
+    check(first.get("lookup_host") == domain and first.get("enabled", "1") in ON
+          and first.get("disabled", "0") in OFF, "首个 DDNS 服务未启用或与目标设备不匹配。")
     check_tls(files, domain)
     check_dropbear(files["etc/config/dropbear"], access)
     validate_services(files)

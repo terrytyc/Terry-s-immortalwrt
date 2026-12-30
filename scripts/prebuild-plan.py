@@ -33,6 +33,7 @@ def completed_this_week(now, *, boot=False):
     query = urlencode({"branch": "main", "status": "success", "created": ">=" + since})
     stage = "packages" if boot else "toolchain"
     label = WEEKLY_BOOT if boot else "Compute stage fingerprints"
+    current = storage.resolver.checkout_revision()
     for run in storage.pages("/actions/runs?" + query, "workflow_runs"):
         path = run.get("path")
         if path not in (storage.FIRMWARE_PATHS if boot else storage.BUILD_PATHS):
@@ -43,7 +44,8 @@ def completed_this_week(now, *, boot=False):
         # can earn credit, even if the run itself finished after midnight.
         if (str(origin.run) == os.getenv("GITHUB_RUN_ID") or not created or not updated
                 or not max(start, created) <= updated <= now
-                or run.get("conclusion") != "success" or not storage.resolver.trusted_run(run, origin, "1489333502")):
+                or run.get("conclusion") != "success" or not storage.resolver.trusted_run(run, origin, "1489333502")
+                or not storage.resolver.compatible_revision(origin.sha, current)):
             continue
         name = storage.resolver.WORKFLOW_PREFIX[path] + storage.resolver.PRODUCERS[stage][0]
         jobs = storage.pages(f"/actions/runs/{origin.run}/attempts/{origin.attempt}/jobs", "jobs")

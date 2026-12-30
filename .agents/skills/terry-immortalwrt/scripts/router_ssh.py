@@ -195,6 +195,7 @@ def private_settings(identity, revision):
 @contextmanager
 def connection(router, *, router_arch=None, with_identity=False, profile_revision=None,
                migration_port=None):
+    router = delivery_config.router_host(router)
     if migration_port is not None:
         check_router_port(migration_port)
         if not with_identity or not profile_revision:

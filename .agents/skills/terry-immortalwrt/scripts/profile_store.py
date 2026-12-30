@@ -69,7 +69,7 @@ def relative(scope, name):
     if scope == "common":
         check(profile.shared(name), "设备专用配置不能进入公共目录。")
         return Path("common") / (name + ".age")
-    check(profile.select("", scope) == scope)
+    profile.check_label(scope)
     return Path("profiles") / scope / (name + ".age")
 
 
@@ -89,7 +89,7 @@ def initial(root, domain, files):
 
 @contextmanager
 def snapshot(label):
-    check(profile.select("", label) == label)
+    profile.check_label(label)
     verify_private()
     with tempfile.TemporaryDirectory(prefix="restore-") as name:
         root = Path(name)
@@ -231,6 +231,9 @@ def sync(router, label, scope, name, *, migration_port=None):
     # Only on an explicit request to copy one named file. Never an implicit
     # side effect of building or uploading firmware.
     check(name in profile.DATA or profile.RULE.fullmatch(name), "该路径不允许从设备同步。")
+    router = delivery_config.router_host(router)
+    label = profile.select(router, label)
+    check(label is not None, "未识别设备，请指定配置代号。")
     scope = label if scope == "device" else scope
     relative(scope, name)
     options = {}
@@ -267,7 +270,10 @@ def sync(router, label, scope, name, *, migration_port=None):
             changes["new_access"] = access
         if name == DROPBEAR:
             profile.check_dropbear(data, access)
-        if files.get(name) == data and not changes:
+        # Explicitly pinning an inherited file is a change even if its current
+        # bytes match common. Subsequent common edits must not follow it.
+        inherited = scope == label and name in records and records[name][0] == "common"
+        if files.get(name) == data and not changes and not inherited:
             print("配置无变化，未写入。")
             return
         files[name] = data
@@ -282,8 +288,8 @@ def main():
     create.add_argument("source", type=Path)
     create.add_argument("root", type=Path)
     edit = actions.add_parser("sync", help="按明确请求同步单个文件并推送私库")
-    edit.add_argument("--router", required=True)
-    edit.add_argument("--profile", required=True)
+    edit.add_argument("--router", required=True, help="设备短名、完整域名或临时 IP")
+    edit.add_argument("--profile", help="临时 IP 或其他域名须提供设备代号")
     edit.add_argument("--scope", choices=("common", "device"), required=True)
     edit.add_argument("--item", required=True)
     edit.add_argument("--migrate-port", action="store_true",
@@ -291,7 +297,6 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == "sync":
-        check(profile.select(args.router, args.profile) == args.profile)
         port = None
         if args.migrate_port:
             line = sys.stdin.buffer.read(7)

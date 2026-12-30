@@ -443,9 +443,16 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
             # A second same-backend object or a conflicting fingerprint is ambiguous.
             copies[backend] = None if backend in copies else Checkpoint(tag, saved, item, untagged)
 
+    if not groups:
+        return
+    current = resolver.checkout_revision()
     for stage, attempts in groups.items():
         versions, successful = {}, {}
         for origin, copies in attempts.items():
+            # Inspect every producer above so even an old run can pin inputs
+            # for its retry. Only comparable revisions can win or be rotated.
+            if not resolver.compatible_revision(origin.sha, current):
+                continue
             if None in copies.values() or len({copy.tag for copy in copies.values()}) != 1:
                 continue
             available = [kind for kind, copy in copies.items() if not copy.untagged]

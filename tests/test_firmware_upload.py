@@ -37,6 +37,7 @@ class FirmwareUploadTest(unittest.TestCase):
     def setUp(self):
         self.settings = self.enterContext(patch.object(upload.router_profile.delivery_config, "load"))
         self.settings.return_value.target = hashlib.sha256(b"edge.example.invalid").hexdigest()
+        self.settings.return_value.suffix = "example.invalid"
         self.api = Mock(repo=upload.REPO)
         self.sha = "a" * 40
         self.run = dict(id=17, run_attempt=2, head_sha=self.sha, event="workflow_dispatch", head_branch="main",
@@ -178,21 +179,33 @@ class FirmwareUploadTest(unittest.TestCase):
 
     def test_profile_upload_pins_revision_target_and_session(self):
         host = "edge.example.invalid"
-        for router, explicit in ((host, None), ("192.0.2.17", "edge")):
+        for router, explicit in ((host, None), ("EDGE", None), ("192.0.2.17", "edge")):
             with self.subTest(router=router), self.profile_delivery() as (ops, output):
                 upload.deliver(self.api, 17, 2, self.sha, router, restore_profile=explicit)
+                target = router if explicit else host
                 self.assertEqual([call[0] for call in ops.method_calls],
                                  ["personalize", "snapshot", "connect", "unseal", "verify", "wan", "delivery", "send"])
                 ops.snapshot.assert_called_once_with("edge")
-                ops.connect.assert_called_once_with(router, router_arch="x86_64", with_identity=True,
+                ops.connect.assert_called_once_with(target, router_arch="x86_64", with_identity=True,
                                                     profile_revision="1234567890abcdef" + "b" * 24)
                 ops.unseal.assert_called_once_with("edge", {"domain": ("edge", b"synthetic-ciphertext")},
                                                    "private-identity", access=ACCESS)
-                ops.verify.assert_called_once_with("master-only", router, host)
+                ops.verify.assert_called_once_with("master-only", target, host)
                 ops.wan.assert_called_once_with("master-only")
                 ops.delivery.assert_called_once_with(ops.unseal.return_value, "master-only", ops.verify.return_value, ACCESS)
                 self.assertIn("edge @ 1234567890ab", output.getvalue())
                 self.assertIn("/root/" + NAME.removesuffix(".img.gz") + "-edge-12345678-", output.getvalue())
+
+    def test_sibling_missing_profile_never_falls_back_to_pppoe(self):
+        for host in ("branch", "branch.example.invalid"):
+            with self.profile_delivery() as (ops, _):
+                ops.snapshot.side_effect = upload.router_profile.ProfileError("missing profile")
+                with self.assertRaisesRegex(upload.router_profile.ProfileError, "missing profile"):
+                    upload.deliver(self.api, 17, 2, self.sha, host)
+                ops.snapshot.assert_called_once_with("branch")
+                ops.connect.assert_not_called()
+                ops.wan.assert_not_called()
+                ops.send.assert_not_called()
 
     def test_profile_failure_never_downgrades_or_uploads(self):
         stages = ["personalize", "snapshot", "connect", "unseal", "verify", "wan", "delivery"]

@@ -302,9 +302,10 @@ def download(receipt, package, dest, fetch=request):
         try:
             digest = hashlib.sha256()
             size = 0
+            header = b""
             for chunk in iter(lambda: body.read(1024 * 1024), b""):
-                if not size:
-                    require(chunk[:4] in (b"ADB.", b"ADBd", b"ADBc"), "Asset is not an APK v3 container")
+                if len(header) < 4:
+                    header += chunk[:4 - len(header)]
                 size += len(chunk)
                 require(size <= asset["size"], "Release APK exceeds recorded size")
                 digest.update(chunk)
@@ -314,6 +315,7 @@ def download(receipt, package, dest, fetch=request):
             declared = getattr(body, "headers", {}).get("Content-Length")
             if size < asset["size"] and declared == str(asset["size"]):
                 raise IncompleteRead(b"", asset["size"] - size)
+            require(header in (b"ADB.", b"ADBd", b"ADBc"), "Asset is not an APK v3 container")
             require(size == asset["size"] and digest.hexdigest() == asset["sha256"], "Release APK digest/size mismatch")
             temp.close()
             os.replace(scratch, dest)

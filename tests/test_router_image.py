@@ -356,17 +356,27 @@ echo pppoe-ready > /etc/.terry-network-pending
         scratch = []
         boots = []
 
-        def observe(disk, release, count, temp, expected, *, injected):
+        def observe(disk, release, count, temp, expected, *, injected, restore):
             self.assertEqual(injected, disk != raw)
             boots.append(count)
             checks = (temp / "checks.raw").read_bytes()
             self.assertEqual(len(checks) % 512, 0)
             if disk == raw:
+                self.assertFalse(restore)
                 self.assertTrue(disk.read_bytes() == original)
                 self.assertEqual(expected, manual)
                 if not manual:
                     self.assertNotIn(b"\n# TERRY_EXPECTED ", checks)
                 return
+            if restore:
+                self.assertEqual(len(scratch), 1)
+                self.assertFalse(scratch[-1].exists())
+                fixture = guest.restore_fixture()
+                self.assertIn(b"\n# TERRY_LOGIN ", checks)
+                self.assertTrue(restore_slot.encode(guest.router_profile.archive(fixture)) in disk.read_bytes())
+            else:
+                self.assertNotIn(b"\n# TERRY_LOGIN ", checks)
+                self.assertFalse(b"TERRY1 " in disk.read_bytes())
             scratch.append(disk)
             self.assertEqual(count, 2)
             self.assertTrue(provision.image_script(fake) in disk.read_bytes())
@@ -387,21 +397,24 @@ echo pppoe-ready > /etc/.terry-network-pending
                         guest.main([str(image), "25.12.2", "--inject"])
                 else:
                     guest.main([str(image), "25.12.2", "--inject"])
-            self.assertEqual(boots, [1, 2, 4] if manual else [1, 2, 4, 2])
+            self.assertEqual(boots, [1, 2, 4] if manual else [1, 2, 4, 2, 2])
             self.assertTrue(image.read_bytes() == public and raw.read_bytes() == original)
-        self.assertEqual(len(scratch), 1)
-        self.assertFalse(scratch[0].exists())
+        self.assertEqual(len(scratch), 2)
+        self.assertFalse(any(disk.exists() for disk in scratch))
 
         # An injected guest failure must stop acceptance and release its disk.
-        def fail_injected(disk, release, count, temp, expected, *, injected):
+        def fail_injected(disk, release, count, temp, expected, *, injected, restore):
             self.assertTrue(injected)
             scratch.append(disk)
             self.assertTrue(disk.exists())
+            if restore != fail_restore:
+                return
             raise SystemExit("injected guest failed")
 
-        with patch.object(guest, "boot", side_effect=fail_injected), self.assertRaisesRegex(SystemExit, "injected guest"):
-            guest.verify_injection(image, "25.12.2")
-        self.assertFalse(scratch[-1].parent.exists())
+        for fail_restore in (False, True):
+            with patch.object(guest, "boot", side_effect=fail_injected), self.assertRaisesRegex(SystemExit, "injected guest"):
+                guest.verify_injection(image, "25.12.2")
+            self.assertFalse(scratch[-1].parent.exists())
         self.assertTrue(image.read_bytes() == public and raw.read_bytes() == original)
 
     def test_assembly_frees_original_scratch_only_before_injection(self):

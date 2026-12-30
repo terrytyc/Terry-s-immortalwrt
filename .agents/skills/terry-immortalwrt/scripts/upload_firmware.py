@@ -197,6 +197,7 @@ def read_wan(config):
 
 def deliver(api, run, attempt, sha, router, *, as_published=False, restore_profile=None, pppoe_only=False):
     require(sum(map(bool, (as_published, restore_profile, pppoe_only))) <= 1, "所选上传方式互斥。")
+    router = router_profile.delivery_config.router_host(router)
     label = None if as_published or pppoe_only else router_profile.select(router, restore_profile)
     # SSH inherits the OS offset directly, so avoid buffered read-ahead.
     with ExitStack() as stack:
@@ -266,7 +267,7 @@ if __name__ == "__main__":
     parser.add_argument("run", type=int)
     parser.add_argument("attempt", type=int)
     parser.add_argument("sha")
-    parser.add_argument("--router", required=True)
+    parser.add_argument("--router", required=True, help="设备短名、完整域名或临时 IP")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--restore-profile", help="指定私库设备代号，IP 地址交付时需显式指定")
     mode.add_argument("--pppoe-only", action="store_true", help="只加入当前拨号配置，不进行自动还原")

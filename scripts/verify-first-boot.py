@@ -1,5 +1,6 @@
 """Exercise the distributed bytes on fresh UEFI disks. The serial stream stays private."""
 import argparse
+import base64
 import hashlib
 import os
 import re
@@ -12,15 +13,44 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".agents/skills/terry-immortalwrt/scripts"))
 import router_image
+import router_profile
 
 
-def boot(disk, release, ports, temp, expected, *, injected):
+RESTORE_WAN = "52:54:00:3a:20:01"
+
+
+def restore_fixture():
+    # Exercise the installed files, not a special mode of the boot scripts.
+    # The login records are inert syntax fixtures. No keys, accounts or DNS
+    # settings are imported from the host. Even the test ACME job is disabled.
+    return {
+        "admin": b"$6$fixture$" + b"Z" * 86 + b"\n",
+        "admin_name": b"boot_fixture\n",
+        "authorized_keys": b"ssh-ed25519 " + base64.b64encode(
+            b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(range(32))) + b"\n",
+        "domain": b"restore.example.invalid\n",
+        "device": (RESTORE_WAN + "\n").encode("ascii"),
+        "etc/config/network": (
+            b"config device 'bridge'\n option type 'bridge'\n option name 'br-lan'\n list ports 'eth99'\n"
+            b"config interface 'lan'\n option proto 'static'\n option device 'br-lan'\n"
+            b" option ipaddr '192.0.2.254'\n option netmask '255.255.255.0'\n"
+            b"config interface 'wan'\n option device 'eth0'\n option proto 'pppoe'\n"),
+        "etc/config/dhcp": b"config dnsmasq\nconfig dhcp 'lan'\n option interface 'lan'\n option start '113'\n",
+        "etc/config/firewall": b"config defaults\n option input 'REJECT'\n option forward 'REJECT'\n",
+        "etc/config/aghmanager": b"config adguardhome 'config'\n option enabled '0'\n",
+        "etc/config/acme": b"config cert 'fixture'\n option enabled '0'\n list domains 'restore.example.invalid'\n",
+        "etc/config/passwall": b"config global 'deferred_fixture'\n option enabled '0'\n",
+        "etc/config/uhttpd": b"config uhttpd 'deferred_fixture'\n list listen_http '127.0.0.1:8080'\n",
+    }
+
+
+def boot(disk, release, ports, temp, expected, *, injected, restore=False):
     ovmf = Path("/usr/share/OVMF")
     nvram = temp / f"vars-{ports}.fd"
     shutil.copyfile(ovmf / "OVMF_VARS_4M.fd", nvram)
     accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
     drive = f"format=raw,snapshot=on,file={disk}"
-    repeat = injected and os.getenv("TERRY_REBOOT_TEST") == "1"
+    repeat = injected and not restore and os.getenv("TERRY_REBOOT_TEST") == "1"
     if ports == 4 or repeat:
         # Exercise a larger disk on four ports. The extra two-port boot
         # reopens exactly the same disposable overlay and UEFI variables.
@@ -40,10 +70,13 @@ def boot(disk, release, ports, temp, expected, *, injected):
     ]
     for port in range(ports):
         # Each port gets its own isolated hub. The guest has no uplink to the runner.
+        mac = f",mac={RESTORE_WAN}" if restore and port == 0 else ""
         args += ["-netdev", f"hubport,id=n{port},hubid={port}",
-                 "-device", f"virtio-net-pci,netdev=n{port},addr=0x{6+port:x}"]
+                 "-device", f"virtio-net-pci,netdev=n{port},addr=0x{6+port:x}{mac}"]
     print(f"Booting an isolated {ports}-port UEFI router with {accel}", flush=True)
-    if repeat:
+    if restore:
+        guest_console(args, release, ports, expected, "restore")
+    elif repeat:
         guest_console(args, release, ports, expected, "injected seed")
         guest_console(args, release, ports, expected, "injected verify")
     else:
@@ -101,6 +134,8 @@ def guest_console(args, release, ports, expected, profile):
             marker = "TERRY_CHECK persistence-" + profile.split()[1]
             if marker not in output.splitlines():
                 raise SystemExit("Guest skipped the requested persistence check")
+        if profile == "restore" and "TERRY_CHECK restore-waiting-wan" not in output.splitlines():
+            raise SystemExit("Guest skipped the requested first-boot restore check")
         if profile == "injected seed":
             # -no-reboot makes QEMU exit after the guest's orderly restart.
             stage = "guest shutdown before second boot"
@@ -117,17 +152,19 @@ def guest_console(args, release, ports, expected, profile):
         vm.close(force=True)
 
 
-def check_boots(disk, release, expected, *, injected=False):
+def check_boots(disk, release, expected, *, injected=False, restore_login=None):
     with tempfile.TemporaryDirectory() as name:
         # Sector-aligned text on a separate disk avoids unreliable multiline serial input.
         script = Path(__file__).with_name("check-guest-defaults.sh").read_bytes()
         if expected is not None:
             # Compare inside the isolated guest; only named pass/fail checks cross the console.
             script += b"\n# TERRY_EXPECTED " + expected.encode("ascii") + b"\n"
+        if restore_login is not None:
+            script += b"\n# TERRY_LOGIN " + restore_login.encode("ascii") + b"\n"
         (Path(name) / "checks.raw").write_bytes(script + b"\n" * (-len(script) % 512))
         ports = (2,) if injected else (1, 2, 4)
         for count in ports:
-            boot(disk, release, count, Path(name), expected, injected=injected)
+            boot(disk, release, count, Path(name), expected, injected=injected, restore=restore_login is not None)
 
 
 def verify_injection(image, release):
@@ -141,6 +178,17 @@ def verify_injection(image, release):
             router_image.test_disk(source, scratch, fields)
         print("Verifying first boot after local PPPoE injection using synthetic settings", flush=True)
         check_boots(scratch, release, digest, injected=True)
+    # Release the PPPoE-only copy before creating another sparse disk.
+    # A real restoration would wait for WAN before ACME. Stop the isolated
+    # guest at that boundary and leave the published image untouched.
+    fixture = restore_fixture()
+    login = hashlib.sha256(fixture["admin"] * 2 + fixture["authorized_keys"]).hexdigest()
+    with tempfile.TemporaryDirectory() as name:
+        scratch = Path(name) / "restore.raw"
+        with image.open("rb") as source:
+            router_image.test_disk(source, scratch, fields, synthetic_restore=router_profile.archive(fixture))
+        print("Checking isolated first-boot restoration up to WAN readiness", flush=True)
+        check_boots(scratch, release, digest, injected=True, restore_login=login)
 
 
 def main(argv=None):

@@ -1,8 +1,10 @@
 # 设备连接和文件传输
 
-由 Codex 从用户指令或私有启动技能中取默认路由器地址，替换下文的 `$ROUTER_HOST`。用户指定其他域名或 IP 时仅替换此地址。不要将实际主机地址写入仓库。
+由 Codex 从用户指令或私有启动技能中取默认路由器地址，替换下文的 `$ROUTER_HOST`。用户可指定短名、完整域名或临时 IP。不要将实际主机地址和域名后缀写入仓库。
 
 连接和交付前，从私有环境变量 `TERRY_RESTORE_CONFIG` 读取 JSON。未设置时读取当前用户持有且权限为 `0600` 的 `~/.config/terry-immortalwrt/delivery.json`。新环境需要单独提供这份设置。只接受三个字段，`repository` 是私库的 `owner/name`，`target` 是规范化默认域名（小写、去末尾点）的 SHA-256 小写十六进制摘要，`identity` 是预先核准的 OpenSSH SHA256 公钥指纹。不要用待验证的目标或密钥自动生成信任设置。缺失或校验失败时停止，不回退到仅拨号版。通用编译和离线自检无需这些值。
+
+多台设备共用的域名后缀读取私有环境变量 `TERRY_ROUTER_SUFFIX`，未设置时读取与 `delivery.json` 同目录、权限为 `0600` 的 `router-suffix` 文件。只填一行域名，不带前导点。新环境需单独配置。假设后缀为 `example.org`，则 `edge` 和 `edge.example.org` 都连接到同一完整域名，并选择私库 `profiles/edge/`。无需逐台维护索引。旧环境缺少后缀时只自动识别原有默认完整域名，短名会停止。
 
 用户要求只读检查时，在仓库根目录运行 `python3 -I .agents/skills/terry-immortalwrt/scripts/router_ssh.py --router "$ROUTER_HOST"`。上传助手已包含两端的 `id -un`、`id -u`、`uname -m` 检查，无需另行连接。原样上传和制作专用副本时，目标路由器的架构必须是 `x86_64`。不符合时在读取拨号设置或写入文件前停止。汇报账户、UID、架构或简短错误。维护代码和自检用离线测试，不访问设备。
 
@@ -23,7 +25,7 @@ python3 -I .agents/skills/terry-immortalwrt/scripts/upload_firmware.py "$RUN_ID"
 
 默认使用上面的命令。上传助手按顺序使用 `GH_TOKEN`、`GITHUB_TOKEN` 或 GitHub CLI 在 github.com 的现有登录，认证失败时停止。脚本先验证本仓库 `main` 的正式运行、本次 ZIP、唯一镜像的 `SHA256SUMS`、主备 GPT、ext4 和未配置的首启脚本。确认后经跳板检查 WAN 协议并读取当前 PPPoE 账号和密码，保留空格，每项为 1 至 255 个 UTF-8 字节，不含控制字符。若两项同时为出厂占位值则停止上传。拨号信息仅写入本地匿名副本中预留的首启脚本数据块，读回、检查文件系统并重新压缩，再校验镜像。禁止自行拼接命令传入拨号值。
 
-已登记的默认域名自动选择对应设备代号。改用该设备的临时 IP 时，必须在上传命令后加 `--restore-profile "$PROFILE"`，代号取原域名的第一段。新增设备也须显式指定代号。未登记的其他域名默认只加入 PPPoE。只有明确要求仅预置拨号或明确交付未登记的 IP 设备时才用 `--pppoe-only`。不能借此绕过私库故障。
+同一后缀下只接受一级设备名。配置目录缺失、代号冲突或解密出的完整域名不符时停止。临时 IP 交付还原版须加 `--restore-profile "$PROFILE"`。其他后缀的域名默认只加入 PPPoE，交付还原版需显式指定代号。只有明确要求仅预置拨号或明确交付未登记的 IP 设备时才用 `--pppoe-only`。不能借此绕过私库故障。
 
 自动还原使用 [配置助手](../scripts/profile_store.py) 指定的私有仓库和本地 age。先确认目标路径可安全写入，锁定私库 main 版本，在同一 SSH 会话中用已核实的身份解密配置。核验域名、WAN 和 eth0 永久 MAC 后，仅在临时副本注入还原脚本、启动链接、配置和当前 root 密码哈希。确认上传结果时报告所用私库提交号，提醒手动刷机不保留配置。首启成功后设备自行重启一次。配置不符、私库不可见、授权不够、解密失败或身份异常均停止。不得打印解密内容。
 
@@ -38,16 +40,16 @@ python3 -I .agents/skills/terry-immortalwrt/scripts/upload_firmware.py "$RUN_ID"
 只有用户明确要求从设备同步某项配置时才执行。先确认设备代号、相对路径和范围。命令中的 `$SCOPE` 取 `device` 或 `common`，`$ITEM` 为不含前导斜杠和加密后缀的路径，如 `etc/config/arpbind`。
 
 ```bash
-python3 -I .agents/skills/terry-immortalwrt/scripts/profile_store.py sync --router "$ROUTER_HOST" --profile "$PROFILE" --scope "$SCOPE" --item "$ITEM"
+python3 -I .agents/skills/terry-immortalwrt/scripts/profile_store.py sync --router "$ROUTER_HOST" --scope "$SCOPE" --item "$ITEM"
 ```
 
-设备范围写入 `profiles/<设备代号>/`，优先于 `common/`。网络、DHCP、ARP 绑定、防火墙、域名、证书、管理入口及设备相关配置不能写到公共层。公共层改动影响所有未覆盖该文件的设备。不要把包含 DNS 临时接管状态的 DHCP 配置、管理员密码哈希、PPPoE 或证书私钥同步到私库。程序会规范化网络与 ADG 模板，仅接收指定的定时维护任务。禁止将设备端脚本作为还原程序。
+使用临时 IP 或其他后缀时加 `--profile "$PROFILE"`。设备范围写入 `profiles/<设备代号>/`，优先于 `common/`。首次指定设备独立配置时，即使内容与公共文件相同也会创建独立副本。网络、DHCP、ARP 绑定、防火墙、域名、证书、管理入口及设备相关配置不能写到公共层。公共层改动影响所有未覆盖该文件的设备。不要把包含 DNS 临时接管状态的 DHCP 配置、管理员密码哈希、PPPoE 或证书私钥同步到私库。程序会规范化网络与 ADG 模板，仅接收指定的定时维护任务。禁止将设备端脚本作为还原程序。
 
 同步 DHCP 时，在同一次只读查询中核对 DHCP 和 ADG 管理器的接管记录。仅在归属标记、端口、上游和原有 `noresolv` 状态均能确认时，才从副本移除接管设置，保留按域名转发的规则。配置在读取期间变化、有未提交的编辑、接管记录不完整或仍含临时 DNS 状态时停止。不会停止服务或写回设备。入库前和上传前均校验合并后的设备配置。
 
 仅在用户明确要求同步已经生效的管理端口变更时，才可对 `etc/config/dropbear` 加 `--migrate-port`，从标准输入提供单行新端口。只用新端口连接，核实设备及实际 WAN 监听，再将模板和 `access/router.age` 两份密文放入同一个私库提交。多台设备共用连接设置时拒绝单机迁移。若私库连接设置已是新端口，只需常规同步 Dropbear。不会修改设备端口或防火墙。
 
-常规同步每次只操作一个经过校验的文件。工具无变化不提交，有变化时仅推送该项密文，不强推。若远端已前进或响应不明确，先核对私库 main，禁止盲目重试。汇报作用范围、路径和提交号，不披露内容。
+常规同步每次只操作一个经过校验的文件。内容和作用范围均无变化时不提交，有变化时仅推送该项密文，不强推。若远端已前进或响应不明确，先核对私库 main，禁止盲目重试。汇报作用范围、路径和提交号，不披露内容。
 
 ## 其他文件上传
 

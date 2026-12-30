@@ -461,6 +461,22 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
             store.sync(DOMAIN, "fixture", "common", store.DROPBEAR)
             update.assert_called_once_with(self.tmp, "rev", "common", store.DROPBEAR, replacement, self.pub)
 
+    def test_sync_cli_infers_profile_and_refuses_mismatch_before_snapshot(self):
+        settings = delivery_config.Settings(self.settings.repository, self.settings.identity,
+                                            self.settings.target, "example.org")
+        args = ["profile_store.py", "sync", "--scope", "device", "--item", "etc/config/dhcp", "--router"]
+        with patch.object(delivery_config, "load", return_value=settings), patch.object(store.os, "umask"), \
+                patch.object(store, "snapshot", side_effect=p.ProfileError("reached snapshot")) as snapshot:
+            for name in ("second", "SECOND.example.org."):
+                with patch.object(sys, "argv", args + [name]), self.assertRaisesRegex(p.ProfileError, "reached"):
+                    store.main()
+                snapshot.assert_called_once_with("second")
+                snapshot.reset_mock()
+            for extra in (["192.0.2.5"], ["second", "--profile", "fixture"], ["a.b.example.org"]):
+                with patch.object(sys, "argv", args + extra), self.assertRaises(p.ProfileError):
+                    store.main()
+                snapshot.assert_not_called()
+
     def test_real_age_private_roundtrip_and_single_file_git_sync(self):
         # Real ephemeral Ed25519 identity, in-memory age decryption and local Git.
         repo = self.tmp / "private"
@@ -504,10 +520,23 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
                 self.assertNotEqual(rev, new)
                 self.assertEqual([n for n in records if records[n] != updated[n]], [name])
                 self.assertEqual(p.unseal("fixture", updated, self.identity, access=ACCESS), self.files | {name: value})
-                store.update(root, new, "fixture", name, b"device override\n", self.pub)
+            # An explicitly selected device file must stop inheriting even
+            # when its live value equals the common file on the day of sync.
+            with patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))), \
+                    patch.object(store, "read_router", side_effect=[TEST_LAN, value] * 2), \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                store.sync(DOMAIN, "fixture", "device", name)
+                pinned = git("rev-parse", "HEAD", directory=target)
+                self.assertNotEqual(pinned.strip().decode(), new)
+                changed = git("diff", "--name-only", "HEAD^", "HEAD", directory=target).splitlines()
+                self.assertEqual(changed, [f"profiles/fixture/{name}.age".encode()])
+                store.sync(DOMAIN, "fixture", "device", name)
+                self.assertEqual(git("rev-parse", "HEAD", directory=target), pinned)
+            with store.snapshot("fixture") as (root, new, updated):
+                store.update(root, new, "common", name, b"changed common\n", self.pub)
             with store.snapshot("fixture") as (_, _, updated):
                 self.assertEqual(updated[name][0], "fixture")
-                self.assertEqual(p.unseal("fixture", updated, self.identity, access=ACCESS)[name], b"device override\n")
+                self.assertEqual(p.unseal("fixture", updated, self.identity, access=ACCESS)[name], value)
             replacement = b"config dropbear\n option Port 3333\n option Interface wan\n"
             with patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))) as conn, \
                     patch.object(store, "read_router", side_effect=[TEST_LAN, replacement]), \

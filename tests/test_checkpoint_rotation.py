@@ -38,6 +38,8 @@ class RotationTest(unittest.TestCase):
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(storage, "api", side_effect=self.api))
         self.delete_tag = self.enterContext(patch.object(storage, "delete_tag"))
+        self.tip = self.enterContext(patch.object(storage.resolver, "checkout_revision", return_value="d" * 40))
+        self.compatible = self.enterContext(patch.object(storage.resolver, "compatible_revision", return_value=True))
 
     def api(self, path="", *, method="GET", missing_ok=False, attempts=3):
         if method == "DELETE":
@@ -133,6 +135,31 @@ class RotationTest(unittest.TestCase):
         steps.insert(1, dict(steps[0], name=storage.resolver.PACK))
         steps.append(dict(steps[0], name=storage.resolver.RETRY_MARKER, conclusion="success" if retry else "skipped"))
         return run, job
+
+    def test_newer_save_from_rewritten_history_cannot_win_or_displace_a_current_copy(self):
+        self.add("rust", 1, 101, age=7)
+        self.add("rust", 2, 102, age=3, artifact=True)
+        self.add("llvm", 2, 103, age=3)
+        self.compatible.side_effect = lambda prior, current: prior != f"{2:040x}" and current == "d" * 40
+        self.assertEqual(self.latest(), {"rust": NOW - timedelta(hours=7)})
+        self.assertFalse(self.rotation())
+        self.add("rust", 3, 104, age=1, prebuild=True)
+        self.assertEqual(self.rotation(), {("release", 101)})
+        self.tip.side_effect = ValueError("shallow checkout")
+        with self.assertRaises(ValueError):
+            self.plan()
+        self.assertFalse(self.deleted)
+        self.delete_tag.assert_not_called()
+
+    def test_old_retry_still_pins_inputs_in_current_history(self):
+        self.add("toolchain", 1, 10, age=6)
+        self.add("packages", 2, 20, age=4)
+        _, job = self.fail_validation(2, retry=True)
+        job["steps"].append(dict(name="Verified toolchain 1/1 release/10", conclusion="skipped"))
+        self.add("toolchain", 3, 30)
+        self.compatible.side_effect = lambda prior, current: prior != f"{2:040x}"
+        self.assertFalse(self.rotation())
+        self.assertEqual(self.latest(), {"toolchain": NOW - timedelta(hours=1)})
 
     def test_scheduled_and_formal_builds_share_rotation_and_read_only_save_times(self):
         # The newest run ID belongs to the earliest *save*. Neither the run nor the

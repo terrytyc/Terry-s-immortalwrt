@@ -9,11 +9,16 @@ import re
 import stat
 
 
+DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
+
+
 @dataclass(frozen=True, repr=False)
 class Settings:
     repository: str
     identity: str
     target: str
+    suffix: str = ""
 
 
 def _unique(items):
@@ -23,10 +28,8 @@ def _unique(items):
     return fields
 
 
-def _read():
-    if "TERRY_RESTORE_CONFIG" in os.environ:
-        return os.environ["TERRY_RESTORE_CONFIG"].encode("utf-8")
-    path = Path.home() / ".config" / "terry-immortalwrt" / "delivery.json"
+def _private_file(name):
+    path = Path.home() / ".config" / "terry-immortalwrt" / name
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -34,15 +37,44 @@ def _read():
         return stream.read(4097)
 
 
+def _suffix():
+    # Keep the original three-field bootstrap usable by older upload tools.
+    if "TERRY_ROUTER_SUFFIX" in os.environ:
+        raw = os.environ["TERRY_ROUTER_SUFFIX"]
+    else:
+        try:
+            raw = _private_file("router-suffix").decode("ascii").removesuffix("\n")
+        except FileNotFoundError:
+            return ""
+    suffix = raw.lower().removesuffix(".")
+    if not raw.isascii() or not DOMAIN.fullmatch(suffix) or len(suffix) > 251:
+        raise ValueError
+    return suffix
+
+
+def router_host(router):
+    """Expand a single device name before any transport or profile selection."""
+    if not router or not router.isascii() or router.endswith(".."):
+        raise ValueError("路由器名称无效。")
+    host = router.lower().removesuffix(".")
+    if ":" in host or "." in host:
+        return host
+    suffix = load().suffix
+    if not suffix or not LABEL.fullmatch(host) or host == "common" or len(host) + 1 + len(suffix) > 253:
+        raise ValueError("短名称无效或缺少私有域名后缀。")
+    return host + "." + suffix
+
+
 @cache
 def load():
     # One snapshot per invocation. Do not infer a pin from the key being checked
     # or infer a default target from the requested destination.
     try:
-        raw = _read()
+        raw = (os.environ["TERRY_RESTORE_CONFIG"].encode("utf-8")
+               if "TERRY_RESTORE_CONFIG" in os.environ else _private_file("delivery.json"))
         if not 0 < len(raw) <= 4096:
             raise ValueError
-        cfg = Settings(**json.loads(raw.decode("utf-8"), object_pairs_hook=_unique))
+        cfg = Settings(**json.loads(raw.decode("utf-8"), object_pairs_hook=_unique), suffix=_suffix())
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}", cfg.repository):
             raise ValueError
         if cfg.repository.lower().endswith(".git") or not re.fullmatch(r"[0-9a-f]{64}", cfg.target):

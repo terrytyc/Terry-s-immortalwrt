@@ -211,6 +211,32 @@ class ThirdPartyReleases(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), DATA)
             self.assertEqual(list(dest.parent.iterdir()), [dest])
 
+    def test_split_or_interrupted_apk_header(self):
+        class TinyChunks(io.BytesIO):
+            headers = {"Content-Length": str(len(DATA))}
+
+            def read(self, amount):
+                return super().read(1)
+
+        with tempfile.TemporaryDirectory() as scratch, patch.object(releases.time, "sleep"):
+            dest = Path(scratch, "test.apk")
+            for n in range(4):
+                with self.subTest(bytes_received=n):
+                    fetch = Mock(side_effect=[TinyChunks(DATA[:n]), TinyChunks(DATA)])
+                    releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+                    self.assertEqual(fetch.call_count, 2)
+                    self.assertEqual(dest.read_bytes(), DATA)
+            fetch = Mock(side_effect=[TinyChunks(DATA[:n]) for n in (1, 2, 3)])
+            with self.assertRaises(releases.NetworkError):
+                releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+            self.assertEqual(fetch.call_count, 3)
+            fetch = Mock(return_value=TinyChunks(b"bad!" + DATA[4:]))
+            with self.assertRaisesRegex(ValueError, "APK v3"):
+                releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(dest.read_bytes(), DATA)
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
     def test_cli_network_status_excludes_certificate_checks_and_local_errors(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(releases.time, "sleep"), \
              redirect_stderr(io.StringIO()):
