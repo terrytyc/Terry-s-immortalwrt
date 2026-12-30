@@ -195,11 +195,17 @@ def private_settings(identity, revision):
 @contextmanager
 def connection(router, *, router_arch=None, with_identity=False, profile_revision=None,
                migration_port=None):
-    router = delivery_config.router_host(router)
     if migration_port is not None:
         check_router_port(migration_port)
         if not with_identity or not profile_revision:
             raise SystemExit("端口迁移必须绑定私库配置版本。")
+    router = delivery_config.normalized_name(router)
+    if "." not in router and ":" not in router:
+        import profile_store
+        try:
+            router, profile_revision = profile_store.resolve_short(router, profile_revision)
+        except (profile_store.ProfileError, ValueError, OSError, subprocess.SubprocessError):
+            raise SystemExit("无法从私库唯一确定设备域名，未连接。") from None
     settings = json.loads(os.environ["VPS_SSH"])
     host, port, key = settings["host"], settings["port"], settings["hostkey"]
     # Both the ssh client and its ProxyJump child open this in-memory file.

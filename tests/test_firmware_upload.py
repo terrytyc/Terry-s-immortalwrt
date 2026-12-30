@@ -112,12 +112,12 @@ class FirmwareUploadTest(unittest.TestCase):
         self.api.open.assert_called_once_with("GET", "/actions/artifacts/19/zip", binary=True)
 
     @contextmanager
-    def profile_delivery(self):
+    def profile_delivery(self, directory="edge.example.invalid"):
         """Isolate the profile store, personalization and all SSH calls."""
         ops = Mock()
         host = "edge.example.invalid"
         rev = "1234567890abcdef" + "b" * 24
-        records = {"domain": ("edge", b"synthetic-ciphertext")}
+        records = {"domain": (directory, b"synthetic-ciphertext")}
         files = {"domain": (host + "\n").encode(), "etc/config/ddns": b"private-setting"}
         fields = {"username": "mock-subscriber", "password": "mock-sensitive"}
         device = b"02:00:00:00:00:01\n"
@@ -188,13 +188,54 @@ class FirmwareUploadTest(unittest.TestCase):
                 ops.snapshot.assert_called_once_with("edge")
                 ops.connect.assert_called_once_with(target, router_arch="x86_64", with_identity=True,
                                                     profile_revision="1234567890abcdef" + "b" * 24)
-                ops.unseal.assert_called_once_with("edge", {"domain": ("edge", b"synthetic-ciphertext")},
+                ops.unseal.assert_called_once_with(host, {"domain": (host, b"synthetic-ciphertext")},
                                                    "private-identity", access=ACCESS)
                 ops.verify.assert_called_once_with("master-only", target, host)
                 ops.wan.assert_called_once_with("master-only")
                 ops.delivery.assert_called_once_with(ops.unseal.return_value, "master-only", ops.verify.return_value, ACCESS)
                 self.assertIn("edge @ 1234567890ab", output.getvalue())
                 self.assertIn("/root/" + NAME.removesuffix(".img.gz") + "-edge-12345678-", output.getvalue())
+
+    def test_short_folder_and_mismatched_directory_stop_before_connection(self):
+        for suffix, host, directory in (("", "branch.example.invalid", "branch"),
+                                        ("other.invalid", "branch.example.invalid", "branch"),
+                                        ("example.invalid", "branch.other.invalid", "branch.example.invalid")):
+            with self.subTest(suffix=suffix, host=host), self.profile_delivery(directory) as (ops, _):
+                self.settings.return_value.suffix = suffix
+                with self.assertRaises(upload.router_profile.ProfileError):
+                    upload.deliver(self.api, 17, 2, self.sha, host)
+                ops.snapshot.assert_called_once_with("branch")
+                ops.connect.assert_not_called()
+                ops.wan.assert_not_called()
+                ops.send.assert_not_called()
+
+    def test_domain_directory_resolves_short_and_full_names_without_a_suffix(self):
+        host = "edge.example.invalid"
+        self.settings.return_value.target = hashlib.sha256(b"other.example.invalid").hexdigest()
+        for suffix in ("", "other.invalid"):
+            self.settings.return_value.suffix = suffix
+            for router, explicit in (("EDGE", None), (host.upper() + ".", None), ("192.0.2.14", "edge")):
+                with self.subTest(router=router, suffix=suffix), self.profile_delivery(host) as (ops, _):
+                    upload.deliver(self.api, 17, 2, self.sha, router, restore_profile=explicit)
+                    ops.snapshot.assert_called_once_with("edge")
+                    self.assertEqual(ops.connect.call_args.args[0], router if explicit else host)
+                    self.assertEqual(ops.unseal.call_args.args[0], host)
+                    ops.delivery.assert_called_once()
+                    ops.send.assert_called_once()
+
+    def test_pinned_host_and_explicit_profile_work_without_matching_suffix(self):
+        host = "edge.example.invalid"
+        for suffix in ("", "other.invalid"):
+            for explicit in (None, "edge"):
+                with self.subTest(suffix=suffix, explicit=explicit), self.profile_delivery() as (ops, _):
+                    self.settings.return_value.suffix = suffix
+                    pinned = host if explicit is None else "other.example.invalid"
+                    self.settings.return_value.target = hashlib.sha256(pinned.encode()).hexdigest()
+                    upload.deliver(self.api, 17, 2, self.sha, host, restore_profile=explicit)
+                    ops.snapshot.assert_called_once_with("edge")
+                    ops.verify.assert_called_once_with("master-only", host, host)
+                    ops.delivery.assert_called_once()
+                    ops.send.assert_called_once()
 
     def test_sibling_missing_profile_never_falls_back_to_pppoe(self):
         for host in ("branch", "branch.example.invalid"):
@@ -226,7 +267,7 @@ class FirmwareUploadTest(unittest.TestCase):
         self.assertEqual(ops.method_calls, [])
         self.assertEqual(self.api.mock_calls, [])
 
-    def test_default_upload_reads_wan_once_and_only_sends_private_bytes(self):
+    def test_explicit_pppoe_only_reads_wan_once_and_only_sends_private_bytes(self):
         fields = {"username": " u'中文 ", "password": " $mock\\secret "}
         answer = ("\n".join(fields.values()) + "\n").encode()
         private = gzip.compress(b"stand-in for the private copy")
@@ -253,7 +294,7 @@ class FirmwareUploadTest(unittest.TestCase):
                 patch.object(upload.router_image, "personalize", side_effect=provision), \
                 patch.object(upload.subprocess, "run", side_effect=ssh) as send, \
                 patch("sys.stdout", new_callable=io.StringIO) as output:
-            upload.deliver(self.api, 17, 2, self.sha, "test.invalid")
+            upload.deliver(self.api, 17, 2, self.sha, "test.invalid", pppoe_only=True)
         connect.assert_called_once_with("test.invalid", router_arch="x86_64")
         read.assert_called_once_with(["ssh", "-nT", "-F", "config", "terry-router", upload.READ_WAN])
         send.assert_called_once()
@@ -284,7 +325,7 @@ class FirmwareUploadTest(unittest.TestCase):
                 patch.object(upload.router_image, "personalize", side_effect=personalize), \
                 patch.object(upload.subprocess, "run", return_value=subprocess.CompletedProcess([], 255, b"", b"")) as send, \
                 patch("sys.stdout", new_callable=io.StringIO), self.assertRaisesRegex(SystemExit, "连接失败"):
-            upload.deliver(self.api, 17, 2, self.sha, "test.invalid")
+            upload.deliver(self.api, 17, 2, self.sha, "test.invalid", pppoe_only=True)
         connect.assert_called_once()
         read.assert_called_once()
         send.assert_called_once()
@@ -303,7 +344,7 @@ class FirmwareUploadTest(unittest.TestCase):
                     patch.object(upload.subprocess, "run") as send, \
                     patch("sys.stdout", new_callable=io.StringIO) as output, \
                     self.assertRaises(upload.release.ValidationError) as error:
-                upload.deliver(self.api, 17, 2, self.sha, "test.invalid")
+                upload.deliver(self.api, 17, 2, self.sha, "test.invalid", pppoe_only=True)
             send.assert_not_called()
             self.assertNotRegex(output.getvalue() + str(error.exception), r"name|pass|private diagnostic")
 
@@ -315,7 +356,7 @@ class FirmwareUploadTest(unittest.TestCase):
                     patch.object(upload.router_image, "verify_original"), patch.object(upload, "read_wan") as read, \
                     patch.object(upload.subprocess, "run") as send, patch("sys.stdout", new_callable=io.StringIO), \
                     self.assertRaisesRegex(SystemExit, "wrong architecture"):
-                upload.deliver(self.api, 17, 2, self.sha, "test.invalid", as_published=original)
+                upload.deliver(self.api, 17, 2, self.sha, "test.invalid", as_published=original, pppoe_only=not original)
             connect.assert_called_once_with("test.invalid", router_arch="x86_64")
             read.assert_not_called()
             send.assert_not_called()
@@ -324,7 +365,7 @@ class FirmwareUploadTest(unittest.TestCase):
         for published in (True, False):
             with self.subTest(published=published), patch.object(upload.router_ssh, "connection") as connect, \
                     patch("sys.stdout", new_callable=io.StringIO), self.assertRaises(ValueError):
-                upload.deliver(self.api, 17, 2, self.sha, "test.invalid", as_published=published)
+                upload.deliver(self.api, 17, 2, self.sha, "edge.example.invalid", as_published=published)
             connect.assert_not_called()
 
     def test_release_preferred_for_matching_run(self):
@@ -387,7 +428,7 @@ class FirmwareUploadTest(unittest.TestCase):
         self.api.open.side_effect = [io.BytesIO(b"x" * len(self.bundle)), io.BytesIO(self.bundle)]
         with patch.object(upload.router_ssh, "connection") as connect:
             with self.assertRaisesRegex(ValueError, "SHA-256"):
-                upload.deliver(self.api, 17, 2, self.sha, "test.invalid")
+                upload.deliver(self.api, 17, 2, self.sha, "edge.example.invalid")
             connect.assert_not_called()
         self.api.open.assert_called_once()
 
@@ -400,7 +441,7 @@ class FirmwareUploadTest(unittest.TestCase):
             with self.subTest(fields=fields), patch.dict(source, fields), \
                     patch.object(upload.router_ssh, "connection") as connect:
                 with self.assertRaises(ValueError):
-                    upload.deliver(self.api, 17, 2, self.sha, "test.invalid")
+                    upload.deliver(self.api, 17, 2, self.sha, "edge.example.invalid")
                 connect.assert_not_called()
 
     def test_extract_only_verified_image(self):

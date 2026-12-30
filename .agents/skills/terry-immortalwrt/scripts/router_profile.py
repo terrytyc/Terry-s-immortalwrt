@@ -84,6 +84,14 @@ def check_label(label):
           "配置代号无效。")
 
 
+def directory_label(directory):
+    """Only the complete device domain may name a profile directory."""
+    check(DOMAIN.fullmatch(directory), "设备目录名须为完整域名。")
+    label = directory.partition(".")[0]
+    check_label(label)
+    return label
+
+
 def select(router, explicit=None):
     host = delivery_config.router_host(router)
     if explicit is not None:
@@ -123,6 +131,7 @@ def uci_lines(data):
     # Only unquoted delimiters end a statement. Never join a missing argument
     # to the following statement, even if it happens to be a valid word.
     boundary = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|#[^\n]*|[;\n'"\\]|\Z""", re.S)
+    end_of_line = re.compile(r"[ \t\r]*(?:[#\n]|\Z)")
     error = "无法解析 UCI 配置。"
     try:
         text = data.decode()
@@ -131,17 +140,39 @@ def uci_lines(data):
         for match in boundary.finditer(text):
             token = match[0]
             check(token not in ("'", '"', "\\"), error)
+            if token.startswith('"') and "\\" in token:
+                # In double quotes libuci removes every escape, while shlex
+                # only removes escapes of another backslash or double quote.
+                check(re.fullmatch(r'"(?:[^"\\]|\\["\\\n])*"', token), error)
+                # Double-quoted continuations follow libuci. Only change the
+                # parser's view, never the raw bytes of a multiline rule.
+                fragments.append(text[part:match.start()])
+                fragments.append(re.sub(r'\\(["\\\n])', lambda m: "" if m[1] == "\n" else m[0], token))
+                part = match.end()
+                continue
             if token == "\\\n":
                 # Strip only unquoted line continuations, preserving raw data.
+                # A continuation between two spaces starts an empty argument in libuci.
+                check(match.start() > start and match.end() < len(text)
+                      and not (text[match.start() - 1] in " \t" and text[match.end()] in " \t"), error)
                 fragments.append(text[part:match.start()])
                 part = match.end()
                 continue
             if token not in (";", "\n", "") or match.end() == start:
                 continue
             fragments.append(text[part:match.start()])
-            words = shlex.split("".join(fragments), comments=True)
+            statement = "".join(fragments)
+            words = shlex.split(statement, comments=True)
             fragments.clear()
+            if token == ";":
+                # libuci can overwrite a delimiter immediately after a bare
+                # word. An anonymous config also consumes it as the absent
+                # name. Neither form reliably starts another command.
+                check(words, error)
+                if not end_of_line.match(text, match.end()):
+                    check(len(words) == 3 and statement.endswith(("'", '"', " ", "\t")), error)
             if words:
+                check(re.match(r"[ \t]*(?:config|option|list)[ \t]", text[start:match.end()]), error)
                 if words[0] == "config":
                     check(len(words) in (2, 3) and re.fullmatch(r"[a-zA-Z0-9_-]+", words[1])
                           and (len(words) == 2 or re.fullmatch(r"[a-zA-Z0-9_]+", words[2])), error)
@@ -299,7 +330,8 @@ def network_template(data):
         if kind == "interface":
             fields = ("device", "ifname")
         elif kind == "device" and options.get("name") != "br-lan":
-            fields = ("ports", "ifname")
+            # netifd uses ifname as the VLAN parent, just as in eth2.50.
+            fields = ("ports",) if options.get("type") in ("8021q", "8021ad") else ("ports", "ifname")
         elif kind == "bridge-vlan" and options.get("device") != "br-lan":
             fields = ("ports",)
         else:
@@ -347,8 +379,6 @@ def normalize(path, data):
                   "DHCP 包含运行中的 DNS 接管状态，请使用未接管时的配置。")
     if path == "etc/config/aghmanager":
         # Do not take a live DNS takeover marker into a fresh installation.
-        check(not re.search(rb"(?m)^\s*(?:option|list)\s+['\"]?dnsmasq_", data),
-              "请先使用未接管 DNS 的 ADG 模板。")
         rows = list(uci_lines(data))
         managed = {w[2] for _, w in rows if len(w) == 3 and w[:2] == ["list", "managed_jail_mount"]}
         out, core = [], False
@@ -357,6 +387,7 @@ def normalize(path, data):
                 core = words == ["config", "adguardhome", "config"]
             elif len(words) == 3:
                 _, option, value = words
+                check(not option.startswith("dnsmasq_"), "请先使用未接管 DNS 的 ADG 模板。")
                 if option.startswith("managed_dnsmasq_") or option in ("managed_tls_fingerprint", "managed_jail_mount") or (
                         option == "jail_mount" and value in managed):
                     continue
@@ -505,7 +536,8 @@ def validate(files, domain, *, access=None):
     # Match verify_target's ddns.@service[0].lookup_host exactly.
     first = next((opts for kind, _, opts in config_sections(files["etc/config/ddns"])
                   if kind == "service"), {})
-    check(first.get("lookup_host") == domain and first.get("enabled", "1") in ON
+    # ddns-scripts defaults an absent enabled option to numeric zero.
+    check(first.get("lookup_host") == domain and first.get("enabled") == "1"
           and first.get("disabled", "0") in OFF, "首个 DDNS 服务未启用或与目标设备不匹配。")
     check_tls(files, domain)
     check_dropbear(files["etc/config/dropbear"], access)
@@ -514,7 +546,8 @@ def validate(files, domain, *, access=None):
     archive(files | {"admin": bytes(128), "admin_name": bytes(32), "device": bytes(18)})
 
 
-def import_zip(path, domain):
+def import_zip(path, domain, *, local_only=False):
+    check(DOMAIN.fullmatch(domain), "配置包的顶层目录应为完整域名。")
     files = {"domain": (domain + "\n").encode()}
     prefix = domain + "/"
     bat = "router_restore_after_update.bat"
@@ -531,6 +564,10 @@ def import_zip(path, domain):
             if entry.is_dir():
                 continue
             check(name == bat or name in DATA or RULE.fullmatch(name) or ICON.fullmatch(name), "配置包含未批准的文件。")
+            if local_only and shared(name):
+                # The common snapshot, not this ZIP, supplies the SSH key,
+                # service defaults, icons and custom rule lists.
+                continue
             data = source.read(entry)
             if name == bat:
                 # Read a single declarative key. Never evaluate or ship BAT.
@@ -539,7 +576,10 @@ def import_zip(path, domain):
                 files["authorized_keys"] = public_key(keys[0] + b"\n")
             else:
                 files[name] = data if ICON.fullmatch(name) else normalize(name, data)
-    validate(files, domain)
+    if local_only:
+        check(files.keys() == LOCAL, "配置包缺少设备独立文件。")
+    else:
+        validate(files, domain)
     return files
 
 
@@ -559,17 +599,23 @@ def items(files):
         "icons.tar": archive({path: value for path, value in files.items() if ICON.fullmatch(path)})}
 
 
-def expand(records, profile, *, access=None):
+def _unpack(records, profile):
     check(records.keys() >= ITEMS and all(RULE.fullmatch(n) for n in records.keys() - ITEMS), "私库文件不完整。")
-    domain = records["domain"].decode().rstrip("\n")
-    check(domain.split(".")[0] == profile, "配置与目标名称不符。")
+    directory_label(profile)
+    check(records["domain"] == (profile + "\n").encode(), "加密域名与设备目录不符。")
+    public_key(records["authorized_keys"])
     files = {k: v for k, v in records.items() if k != "icons.tar"}
     with tarfile.open(fileobj=io.BytesIO(records["icons.tar"]), mode="r:") as icons:
         for item in icons:
             check(item.isreg() and ICON.fullmatch(item.name) and item.name not in files
                   and 0 < item.size <= 256 * 1024 and len(files) < 1600)
             files[item.name] = icons.extractfile(item).read()
-    validate(files, domain, access=access)
+    return files
+
+
+def expand(records, profile, *, access=None):
+    files = _unpack(records, profile)
+    validate(files, profile, access=access)
     return files
 
 
@@ -592,19 +638,32 @@ def age(data, *, recipient=None, identity=None, armor=False):
 
 def seal(scope, name, data, recipient):
     check(name in ITEMS or RULE.fullmatch(name))
+    # Keep the v1 envelope stable when a directory moves from short to
+    # full name. The encrypted domain record binds the complete host.
+    if scope != "common":
+        scope = directory_label(scope)
     return age(f"terry-v1/{scope}/{name}\n".encode() + data, recipient=recipient)
 
 
-def unseal(profile, records, identity, *, access, replacing_dropbear=False):
-    check(isinstance(access, RouterAccess))
+def decrypt_records(profile, records, identity):
+    label = directory_label(profile)
     plain = {}
     for name, (scope, blob) in records.items():
         check((name in ITEMS or RULE.fullmatch(name)) and len(blob) <= MAX)
         check(scope == profile or (scope == "common" and shared(name)))
         header, sep, data = age(blob, identity=identity).partition(b"\n")
-        check(sep and header == f"terry-v1/{scope}/{name}".encode(), "加密文件被错放或调换。")
+        bound = "common" if scope == "common" else label
+        check(sep and header == f"terry-v1/{bound}/{name}".encode(), "加密文件被错放或调换。")
         plain[name] = data
-    # A selected port may have changed before the template was synced.
-    # Check the old file's syntax, but compare the selected port only with
-    # the replacement. Delivery never takes this path.
-    return expand(plain, profile, access=None if replacing_dropbear else access)
+    return plain
+
+
+def open_for_sync(profile, records, identity):
+    # Check all envelopes, the immutable identity, file set and domain before
+    # reading a candidate. Validate the complete replacement before any write.
+    return _unpack(decrypt_records(profile, records, identity), profile)
+
+
+def unseal(profile, records, identity, *, access):
+    check(isinstance(access, RouterAccess))
+    return expand(decrypt_records(profile, records, identity), profile, access=access)

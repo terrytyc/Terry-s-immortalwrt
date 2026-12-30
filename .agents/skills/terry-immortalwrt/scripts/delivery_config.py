@@ -52,11 +52,15 @@ def _suffix():
     return suffix
 
 
-def router_host(router):
-    """Expand a single device name before any transport or profile selection."""
+def normalized_name(router):
     if not router or not router.isascii() or router.endswith(".."):
         raise ValueError("路由器名称无效。")
-    host = router.lower().removesuffix(".")
+    return router.lower().removesuffix(".")
+
+
+def router_host(router):
+    """Expand a single device name before any transport or profile selection."""
+    host = normalized_name(router)
     if ":" in host or "." in host:
         return host
     suffix = load().suffix

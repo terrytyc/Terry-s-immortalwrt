@@ -212,18 +212,18 @@ class DHCPRead(unittest.TestCase):
         files = {"domain": (domain + "\n").encode(), "authorized_keys": b"fixture",
                  "etc/config/aghmanager": b"unchanged", item: b"old"}
         expected = files | {item: CLEAN}
-        self.enterContext(patch.object(store, "snapshot", return_value=nullcontext((self.root, "rev", {}))))
+        self.enterContext(patch.object(store, "snapshot", return_value=nullcontext((self.root, "rev", {"domain": (domain, b"mock")}))))
         access = profile.RouterAccess(2222, "testadmin")
         self.enterContext(patch.object(store.router_ssh, "connection", return_value=nullcontext(("master", "id", access))))
         self.enterContext(patch.object(store, "verify_target"))
-        self.enterContext(patch.object(profile, "unseal", return_value=files))
+        self.enterContext(patch.object(profile, "open_for_sync", return_value=files))
         validate = self.enterContext(patch.object(profile, "validate"))
         update = self.enterContext(patch.object(store, "update", return_value="next"))
         output = self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
 
         store.sync(domain, "fixture", "device", item)
         validate.assert_called_once_with(expected, domain, access=access)
-        update.assert_called_once_with(self.root, "rev", "fixture", item, CLEAN, b"fixture")
+        update.assert_called_once_with(self.root, "rev", domain, item, CLEAN, b"fixture")
         self.assertEqual(files, expected)
         update.reset_mock()
         store.sync(domain, "fixture", "device", item)

@@ -38,7 +38,7 @@ def fixture(key):
                    b"config interface 'lan'\n option device 'br-lan'\n"
                    b" option proto 'static'\n option ipaddr '192.0.2.1'\n option netmask '255.255.255.0'\n"
                    b"config device\n option name 'br-lan'\n option type 'bridge'\n list ports 'eth1'\n",
-        "etc/config/ddns": b"config service\n option lookup_host 'fixture.example.org'\n",
+        "etc/config/ddns": b"config service\n option enabled '1'\n option lookup_host 'fixture.example.org'\n",
         "etc/config/acme": b"config acme\n option account_email 'me@example.org'\nconfig cert 'router'\n option enabled '1'\n"
                            b" option validation_method 'dns'\n option dns 'dns_cf'\n"
                            b" list domains 'fixture.example.org'\n list credentials 'CF_Token=\"dummy\"'\n",
@@ -389,7 +389,7 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
                 store.connection_settings(self.identity, main)
         for name in ("access/vps.age", "access/router.age", "admin_name"):
             with self.assertRaises(p.ProfileError):
-                p.expand(p.items(self.files) | {name: record}, "fixture")
+                p.expand(p.items(self.files) | {name: record}, DOMAIN)
 
     def test_scope_and_privacy(self):
         for name in ("etc/config/ttyd", p.NETWORK, "etc/config/arpbind", "etc/config/acme", p.YAML,
@@ -425,9 +425,9 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
                 store.delivery(self.files, "master", TEST_LAN, ACCESS)
 
     def test_sync_dropbear_rejects_removal_of_the_selected_management_port(self):
-        with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", {}))), \
+        with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", {"domain": (DOMAIN, b"mock")}))), \
                 patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))), \
-                patch.object(p, "unseal", return_value=self.files.copy()), \
+                patch.object(p, "open_for_sync", return_value=self.files.copy()), \
                 patch.object(store, "read_router", side_effect=[TEST_LAN, b"config dropbear\n option Port 22\n"]), \
                 patch.object(store, "update") as update, self.assertRaises(p.ProfileError):
             store.sync(DOMAIN, "fixture", "common", "etc/config/dropbear")
@@ -435,12 +435,15 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
 
     def test_migration_is_explicit_and_never_changes_other_routers(self):
         with patch.object(store, "snapshot") as snapshot:
+            for port in (None, 3333):
+                with self.assertRaisesRegex(p.ProfileError, "公共层"):
+                    store.sync(DOMAIN, "fixture", "device", store.DROPBEAR, migration_port=port)
             for name, port in (("etc/config/network", 3333), (store.DROPBEAR, 0), (store.DROPBEAR, True)):
                 with self.assertRaises(p.ProfileError):
                     store.sync(DOMAIN, "fixture", "common", name, migration_port=port)
             snapshot.assert_not_called()
-        with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", {}))), \
-                patch.object(store, "run", return_value=b"fixture\0other\0"), \
+        with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", {"domain": (DOMAIN, b"mock")}))), \
+                patch.object(store, "run", return_value=b"fixture.example.org\0other.example.org\0"), \
                 patch.object(router_ssh, "connection") as connect, self.assertRaises(p.ProfileError):
             store.sync(DOMAIN, "fixture", "common", store.DROPBEAR, migration_port=3333)
         connect.assert_not_called()
@@ -450,11 +453,12 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
         replacement = b"config dropbear\n option Port 3333\n"
         records = {}
         for k, data in p.items(self.files).items():
-            scope = "common" if p.shared(k) else "fixture"
+            scope = "common" if p.shared(k) else DOMAIN
             records[k] = (scope, p.seal(scope, k, data, self.pub))
         with self.assertRaises(p.ProfileError):
-            p.unseal("fixture", records, self.identity, access=next_access)
+            p.unseal(DOMAIN, records, self.identity, access=next_access)
         with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", records))), \
+                patch.object(store, "directories", return_value={"fixture": DOMAIN}), \
                 patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, next_access))), \
                 patch.object(store, "read_router", side_effect=[TEST_LAN, replacement]), \
                 patch.object(store, "update") as update, patch("sys.stdout", new_callable=io.StringIO):
@@ -499,15 +503,15 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
                     "GIT_AUTHOR_EMAIL": "test@example.org", "GIT_COMMITTER_NAME": "Test",
                     "GIT_COMMITTER_EMAIL": "test@example.org"}):
             with store.snapshot("fixture") as (root, rev, records):
-                self.assertEqual(p.unseal("fixture", records, self.identity, access=ACCESS), self.files)
+                self.assertEqual(p.unseal(DOMAIN, records, self.identity, access=ACCESS), self.files)
                 with self.assertRaises(p.ProfileError):
-                    p.unseal("fixture", records, self.identity, access=p.RouterAccess(22, "other"))
+                    p.unseal(DOMAIN, records, self.identity, access=p.RouterAccess(22, "other"))
                 wrong = records | {"etc/config/passwall": records["etc/config/luci"]}
                 with self.assertRaises(p.ProfileError):
-                    p.unseal("fixture", wrong, self.identity, access=ACCESS)
-                bad = records | {"domain": ("fixture", records["domain"][1][:-1])}
+                    p.unseal(DOMAIN, wrong, self.identity, access=ACCESS)
+                bad = records | {"domain": (DOMAIN, records["domain"][1][:-1])}
                 with self.assertRaises(p.ProfileError):
-                    p.unseal("fixture", bad, self.identity, access=ACCESS)
+                    p.unseal(DOMAIN, bad, self.identity, access=ACCESS)
             name = "etc/passwall/rules/domains_excluded"
             value = b"new.example.org\n"
             with patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))), \
@@ -519,7 +523,7 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
             with store.snapshot("fixture") as (root, new, updated):
                 self.assertNotEqual(rev, new)
                 self.assertEqual([n for n in records if records[n] != updated[n]], [name])
-                self.assertEqual(p.unseal("fixture", updated, self.identity, access=ACCESS), self.files | {name: value})
+                self.assertEqual(p.unseal(DOMAIN, updated, self.identity, access=ACCESS), self.files | {name: value})
             # An explicitly selected device file must stop inheriting even
             # when its live value equals the common file on the day of sync.
             with patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))), \
@@ -529,14 +533,14 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
                 pinned = git("rev-parse", "HEAD", directory=target)
                 self.assertNotEqual(pinned.strip().decode(), new)
                 changed = git("diff", "--name-only", "HEAD^", "HEAD", directory=target).splitlines()
-                self.assertEqual(changed, [f"profiles/fixture/{name}.age".encode()])
+                self.assertEqual(changed, [f"profiles/{DOMAIN}/{name}.age".encode()])
                 store.sync(DOMAIN, "fixture", "device", name)
                 self.assertEqual(git("rev-parse", "HEAD", directory=target), pinned)
             with store.snapshot("fixture") as (root, new, updated):
                 store.update(root, new, "common", name, b"changed common\n", self.pub)
             with store.snapshot("fixture") as (_, _, updated):
-                self.assertEqual(updated[name][0], "fixture")
-                self.assertEqual(p.unseal("fixture", updated, self.identity, access=ACCESS)[name], value)
+                self.assertEqual(updated[name][0], DOMAIN)
+                self.assertEqual(p.unseal(DOMAIN, updated, self.identity, access=ACCESS)[name], value)
             replacement = b"config dropbear\n option Port 3333\n option Interface wan\n"
             with patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))) as conn, \
                     patch.object(store, "read_router", side_effect=[TEST_LAN, replacement]), \
@@ -550,4 +554,4 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
             migrated = p.RouterAccess.decode(p.age(locked, identity=self.identity))
             self.assertEqual(migrated, p.RouterAccess(3333, ACCESS.admin_name))
             with store.snapshot("fixture") as (_, _, updated):
-                self.assertEqual(p.unseal("fixture", updated, self.identity, access=migrated)[store.DROPBEAR], replacement)
+                self.assertEqual(p.unseal(DOMAIN, updated, self.identity, access=migrated)[store.DROPBEAR], replacement)

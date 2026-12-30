@@ -50,11 +50,16 @@ def read_with_retries(read, attempts=3):
             time.sleep(2 ** attempt)
 
 
-def api(path="", *, method="GET", missing_ok=False, attempts=3):
+def api(path="", *, method="GET", missing_ok=False, attempts=3, revalidate=None):
     request = Request("https://api.github.com/repos/" + REPO + path, method=method, headers={
         "Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "terry-ci-storage-cleanup",
     })
+    # Authenticated conditional GETs returning 304 avoid spending the primary
+    # rate limit on repeated checks of the same branch during a large cleanup.
+    previous = revalidate.get(path) if revalidate is not None and method == "GET" else None
+    if previous:
+        request.add_header("If-None-Match", previous[0])
 
     def send():
         try:
@@ -64,9 +69,14 @@ def api(path="", *, method="GET", missing_ok=False, attempts=3):
                 result = json.load(response)
                 if method == "GET" and result is None:
                     raise http.client.HTTPException("Missing GitHub response.")
+                if revalidate is not None and method == "GET":
+                    etag = response.headers.get("ETag")
+                    revalidate[path] = (etag, result) if etag else None
                 return result
         except HTTPError as exc:
             exc.close()
+            if exc.code == 304 and previous:
+                return previous[1]
             if missing_ok and exc.code == 404:
                 return None
             raise
@@ -652,8 +662,25 @@ def replacements_intact(survivors):
     return False
 
 
-def cleanup(releases, repo_id, now, superseded=None, *, dry_run=False):
+def require_current_main(cache):
+    """A queued job or rerun can still have a matching HEAD and stale GITHUB_SHA."""
+    try:
+        expected = resolver.checkout_revision()
+        ref = api("/git/ref/heads/main", revalidate=cache)
+    except OSError as exc:
+        # Release cleanup normally continues after a per-item network error.
+        # A failed branch check invalidates the entire remaining plan.
+        raise RuntimeError("Cannot verify current main. Stopping cleanup.") from exc
+    target = ref.get("object") if isinstance(ref, dict) else None
+    if (not isinstance(target, dict) or ref.get("ref") != "refs/heads/main"
+            or target.get("type") != "commit" or target.get("sha") != expected):
+        raise ValueError("Cannot confirm cleanup revision is still the tip of main.")
+
+
+def cleanup(releases, repo_id, now, superseded=None, *, dry_run=False, main_cache=None):
     superseded = superseded or {}
+    if main_cache is None:
+        main_cache = {}
     failed = removed = 0
     for listed in releases:
         untagged = ("untagged", listed.get("id")) in superseded
@@ -692,6 +719,7 @@ def cleanup(releases, repo_id, now, superseded=None, *, dry_run=False):
             if dry_run:
                 print("Would remove release:", tag)
                 continue
+            require_current_main(main_cache)
             # Removing the tag first leaves the provenance record available if a normal release deletion has to be retried.
             # GitHub protects the tag until its immutable release has been removed.
             immutable = release.get("immutable") is True
@@ -699,7 +727,13 @@ def cleanup(releases, repo_id, now, superseded=None, *, dry_run=False):
                 delete_tag(tag, sha)
             api(release_path, method="DELETE", missing_ok=True)
             if ref and immutable:
-                delete_tag(tag, sha)
+                try:
+                    delete_tag(tag, sha)
+                except (OSError, subprocess.CalledProcessError):
+                    # This release is no longer discoverable by the next
+                    # rotation. Do not retry a possibly moved tag blindly.
+                    print(f"::warning::Immutable release removed. Check remaining tag {tag} against {sha}.")
+                    raise
             removed += 1
             print("Superseded:" if rotate else "Expired:", tag)
         except (OSError, subprocess.CalledProcessError) as exc:
@@ -754,6 +788,7 @@ def main(*, dry_run=False):
     # A build could have started while we were checking the producer jobs.
     if (superseded or any(expired(r, now) for r in releases)) and build_active():
         return
+    main_cache = {}
     for a in artifacts:
         if ("artifact", a["id"]) not in superseded:
             continue
@@ -764,9 +799,10 @@ def main(*, dry_run=False):
             if dry_run:
                 print("Would remove artifact:", a["name"])
                 continue
+            require_current_main(main_cache)
             api(path, method="DELETE", missing_ok=True)
             print("Removed old artifact:", a["name"])
-    cleanup(releases, repository["id"], now, superseded, dry_run=dry_run)
+    cleanup(releases, repository["id"], now, superseded, dry_run=dry_run, main_cache=main_cache)
 
 
 if __name__ == "__main__":

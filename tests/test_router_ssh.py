@@ -24,12 +24,20 @@ class RouterSSHTest(unittest.TestCase):
     def test_profile_delivery_reuses_the_same_private_access_settings(self):
         self.assert_connection(RouterAccess(32013, "demoadmin"), with_identity=True)
 
+    def test_short_name_is_bound_to_the_same_private_revision(self):
+        with patch.object(profile_store, "resolve_short", return_value=("router.example.org", "c" * 40)) as lookup:
+            self.assert_connection(RouterAccess(2223, "demooperator"), with_identity=False, short=True)
+            lookup.assert_called_once_with("router", None)
+        with patch.object(profile_store, "resolve_short", side_effect=profile_store.ProfileError("private")), \
+                self.assertRaisesRegex(SystemExit, "设备域名"), router_ssh.connection("missing"):
+            self.fail("unregistered device unexpectedly connected")
+
     def test_explicit_migration_changes_only_the_router_transport(self):
         self.assert_connection(RouterAccess(2223, "demooperator"), with_identity=True, migration_port=3333)
         with self.assertRaises(SystemExit), router_ssh.connection("router.example.org", migration_port=3333):
             self.fail("unbound migration unexpectedly connected")
 
-    def assert_connection(self, access, *, with_identity, migration_port=None):
+    def assert_connection(self, access, *, with_identity, migration_port=None, short=False):
         blob = base64.b64encode(b"openssh-key-v1\0synthetic").decode()
         key = f"-----BEGIN OPENSSH PRIVATE KEY----- {blob} -----END OPENSSH PRIVATE KEY-----"
         spec = dict(host="192.0.2.17", port=2202, hostkey=blob)
@@ -43,10 +51,10 @@ class RouterSSHTest(unittest.TestCase):
                 patch.object(Path, "is_socket", return_value=True):
             master = spawn.return_value.__enter__.return_value
             master.poll.return_value = None
-            with router_ssh.connection("router.example.org", router_arch="x86_64", profile_revision=revision,
+            with router_ssh.connection("Router." if short else "router.example.org", router_arch="x86_64", profile_revision=revision,
                                        with_identity=with_identity, migration_port=migration_port) as result:
                 path = Path(verify.call_args.args[0])
-                load.assert_called_once_with(str(path), revision)
+                load.assert_called_once_with(str(path), "c" * 40 if short else revision)
                 if with_identity:
                     clients, identity, settings = result
                     self.assertEqual(identity, str(path))

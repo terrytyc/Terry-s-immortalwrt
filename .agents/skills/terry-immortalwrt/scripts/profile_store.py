@@ -1,6 +1,7 @@
 """Encrypted file-level snapshots in the private configuration repository."""
 import argparse
 from contextlib import contextmanager
+from dataclasses import dataclass
 import ipaddress
 import json
 import os
@@ -20,6 +21,39 @@ from router_profile import ProfileError, check
 import router_ssh
 
 DROPBEAR = "etc/config/dropbear"
+
+
+@dataclass(frozen=True, repr=False)
+class Target:
+    label: str
+    host: str
+
+    def bind(self, directory):
+        """Resolve only against the directory from the pinned private tree."""
+        check(profile.directory_label(directory) == self.label, "配置目录与设备不符。")
+        profile.select(directory, self.label)
+        if self.host == self.label:
+            return directory
+        if self.host != directory:
+            try:
+                ipaddress.ip_address(self.host)
+            except ValueError:
+                raise ProfileError("设备域名与配置目录不符。") from None
+        return self.host
+
+
+def target(router, explicit=None):
+    # A short name needs no local suffix if the directory supplies the FQDN.
+    host = delivery_config.normalized_name(router)
+    if "." not in host and ":" not in host:
+        profile.check_label(host)
+        check(explicit is None or explicit == host, "设备与指定的配置不符。")
+        return Target(host, host)
+    known = profile.select(host, explicit)
+    label = known or host.partition(".")[0]
+    profile.check_label(label)
+    return Target(label, host)
+
 
 def remote():
     return f"https://github.com/{delivery_config.load().repository}.git"
@@ -69,7 +103,7 @@ def relative(scope, name):
     if scope == "common":
         check(profile.shared(name), "设备专用配置不能进入公共目录。")
         return Path("common") / (name + ".age")
-    profile.check_label(scope)
+    profile.directory_label(scope)
     return Path("profiles") / scope / (name + ".age")
 
 
@@ -80,7 +114,7 @@ def initial(root, domain, files):
     check(not any(x.name != ".git" for x in root.iterdir()), "配置目录非空，禁止覆盖。")
     profile.validate(files, domain)
     for name, data in sorted(profile.items(files).items()):
-        scope = "common" if profile.shared(name) else label
+        scope = "common" if profile.shared(name) else domain
         target = root / relative(scope, name)
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with target.open("xb") as output:
@@ -88,8 +122,7 @@ def initial(root, domain, files):
 
 
 @contextmanager
-def snapshot(label):
-    profile.check_label(label)
+def checkout():
     verify_private()
     with tempfile.TemporaryDirectory(prefix="restore-") as name:
         root = Path(name)
@@ -97,16 +130,53 @@ def snapshot(label):
         run("git", "clone", "-q", "--no-checkout", "--depth=1", "--no-tags", "--single-branch",
             "--branch", "main", remote(), str(root))
         rev = run("git", "rev-parse", "HEAD", directory=root).decode().strip()
-        records = read_tree(root, label)
-        yield root, rev, records
+        yield root, rev
 
 
-def read_tree(root, label):
+def directories(root):
+    raw = run("git", "ls-tree", "-d", "-z", "--name-only", "HEAD:profiles", directory=root)
+    result = {}
+    for directory in raw.decode().split("\0"):
+        if not directory:
+            continue
+        label = profile.directory_label(directory)
+        check(label not in result, "私库有重复设备短名，请先核对配置目录。")
+        result[label] = directory
+    return result
+
+
+def registered_directory(root, label):
+    folder = directories(root).get(label)
+    check(folder, "未登记设备，请先核对私库的完整域名目录。")
+    return folder
+
+
+def resolve_short(router, revision=None):
+    """Resolve direct SSH and explicit upload modes without loading any template."""
+    requested = target(router)
+    with checkout() as (root, rev):
+        check(revision is None or revision == rev, "私库版本已变化，请重新核对。")
+        return requested.bind(registered_directory(root, requested.label)), rev
+
+
+@contextmanager
+def snapshot(label):
+    profile.check_label(label)
+    with checkout() as (root, rev):
+        folder = registered_directory(root, label)
+        yield root, rev, read_tree(root, folder)
+
+
+def read_tree(root, directory=None):
     # Resolve common first. Reject links and malformed filenames, even for
     # overridden records. Bind each encrypted item to its scope and filename.
     records = {}
     total = 0
-    for scope, folder in (("common", "common"), (label, "profiles/" + label)):
+    folders = [("common", "common")]
+    if directory is not None:
+        profile.directory_label(directory)
+        folders.append((directory, "profiles/" + directory))
+    for scope, folder in folders:
         raw = run("git", "ls-tree", "-r", "-z", "HEAD", "--", folder, directory=root)
         for row in raw.split(b"\0"):
             if not row:
@@ -120,7 +190,8 @@ def read_tree(root, label):
             total += len(blob)
             check(blob.startswith(b"age-encryption.org/v1\n") and total <= 3 * profile.MAX)
             records[name] = (scope, blob)
-    check(profile.ITEMS <= records.keys(), "缺少完整的加密设备配置。")
+    required = profile.ITEMS if directory else profile.ITEMS - profile.LOCAL
+    check(required <= records.keys(), "缺少完整的加密设备配置。")
     return records
 
 
@@ -210,6 +281,10 @@ def update(root, rev, scope, name, content, recipient, *, new_access=None):
         check(name == DROPBEAR and isinstance(new_access, profile.RouterAccess))
         profile.check_dropbear(content, new_access)
         blobs["access/router.age"] = profile.age(new_access.encode(), recipient=recipient, armor=True)
+    return commit_encrypted(root, rev, blobs, "Update encrypted " + path)
+
+
+def commit_encrypted(root, rev, blobs, message):
     for filename, blob in blobs.items():
         target = root / filename
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -221,37 +296,74 @@ def update(root, rev, scope, name, content, recipient, *, new_access=None):
     expected = b"".join(n.encode() + b"\0" for n in sorted(blobs))
     check(run("git", "diff", "--cached", "--name-only", "-z", directory=root) == expected)
     run("git", "-c", "user.name=terrytyc", "-c", "user.email=62924565+terrytyc@users.noreply.github.com",
-        "commit", "-qm", "Update encrypted " + path, directory=root)
+        "commit", "-qm", message, directory=root)
     verify_private()
     run("git", "push", remote(), "HEAD:refs/heads/main", directory=root)
     return run("git", "rev-parse", "HEAD", directory=root).decode().strip()
+
+
+def enroll(source, router, identity):
+    """Add just the new device to one verified snapshot, without any SSH session."""
+    requested = target(router)
+    with zipfile.ZipFile(source) as archive:
+        entries = archive.namelist()
+        check(entries, "设备配置包为空。")
+        domain = entries[0].partition("/")[0]
+    check(profile.DOMAIN.fullmatch(domain) and requested.bind(domain) == domain,
+          "配置包顶层目录与指定设备不符。")
+    local = profile.import_zip(source, domain, local_only=True)
+    router_ssh.verify_identity(identity)
+    with checkout() as (root, rev):
+        check(requested.label not in directories(root), "设备代号或域名已登记，禁止覆盖。")
+        common = profile.decrypt_records(domain, read_tree(root), identity)
+        _, _, access = connection_settings(identity, rev)
+        files = profile.expand(common | local, domain, access=access)
+        blobs = {str(relative(domain, name)): profile.seal(domain, name, data, files["authorized_keys"])
+                 for name, data in local.items()}
+        return commit_encrypted(root, rev, blobs, "Register encrypted device profile")
+
+
+def validate_inheritors(root, source, name, data, identity, access):
+    # The same common file can fit one device but overflow a larger profile.
+    # A device override on the other hand will not receive this edit.
+    for directory in directories(root).values():
+        if directory == source:
+            continue
+        records = read_tree(root, directory)
+        if name in records and records[name][0] == directory:
+            continue
+        files = profile.open_for_sync(directory, records, identity)
+        files[name] = data
+        profile.validate(files, directory, access=access)
 
 
 def sync(router, label, scope, name, *, migration_port=None):
     # Only on an explicit request to copy one named file. Never an implicit
     # side effect of building or uploading firmware.
     check(name in profile.DATA or profile.RULE.fullmatch(name), "该路径不允许从设备同步。")
-    router = delivery_config.router_host(router)
-    label = profile.select(router, label)
-    check(label is not None, "未识别设备，请指定配置代号。")
-    scope = label if scope == "device" else scope
-    relative(scope, name)
+    requested = target(router, label)
+    check(scope in ("common", "device"))
+    check(name != DROPBEAR or scope == "common", "设备共用 SSH 管理端口，Dropbear 只能同步到公共层。")
+    if scope == "common":
+        relative(scope, name)
     options = {}
     if migration_port is not None:
         check(name == DROPBEAR and type(migration_port) is int and 1 <= migration_port <= 65535,
               "仅同步 Dropbear 时可显式迁移管理端口。")
         options["migration_port"] = migration_port
-    with snapshot(label) as (root, rev, records):
-        check(scope == label or name not in records or records[name][0] == scope,
+    with snapshot(requested.label) as (root, rev, records):
+        directory = records["domain"][0]
+        router = requested.bind(directory)
+        scope = directory if scope == "device" else scope
+        check(scope == directory or name not in records or records[name][0] == scope,
               "当前设备有同名独立覆盖，不能从它自动更新公共项。")
         if migration_port is not None:
             # The current access record is shared. Do not change the port of
             # another enrolled router as a side effect of a single-file sync.
-            profiles = run("git", "ls-tree", "-z", "--name-only", rev + ":profiles", directory=root)
-            check(profiles == label.encode() + b"\0", "多设备共享管理端口，不能单独迁移。")
+            check(directories(root) == {requested.label: directory}, "多设备共享管理端口，不能单独迁移。")
         with router_ssh.connection(router, router_arch="x86_64", with_identity=True,
                                    profile_revision=rev, **options) as (config, identity, access):
-            files = profile.unseal(label, records, identity, access=access, replacing_dropbear=name == DROPBEAR)
+            files = profile.open_for_sync(directory, records, identity)
             verify_target(config, router, files["domain"].decode().strip())
             # Fixed data paths only. Validate parents too, and cap the read.
             parents = [str(p) for p in Path("/" + name).parents if str(p) != "/"]
@@ -264,20 +376,21 @@ def sync(router, label, scope, name, *, migration_port=None):
                 command = "grep ' # terry-weekly-fstrim$' /etc/crontabs/root | head -c 524289"
             data = read_dhcp(config) if name == "etc/config/dhcp" else read_router(config, checks + command)
             data = profile.normalize(name, data)
-        changes = {}
-        if migration_port is not None and migration_port != access.ssh_port:
-            access = profile.RouterAccess(migration_port, access.admin_name)
-            changes["new_access"] = access
-        if name == DROPBEAR:
-            profile.check_dropbear(data, access)
-        # Explicitly pinning an inherited file is a change even if its current
-        # bytes match common. Subsequent common edits must not follow it.
-        inherited = scope == label and name in records and records[name][0] == "common"
-        if files.get(name) == data and not changes and not inherited:
-            print("配置无变化，未写入。")
-            return
-        files[name] = data
-        profile.validate(files, files["domain"].decode().strip(), access=access)
+            changes = {}
+            if migration_port is not None and migration_port != access.ssh_port:
+                access = profile.RouterAccess(migration_port, access.admin_name)
+                changes["new_access"] = access
+            previous = files.get(name)
+            files[name] = data
+            profile.validate(files, directory, access=access)
+            # Pinning a previously inherited file is a change even if the
+            # bytes match common today. Subsequent common edits must not follow it.
+            inherited = scope == directory and name in records and records[name][0] == "common"
+            if previous == data and not changes and not inherited:
+                print("配置无变化，未写入。")
+                return
+            if scope == "common":
+                validate_inheritors(root, directory, name, data, identity, access)
         print("已同步加密配置", update(root, rev, scope, name, data, files["authorized_keys"], **changes))
 
 
@@ -287,9 +400,13 @@ def main():
     create = actions.add_parser("import-zip", help="仅在空的私库克隆中生成初始密文")
     create.add_argument("source", type=Path)
     create.add_argument("root", type=Path)
+    add = actions.add_parser("enroll-zip", help="将新设备的独立配置加密登记到现有私库，继承公共配置")
+    add.add_argument("source", type=Path)
+    add.add_argument("--router", required=True, help="新设备短名或完整域名")
+    add.add_argument("--identity", required=True, help="已核准的本地 SSH 身份文件路径，可使用内存文件")
     edit = actions.add_parser("sync", help="按明确请求同步单个文件并推送私库")
     edit.add_argument("--router", required=True, help="设备短名、完整域名或临时 IP")
-    edit.add_argument("--profile", help="临时 IP 或其他域名须提供设备代号")
+    edit.add_argument("--profile", help="临时 IP 须提供设备代号")
     edit.add_argument("--scope", choices=("common", "device"), required=True)
     edit.add_argument("--item", required=True)
     edit.add_argument("--migrate-port", action="store_true",
@@ -303,6 +420,8 @@ def main():
             check(re.fullmatch(rb"[1-9][0-9]{0,4}\n?", line), "缺少有效的新管理端口。")
             port = int(line)
         sync(args.router, args.profile, args.scope, args.item, migration_port=port)
+    elif args.action == "enroll-zip":
+        print("已登记新设备", enroll(args.source, args.router, args.identity))
     else:
         verify_private()
         check(run("git", "remote", "get-url", "origin", directory=args.root).strip() == remote().encode())

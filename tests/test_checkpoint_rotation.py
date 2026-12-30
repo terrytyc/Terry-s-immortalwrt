@@ -32,6 +32,7 @@ class RotationTest(unittest.TestCase):
     def setUp(self):
         self.releases, self.artifacts = [], []
         self.responses = {"": {"full_name": storage.REPO, "id": 123}, "/releases": self.releases,
+                          "/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "d" * 40}},
                           "/actions/artifacts": {"artifacts": self.artifacts}}
         self.deleted = []
         self.active_checks, self.busy_after_listing = 0, False
@@ -41,7 +42,7 @@ class RotationTest(unittest.TestCase):
         self.tip = self.enterContext(patch.object(storage.resolver, "checkout_revision", return_value="d" * 40))
         self.compatible = self.enterContext(patch.object(storage.resolver, "compatible_revision", return_value=True))
 
-    def api(self, path="", *, method="GET", missing_ok=False, attempts=3):
+    def api(self, path="", *, method="GET", missing_ok=False, attempts=3, revalidate=None):
         if method == "DELETE":
             self.deleted.append(path)
             return
@@ -818,6 +819,61 @@ class RotationTest(unittest.TestCase):
         self.delete_tag.assert_not_called()
         self.assertEqual(self.output.getvalue().count("Skipping removal"), 2)
 
+    def test_old_cleanup_rerun_cannot_remove_the_last_shared_checkpoints(self):
+        # Both saves belong to the rerun checkout, but only run 1 is an
+        # ancestor of the rewritten main. The old plan must not be applied.
+        self.add("rust", 1, 10, age=5)
+        self.add("toolchain", 1, 11, age=5, artifact=True)
+        self.add("rust", 2, 20)
+        self.add("toolchain", 2, 21)
+        self.tip.return_value = f"{2:040x}"
+        self.assertEqual(self.rotation(), {("release", 10), ("artifact", 11)})
+        env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
+        with patch.dict(os.environ, env), patch.object(storage, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            with self.assertRaisesRegex(ValueError, "tip of main"):
+                storage.main()
+            self.artifacts.clear()
+            with self.assertRaisesRegex(ValueError, "tip of main"):
+                storage.main()
+        self.assertFalse(self.deleted)
+        self.delete_tag.assert_not_called()
+
+    def test_main_changes_after_first_artifact_before_expired_release(self):
+        self.add("rust", 1, 10, age=5, artifact=True)
+        self.add("rust", 2, 20)
+        self.add("source", 3, 30, age=7 * 24)
+
+        def change(path="", **kwargs):
+            result = self.api(path, **kwargs)
+            if self.deleted:
+                self.responses["/git/ref/heads/main"]["object"]["sha"] = "e" * 40
+            return result
+
+        env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
+        with patch.dict(os.environ, env), patch.object(storage, "datetime", wraps=datetime) as clock, \
+                patch.object(storage, "api", side_effect=change):
+            clock.now.return_value = NOW
+            with self.assertRaisesRegex(ValueError, "tip of main"):
+                storage.main()
+        self.assertEqual(self.deleted, ["/actions/artifacts/10"])
+        self.delete_tag.assert_not_called()
+
+    def test_failed_branch_lookup_stops_the_whole_release_batch(self):
+        self.add("source", 1, 10, age=7 * 24)
+        self.add("source", 2, 20, age=7 * 24)
+
+        def fail(path, **kwargs):
+            if path == "/git/ref/heads/main":
+                raise TimeoutError()
+            return self.api(path, **kwargs)
+
+        with patch.object(storage, "api", side_effect=fail) as calls, self.assertRaisesRegex(RuntimeError, "main"):
+            storage.cleanup(self.releases, 123, NOW)
+        self.assertNotIn("/releases/20", [c.args[0] for c in calls.call_args_list])
+        self.assertFalse(self.deleted)
+        self.delete_tag.assert_not_called()
+
     def test_dry_run_and_build_starting_after_listing_prevent_all_writes(self):
         old_source = self.add("source", 1, 10, age=5)
         old_rust = self.add("rust", 1, 11, age=5, artifact=True)
@@ -826,7 +882,9 @@ class RotationTest(unittest.TestCase):
         env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
         with patch.dict(os.environ, env), patch.object(storage, "datetime", wraps=datetime) as clock:
             clock.now.return_value = NOW
-            storage.main(dry_run=True)
+            with patch.object(storage, "require_current_main") as check:
+                storage.main(dry_run=True)
+                check.assert_not_called()
             self.assertIn(old_source["tag_name"], self.output.getvalue())
             self.assertIn(old_rust["name"], self.output.getvalue())
             self.assertFalse(self.deleted)

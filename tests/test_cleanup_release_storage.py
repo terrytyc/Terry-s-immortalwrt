@@ -1,5 +1,6 @@
 import importlib.util
 import io
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +16,7 @@ storage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(storage)
 NOW = datetime(2026, 12, 11, tzinfo=timezone.utc)
 SHA = "a" * 40
+MAIN = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": SHA}}
 
 
 def release(stage="firmware", days=32, draft=False):
@@ -37,6 +39,38 @@ def origin(record):
 
 
 class CleanupTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(storage.resolver, "checkout_revision", return_value=SHA))
+
+    def test_main_revalidation_always_asks_github_and_only_reuses_an_acknowledged_etag(self):
+        def response(ref, etag=None):
+            res = io.BytesIO(json.dumps(ref).encode())
+            res.status = 200
+            res.headers = {"ETag": etag} if etag else {}
+            return res
+
+        def unchanged():
+            return storage.HTTPError("https://example.invalid", 304, "", {}, None)
+
+        moved = dict(MAIN, object={"type": "commit", "sha": "b" * 40})
+        replies = [response(MAIN), response(MAIN, '"v1"'), unchanged(), response(moved, '"v2"'), unchanged()]
+        with patch.dict(os.environ, GH_TOKEN="fixture"), patch.object(storage, "urlopen", side_effect=replies) as calls:
+            cache = {}
+            for _ in range(3):
+                storage.require_current_main(cache)
+            with self.assertRaisesRegex(ValueError, "tip of main"):
+                storage.require_current_main(cache)
+            with self.assertRaisesRegex(RuntimeError, "main"):
+                storage.require_current_main({})
+        self.assertEqual([c.args[0].get_header("If-none-match") for c in calls.call_args_list],
+                         [None, None, '"v1"', '"v1"', None])
+
+    def test_invalid_main_ref_is_never_accepted(self):
+        for ref in (None, [], {}, dict(MAIN, ref="refs/heads/other"), dict(MAIN, object=None),
+                    dict(MAIN, object={"type": "tag", "sha": SHA})):
+            with self.subTest(ref=ref), patch.object(storage, "api", return_value=ref), self.assertRaises(ValueError):
+                storage.require_current_main({})
+
     def test_catalog_get_retries_only_transient_errors(self):
         def http(code):
             return storage.HTTPError("https://example.invalid", code, "", {}, None)
@@ -151,7 +185,7 @@ class CleanupTest(unittest.TestCase):
         r = release(draft=True)
         self.assertIsNone(storage.expired(dict(r, published_at=r["created_at"]), NOW))
 
-    def simulate(self, r, run=None, changes=None, latest=None, *, tag_exists=True):
+    def simulate(self, r, run=None, changes=None, latest=None, *, tag_exists=True, tag_error=None):
         run = origin(r) if run is None else run
         tag = r["tag_name"]
         ref = {"ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": SHA}}
@@ -160,7 +194,9 @@ class CleanupTest(unittest.TestCase):
         actions = []
         winner = {"id": 58, "expired": False}
 
-        def api(path, *, method="GET", missing_ok=False):
+        def api(path, *, method="GET", missing_ok=False, revalidate=None):
+            if path == "/git/ref/heads/main":
+                return MAIN
             if method == "GET" and path == "/actions/artifacts/58":
                 return winner
             if method == "DELETE":
@@ -174,10 +210,17 @@ class CleanupTest(unittest.TestCase):
             self.assertEqual(path, "/git/ref/tags/" + tag)
             return ref if tag_exists else None
 
-        with patch.object(storage, "api", side_effect=api), patch.object(storage, "delete_tag", side_effect=lambda t, s: actions.append((t, s))):
+        with patch.object(storage, "api", side_effect=api), \
+                patch.object(storage, "delete_tag", side_effect=tag_error or (lambda t, s: actions.append((t, s)))):
             plan = {("release", r["id"]): (("artifact", winner),)} if tag.startswith("terry-ci-firmware-") else {}
             storage.cleanup([r], 123, NOW, plan)
         return actions
+
+    def test_immutable_release_warns_about_a_remaining_tag(self):
+        r = dict(release(), immutable=True)
+        with patch("sys.stdout", new_callable=io.StringIO) as output, self.assertRaises(RuntimeError):
+            self.simulate(r, tag_error=OSError("interrupted"))
+        self.assertIn("Check remaining tag " + r["tag_name"] + " against " + SHA, output.getvalue())
 
     def test_drafts_and_published_releases(self):
         ordinary = release()
@@ -270,6 +313,8 @@ class CleanupTest(unittest.TestCase):
         def api(path, **kwargs):
             if overrides and path in overrides:
                 return overrides[path]
+            if path == "/git/ref/heads/main":
+                return MAIN
             for r, a, run in builds:
                 if path == "/git/ref/tags/" + r["tag_name"]:
                     return {"ref": "refs/tags/" + r["tag_name"], "object": {"type": "commit", "sha": SHA}}
@@ -527,6 +572,8 @@ class CleanupTest(unittest.TestCase):
                 return repo
             if method == "DELETE":
                 removed.append(path)
+            elif path == "/git/ref/heads/main":
+                return MAIN
             elif "/workflows/" in path:
                 return {"total_count": 0}
             elif path.startswith("/releases?"):

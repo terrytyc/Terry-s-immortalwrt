@@ -39,26 +39,59 @@ class ProfilePreflight(unittest.TestCase):
                 b" option remarks 'it'\\''s a rule'\n option blank ''\n"
                 b" list domains 'example.org\n#still text; ;\nconfig zone'\n"
                 b' list domains "second; # still quoted" # ignored "\n'
-                b"config rule; option name \\\n 'other'")
+                b"config rule 'second'; option name \\\n'other'")
         self.assertEqual(p.normalize("etc/config/firewall", data), data)
         self.assertEqual(b"".join(raw.encode() for raw, _ in p.uci_lines(data)), data)
         self.assertEqual(p.config_sections(data), [
             ("rule", "option", {"remarks": "it's a rule", "blank": "",
                                 "domains": ["example.org\n#still text; ;\nconfig zone",
                                             "second; # still quoted"]}),
-            ("rule", None, {"name": "other"})])
+            ("rule", "second", {"name": "other"})])
         path = "etc/config/passwall"
         self.validate(path, self.files[path] + data)
         with self.assertRaises(p.ProfileError):
             self.validate(path, self.files[path] + b"option missing\nconfig\n")
 
+    def test_reject_statements_that_libuci_would_read_differently(self):
+        network = self.files[p.NETWORK]
+        wan = b"config interface 'wan'\n option device 'eth0'\n option proto 'pppoe'"
+        self.assertIn(wan, network)
+        for row in (b"config interface wan; option device 'eth0'; option proto pppoe",
+                    b"config interface 'wan'; option device eth0; option proto pppoe",
+                    b"config interface 'wan'; option device \\\n 'eth0'; option proto pppoe",
+                    b"config interface 'wan'; 'option' device eth0 ; option proto pppoe"):
+            with self.subTest(row=row), self.assertRaises(p.ProfileError):
+                self.validate(p.NETWORK, network.replace(wan, row))
+        valid = b"config interface wan ; option device 'eth0'; option proto pppoe;"
+        self.validate(p.NETWORK, network.replace(wan, valid))
+        continued = network.replace(b"device 'eth0'", b'device "eth\\\n0"')
+        self.assertEqual(p.network_template(continued), continued)
+        self.assertEqual(p.config_sections(b"config rule\n option name 'a\\\nb'")[0][2]["name"], "a\\\nb")
+        for row in (b"config rule; option name 'other'", b"config rule ; option name 'other'",
+                    b'config rule\n option name "eth\\2"', b"config rule\n ;"):
+            with self.subTest(row=row), self.assertRaises(p.ProfileError):
+                p.normalize("etc/config/firewall", row)
+        self.assertEqual(p.config_sections(b'config rule\n option name "a\\\\b\\\"c"'),
+                         [("rule", None, {"name": 'a\\b"c'})])
+
+    def test_legacy_dnsmasq_options_are_checked_as_statements(self):
+        path = "etc/config/aghmanager"
+        head = b"config luci 'luci'; option redirect 'none'; "
+        for row in (b"option dnsmasq_owner 'old'", b'list "dnsmasq_server" "old"',
+                    b"option 'dnsmasq_'owner 'old'"):
+            with self.subTest(row=row), self.assertRaisesRegex(p.ProfileError, "ADG"):
+                p.normalize(path, head + row)
+        note = head + b"option remarks 'example\noption dnsmasq_owner old\nend'\n"
+        self.assertEqual(p.normalize(path, note), note)
+
     def test_ddns_matches_only_the_first_service_section(self):
         option = (" option lookup_host '" + DOMAIN + "'\n").encode()
         self.validate(DDNS, b"config ddns 'global'\nconfig service 'main'\n option enabled 1\n"
                       + option + b"config extra\n option lookup_host 'other.invalid'\n")
-        for prefix in (b"config service\nconfig other\n", b"config global 'main'\n",
-                       b"config service\nconfig service\n", b"config service\n option enabled 0\n",
-                       b"config service\n option disabled 1\n"):
+        for prefix in (b"config service\n option enabled 1\nconfig other\n", b"config global 'main'\n",
+                       b"config service\nconfig service\n option enabled 1\n", b"config service\n",
+                       b"config service\n option enabled 0\n", b"config service\n option enabled yes\n",
+                       b"config service\n option enabled 1\n option disabled 1\n"):
             with self.subTest(prefix=prefix), self.assertRaises(p.ProfileError):
                 self.validate(DDNS, prefix + option)
 
@@ -92,15 +125,24 @@ class ProfilePreflight(unittest.TestCase):
                       b"config interface 'guest'\n option device 'eth2.50'\n"
                       b"config bridge-vlan\n option device 'br-lan'\n list ports 'eth1:t'\n"
                       b"config device\n option type 'bridge'\n option name 'br-guest'\n list ports 'eth2.50'\n")
+        for kind in (b"8021q", b"8021ad"):
+            vlan = (b"config device\n option type '" + kind + b"'\n option name 'guest50'\n"
+                    b" option ifname 'eth2'\n option vid '50'\n"
+                    b"config interface 'guest'\n option device 'guest50'\n")
+            with self.subTest(kind=kind):
+                self.validate(p.NETWORK, self.files[p.NETWORK] + vlan)
+                with self.assertRaisesRegex(p.ProfileError, "br-lan"):
+                    direct = vlan.replace(b"device 'guest50'", b"device 'eth2'")
+                    self.validate(p.NETWORK, self.files[p.NETWORK] + direct)
 
     def test_sync_never_writes_invalid_candidate(self):
-        self.enterContext(patch.object(store, "snapshot", return_value=nullcontext(("repo", "rev", {}))))
+        self.enterContext(patch.object(store, "snapshot", return_value=nullcontext(("repo", "rev", {"domain": (DOMAIN, b"mock")}))))
         self.enterContext(patch.object(store.router_ssh, "connection",
                                        return_value=nullcontext(("master", "id", fixture.ACCESS))))
         self.enterContext(patch.object(store, "verify_target"))
         read = self.enterContext(patch.object(store, "read_router"))
         write = self.enterContext(patch.object(store, "update"))
-        self.enterContext(patch.object(p, "unseal", side_effect=lambda *a, **kw: self.files.copy()))
+        self.enterContext(patch.object(p, "open_for_sync", side_effect=lambda *a, **kw: self.files.copy()))
         for path, data in (("etc/config/firewall", b"config zone\n option name 'incomplete\n"),
                            (DDNS, self.files[DDNS].replace(b"config service", b"config service\nconfig other")),
                            (WEB, self.files[WEB].replace(b":443", b":70000")),

@@ -196,9 +196,11 @@ def read_wan(config):
 
 
 def deliver(api, run, attempt, sha, router, *, as_published=False, restore_profile=None, pppoe_only=False):
-    require(sum(map(bool, (as_published, restore_profile, pppoe_only))) <= 1, "所选上传方式互斥。")
-    router = router_profile.delivery_config.router_host(router)
-    label = None if as_published or pppoe_only else router_profile.select(router, restore_profile)
+    require(sum(map(bool, (as_published, restore_profile is not None, pppoe_only))) <= 1, "所选上传方式互斥。")
+    label = None
+    if not (as_published or pppoe_only):
+        requested = profile_store.target(router, restore_profile)
+        label = requested.label
     # SSH inherits the OS offset directly, so avoid buffered read-ahead.
     with ExitStack() as stack:
         original = stack.enter_context(tempfile.TemporaryFile(buffering=0))
@@ -219,10 +221,12 @@ def deliver(api, run, attempt, sha, router, *, as_published=False, restore_profi
         def restore_context():
             # First called from read_fields after the image preflight.
             _, rev, records = stack.enter_context(profile_store.snapshot(label))
+            directory = records["domain"][0]
+            host = requested.bind(directory)
             config, identity, access = stack.enter_context(
-                router_ssh.connection(router, router_arch="x86_64", with_identity=True, profile_revision=rev))
-            files = router_profile.unseal(label, records, identity, access=access)
-            mac = profile_store.verify_target(config, router, files["domain"].decode().strip())
+                router_ssh.connection(host, router_arch="x86_64", with_identity=True, profile_revision=rev))
+            files = router_profile.unseal(directory, records, identity, access=access)
+            mac = profile_store.verify_target(config, host, files["domain"].decode().strip())
             print(f"已核对自动还原配置 {label} @ {rev[:12]}", flush=True)
             return config, files, mac, rev, access
 
@@ -269,7 +273,7 @@ if __name__ == "__main__":
     parser.add_argument("sha")
     parser.add_argument("--router", required=True, help="设备短名、完整域名或临时 IP")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--restore-profile", help="指定私库设备代号，IP 地址交付时需显式指定")
+    mode.add_argument("--restore-profile", help="指定私库设备代号，向临时 IP 交付还原版时必填")
     mode.add_argument("--pppoe-only", action="store_true", help="只加入当前拨号配置，不进行自动还原")
     mode.add_argument("--as-published", action="store_true",
                         help="原样上传发布镜像，不读取或注入路由器拨号设置")
