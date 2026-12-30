@@ -1,0 +1,43 @@
+"""Dispatch one generic Codex build after the caller has verified main and checked active runs."""
+import json
+import os
+import re
+import subprocess
+import sys
+
+
+REPO = "terrytyc/Terry-s-immortalwrt"
+WORKFLOW = f"repos/{REPO}/actions/workflows/build-router.yml/dispatches"
+
+
+def gh_environment():
+    # Keep gh's login and transport settings, never SSH, debugging or provisioning variables.
+    keep = ("PATH", "HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN",
+            "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE")
+    env = {key: os.environ[key] for key in keep if key in os.environ}
+    env.update(GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
+    return env
+
+
+def dispatch(sha):
+    env = gh_environment()
+    body = {"ref": "main", "inputs": {"expected_sha": sha}}
+    raw = subprocess.check_output(
+        ["gh", "api", "--hostname", "github.com", "--method", "POST", WORKFLOW,
+         "-H", "X-GitHub-Api-Version: 2026-03-10", "--input", "-"],
+        input=json.dumps(body).encode(), env=env, stderr=subprocess.DEVNULL, timeout=60)
+    response = json.loads(raw)
+    run = response.get("workflow_run_id") if isinstance(response, dict) else None
+    if type(run) is not int or run <= 0:
+        raise ValueError
+    return run
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or not re.fullmatch("[0-9a-f]{40}", sys.argv[1]):
+        sys.exit("只接受已核实的 main 完整提交 SHA。")
+    try:
+        run_id = dispatch(sys.argv[1])
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError, KeyboardInterrupt):
+        sys.exit("无法确认是否已调度。请先核对 GitHub Actions 运行记录，不要自动重试。")
+    print(f"https://github.com/{REPO}/actions/runs/{run_id}")

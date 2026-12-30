@@ -1,0 +1,50 @@
+name: 各阶段保留最新检查点，长期固件保留一份
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 仅预览清理清单，不删除任何文件或标签
+        type: boolean
+        default: false
+  # Daily cleanup also rotates scheduled checkpoints. A no-op prebuild should not trigger another cleanup.
+  workflow_run:
+    workflows: ["一键更新源码并编译", "Build ImmortalWrt"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: release-storage-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: >-
+      github.repository == 'terrytyc/Terry-s-immortalwrt' && github.repository_id == '1489333502' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - name: Test checkpoint and firmware retention
+        run: |
+          python3 tests/test_checkpoint_rotation.py
+          python3 tests/test_cleanup_release_storage.py
+          python3 tests/test_resolve_checkpoint.py
+      - name: Rotate verified firmware and per-stage checkpoints
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW: ${{ inputs.dry_run || false }}
+        run: |
+          args=()
+          if [[ "$PREVIEW" == true ]]; then args+=(--dry-run); fi
+          python3 scripts/cleanup-release-storage.py "${args[@]}"

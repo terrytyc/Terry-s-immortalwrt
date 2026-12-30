@@ -1,0 +1,111 @@
+#!/bin/sh
+# Manual recovery for a cold APK cache when the PassWall mirror is down.
+set -eu
+set -o pipefail
+export LC_ALL=C
+share=/usr/share/terry-passwall
+feed=/etc/apk/repositories.d/passwall.list
+index="$share/packages.adb"
+online="$share/online.list"
+
+fail() { echo "$*" >&2; exit 1; }
+local_feed() { printf '@passwall file://%s\n' "$index"; }
+state() {
+    if [ -f "$feed" ] && [ ! -L "$feed" ]; then
+        if cmp -s "$online" "$feed"; then echo online; return; fi
+        if local_feed | cmp -s - "$feed"; then echo offline; return; fi
+    fi
+    fail "PassWall 源列表缺失或已自定义，未作修改。"
+}
+
+# APK checks every world tag even for a targeted simulation. Feed it only
+# the other tags that world needs, keeping ordinary and remote PassWall feeds
+# out of this check. Let APK resolve repository variables and verify indexes.
+tagged_feeds() {
+    local file name
+    {
+        if [ -f /etc/apk/repositories ]; then awk 1 /etc/apk/repositories; fi
+        # APK sorts by basename, with /etc overriding /lib for identical names.
+        for file in /etc/apk/repositories.d/*.list /lib/apk/repositories.d/*.list; do
+            if [ -f "$file" ]; then printf '%s\n' "${file##*/}"; fi
+        done | sort -u | while IFS= read -r name; do
+            [ "$name" != passwall.list ] || continue
+            file="/etc/apk/repositories.d/$name"
+            [ -e "$file" ] || file="/lib/apk/repositories.d/$name"
+            awk 1 "$file" || exit 1
+        done
+    } | awk '
+        FILENAME == ARGV[1] {
+            for (i = 1; i <= NF; i++)
+                if (match($i, /@[^<>=~]+/)) tags[substr($i, RSTART, RLENGTH)] = 1
+            next
+        }
+        $1 == "set" {print; next}
+        {
+            tag = ($1 ~ /^(ndx|v2|v3)$/) ? $2 : $1
+            if (tag != "@passwall" && tag in tags) print
+        }
+    ' /etc/apk/world -
+}
+
+case "${1:-}" in
+    status) state; exit ;;
+    offline|online) ;;
+    *) fail '用法: terry-passwall-feed status|offline|online' ;;
+esac
+[ "$#" = 1 ] || fail "只接受一个操作。"
+# Use LuCI's transaction lock. Never rewrite another repository or APK world.
+exec 9>/tmp/ipkg.lock
+flock -n 9 || fail "软件包管理器繁忙，请稍后再试。"
+before=$(state)
+[ "$before" != "$1" ] || exit 0
+if [ "$1" = offline ]; then
+    apk --no-network verify "$index" >/dev/null 2>&1 || fail "备用索引签名无效，未作修改。"
+    snapshot() {
+        apk --no-network --repositories-file /dev/null --repository "$(local_feed)" "$@"
+    }
+    # Do not let a future expansion of this feed expose unrelated packages.
+    names=$(snapshot query --from repositories --available --all-matches --fields name '*' 2>&1) ||
+        fail "无法读取备用索引，未作修改。"
+    [ "$names" = "$(printf 'Name: luci-app-passwall\n\nName: luci-i18n-passwall-zh-cn')" ] ||
+        fail "备用索引应仅含 PassWall 主包和中文包，未作修改。"
+    # The signed snapshot contains metadata only. Do not activate it if it
+    # would offer an upgrade, including a newer translation without its app.
+    if ! plan=$(snapshot --simulate --no-progress upgrade --no-self-upgrade 2>&1); then
+        case "$plan" in
+            *'missing repository tags.'*) ;;
+            *) fail "无法核实备用索引，未作修改。" ;;
+        esac
+        # Use cached indexes only. Unrelated tagged packages may have updates
+        # of their own, so ask APK to upgrade only the two PassWall packages.
+        plan=$(tagged_feeds 2>/dev/null | apk --no-network --cache --no-cache-predownload \
+            --repositories-file /dev/stdin --repository "$(local_feed)" --simulate --no-progress \
+            upgrade --no-self-upgrade luci-app-passwall luci-i18n-passwall-zh-cn 2>&1) ||
+            fail "无法离线核实其他来源标签，请检查对应软件源及本地索引，未作修改。"
+    fi
+    case "$plan" in
+        *'
+'*) fail "备用索引会改变已安装的软件包或存在警告，未作修改。" ;;
+        'OK: '*) ;;
+        *) fail "无法确认升级计划，未作修改。" ;;
+    esac
+fi
+
+tmp=$(mktemp "$feed.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+if [ "$1" = offline ]; then
+    local_feed >"$tmp"
+else
+    [ -s "$online" ] && [ ! -L "$online" ] || fail "找不到原始源列表，未作修改。"
+    cat "$online" >"$tmp"
+fi
+chmod 0644 "$tmp"
+[ "$(state)" = "$before" ] || fail "源列表已变化，未作修改。"
+mv -f "$tmp" "$feed"
+if [ "$1" = offline ]; then
+    echo "已暂停三个 PassWall 远程源，仅保留本地签名索引。请刷新软件列表。"
+    echo "网络恢复后请执行 terry-passwall-feed online 并再次刷新。"
+else
+    echo "已恢复三个 PassWall 远程源，请刷新软件列表。"
+fi

@@ -1,0 +1,344 @@
+name: Assemble ImmortalWrt firmware
+
+on:
+  workflow_call:
+    inputs:
+      source-ref:
+        required: true
+        type: string
+      base-ref:
+        required: true
+        type: string
+      llvm-status:
+        required: true
+        type: string
+      rust-ref:
+        required: true
+        type: string
+      packages-key:
+        required: true
+        type: string
+      partial-key:
+        required: true
+        type: string
+    secrets:
+      PACKAGE_CHECKPOINT_KEY:
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      GITHUB_REPOSITORY_VISIBILITY: ${{ github.event.repository.private && 'private' || 'public' }}
+      PACKAGES_KEY: ${{ inputs.packages-key }}
+      PARTIAL_KEY: ${{ inputs.partial-key }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/runner-setup
+
+      - name: Install checkpoint tools and image dependencies as needed
+        run: |
+          tools=(python3-cryptography)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then tools+=(libarchive-tools mtools); fi
+          sudo apt-get install -y --no-install-recommends "${tools[@]}"
+
+      - name: Prepare Intel early microcode from the latest stable release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/intel-microcode.py prepare "$RUNNER_TEMP/intel-ucode"
+
+      - name: Restore sources and compilers
+        uses: ./.github/actions/restore-build
+        with:
+          source-ref: ${{ inputs.source-ref }}
+          base-ref: ${{ inputs.base-ref }}
+          rust-ref: ${{ inputs.rust-ref }}
+
+      - name: Verify the restored Rust compiler
+        run: |
+          shopt -s nullglob
+          compilers=("$SOURCE_DIR"/staging_dir/target-*/host/bin/rustc)
+          if (( ${#compilers[@]} != 1 )) || [[ ! -x "${compilers[0]}" ]]; then
+            echo '::error::Expected one restored executable Rust compiler.'
+            exit 1
+          fi
+          rustc=${compilers[0]}
+          "$rustc" --version
+          target_libdir=$("$rustc" --print target-libdir --target x86_64-unknown-linux-musl)
+          std=("$target_libdir"/libstd-*.rlib)
+          if (( ${#std[@]} == 0 )); then
+            echo '::error::Restored Rust compiler is missing the x86_64 musl standard library.'
+            exit 1
+          fi
+
+      - name: Find compatible compiled packages
+        id: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/resolve-toolchain-checkpoint.py --package-candidate
+
+      - name: Download matching compiled packages
+        id: download
+        if: steps.packages.outputs.backend == 'artifact'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.packages.outputs.run-id }}
+          artifact-ids: ${{ steps.packages.outputs.packages-id }}
+          path: ${{ runner.temp }}/prior-packages
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Download compiled packages from the release
+        id: download-release
+        if: steps.packages.outputs.backend == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.packages.outputs.packages-id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/prior-packages"
+          python3 scripts/release-payload.py download "$RELEASE_ID" "$RUNNER_TEMP/prior-packages/state.tar.zst" || {
+            rc=$?
+            # Only an explicit content rejection permits a fallback to source.
+            if (( rc != 65 )); then exit "$rc"; fi
+            echo 'rejected=true' >> "$GITHUB_OUTPUT"
+            echo '::warning::Package checkpoint payload rejected. Rebuilding packages from source.'
+            echo '软件包检查点内容校验失败，已放弃恢复，改从源码编译。' >> "$GITHUB_STEP_SUMMARY"
+          }
+
+      # Only an interrupted download needs a new receipt. Reusing a successful
+      # earlier attempt must leave its original publication date unchanged.
+      - name: Record the compiler tree for a download retry
+        id: resume
+        if: >-
+          github.event_name == 'workflow_dispatch' && steps.packages.outputs.run-id == github.run_id &&
+          steps.packages.outputs.download-retry == 'true' && steps.download-release.outputs.rejected != 'true'
+        continue-on-error: true
+        run: /usr/bin/python3 scripts/package-checkpoint.py baseline
+
+      - name: Restore the compiled packages
+        id: exact
+        if: steps.packages.outputs.mode == 'exact' && steps.download-release.outputs.rejected != 'true'
+        env:
+          PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
+          PRIOR_SHA: ${{ steps.packages.outputs.sha }}
+          PRIOR_RUN_ID: ${{ steps.packages.outputs.run-id }}
+          PRIOR_ATTEMPT: ${{ steps.packages.outputs.attempt }}
+        run: /usr/bin/python3 scripts/package-checkpoint.py try-restore "$RUNNER_TEMP/prior-packages/state.tar.zst"
+
+      # A previously validated exact hit needs no new signing operation.
+      - name: Record the compiler tree before building packages
+        id: baseline
+        if: steps.exact.outputs.restored != 'true'
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+        run: /usr/bin/python3 scripts/package-checkpoint.py baseline
+
+      - name: Rebuild changed independent packages from a verified checkpoint
+        id: rebuilt
+        if: steps.packages.outputs.mode == 'partial' && steps.download-release.outputs.rejected != 'true'
+        env:
+          PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
+          PRIOR_SHA: ${{ steps.packages.outputs.sha }}
+          PRIOR_RUN_ID: ${{ steps.packages.outputs.run-id }}
+          PRIOR_ATTEMPT: ${{ steps.packages.outputs.attempt }}
+          PRIOR_PACKAGES_KEY: ${{ steps.packages.outputs.candidate-key }}
+        run: /usr/bin/python3 scripts/package-checkpoint.py try-restore-partial "$RUNNER_TEMP/prior-packages/state.tar.zst"
+
+      - name: Remove the downloaded packages archive
+        if: steps.packages.outputs.mode != ''
+        run: rm -rf -- "$RUNNER_TEMP/prior-packages"
+
+      - name: Compile the firmware packages from source
+        if: >-
+          steps.packages.outputs.mode == '' || steps.download-release.outputs.rejected == 'true' ||
+          steps.exact.outputs.restored == 'false' || steps.rebuilt.outputs.restored == 'false'
+        run: bash scripts/compile-firmware-packages.sh
+
+      - name: Pack the compiled packages before provisioning
+        id: pack
+        if: steps.baseline.outcome == 'success' || (steps.resume.outcome == 'success' && steps.exact.outputs.restored == 'true')
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
+          SAVE_MODE: ${{ steps.rebuilt.outputs.restored == 'true' && 'save-refreshed' || 'save' }}
+        run: |
+          env -u PACKAGE_CHECKPOINT_KEY bash scripts/prepare-image-space.sh "$SOURCE_DIR" --prune-only
+          /usr/bin/python3 scripts/package-checkpoint.py "$SAVE_MODE" "$RUNNER_TEMP/state.tar.zst"
+          # Authenticate and restore these exact bytes before save-state removes its local copy.
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            PRIOR_SHA="$GITHUB_SHA" PRIOR_RUN_ID="$GITHUB_RUN_ID" PRIOR_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+              /usr/bin/python3 scripts/package-checkpoint.py restore "$RUNNER_TEMP/state.tar.zst"
+          fi
+
+      - name: Save the compiled packages checkpoint
+        id: save
+        if: steps.pack.outcome == 'success'
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: ./.github/actions/save-state
+        with:
+          stage: packages
+          cache-key: ${{ inputs.packages-key }}
+          partial-key: ${{ inputs.partial-key }}
+
+      - name: Release the local packages archive
+        if: github.event_name == 'workflow_dispatch' && (steps.exact.outputs.restored != 'true' || steps.resume.outcome == 'success')
+        env:
+          SAVED: ${{ steps.save.outcome }}
+        run: |
+          rm -f -- "$RUNNER_TEMP/state.tar.zst"
+          if [[ "$SAVED" != success ]]; then
+            echo '::warning::Compiled packages could not be cached for the next build.'
+          fi
+
+      # Selection replaces files in the runner tree, so it must follow the immutable checkpoint.
+      - name: Validate the precompiled packages
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXACT: ${{ steps.exact.outputs.restored }}
+          SAVED: ${{ steps.save.outcome }}
+          SAVED_REF: ${{ steps.save.outputs.ref }}
+        run: |
+          if [[ "$EXACT" != true && ( "$SAVED" != success || -z "$SAVED_REF" ) ]]; then
+            echo '::error::Precompilation did not produce a saved package checkpoint.'
+            exit 1
+          fi
+          python3 scripts/prefer-stable-apks.py "$SOURCE_DIR"
+          count=$(jq -er '.packages | arrays | length | select(. > 0)' "$SOURCE_DIR/.terry-apk-origins.json")
+          echo "已校验 $count 个 APK 的来源及离线安装依赖。未组装固件。" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$EXACT" == true ]]; then
+            echo '复用整套软件包检查点，原到期时间不变。' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Plan weekly second boot on the generic image
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.pppoe_username == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/prebuild-plan.py --reboot
+
+      - name: Validate and collect the firmware
+        if: github.event_name == 'workflow_dispatch'
+        id: delivery
+        uses: ./.github/actions/assemble-firmware
+
+      - name: Verified weekly second boot
+        if: github.event_name == 'workflow_dispatch' && steps.delivery.outcome == 'success' && env.TERRY_REBOOT_TEST == '1'
+        run: echo '本周已通过同一虚拟磁盘的二次启动验收。' >> "$GITHUB_STEP_SUMMARY"
+
+      # Pin the actual inputs even on a full cache hit, when no new package was saved.
+      # Only the separate save confirmation below can authorize reuse of a failed build.
+      # A partial rebuild still needs its parent if saving the new archive failed.
+      - name: Retry inputs source ${{ fromJSON(inputs.source-ref).backend }}/${{ fromJSON(inputs.source-ref).id }} packages ${{ (steps.exact.outputs.restored == 'true' || (steps.rebuilt.outputs.restored == 'true' && (steps.save.outcome != 'success' || steps.save.outputs.ref == ''))) && format('{0}/{1}', steps.packages.outputs.backend, steps.packages.outputs.packages-id) || 'none' }}
+        if: github.event_name == 'workflow_dispatch' && failure() && steps.delivery.outcome == 'failure' &&
+          (env.TERRY_TRANSFER_FAILED == 'APK' || env.TERRY_TRANSFER_FAILED == 'Geo')
+        run: echo '下载中断，已记录重试所用的检查点。' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Confirm a retryable APK or Geo download failure
+        if: github.event_name == 'workflow_dispatch' && failure() && steps.delivery.outcome == 'failure' &&
+          (env.TERRY_TRANSFER_FAILED == 'APK' || env.TERRY_TRANSFER_FAILED == 'Geo') &&
+          steps.save.outcome == 'success' && steps.save.outputs.ref != ''
+        run: echo '已保留本次软件包，可在同一次运行中重试下载并重新验收。' >> "$GITHUB_STEP_SUMMARY"
+
+      # Record the exact, fully restored copies for future probes and retry accounting.
+      # No new checkpoint is published and the original save date is unchanged.
+      - name: Verified toolchain ${{ fromJSON(inputs.base-ref).run }}/${{ fromJSON(inputs.base-ref).attempt }} ${{ fromJSON(inputs.base-ref).backend }}/${{ fromJSON(inputs.base-ref).id }}
+        if: fromJSON(inputs.base-ref).run == github.run_id
+        env:
+          PRODUCER_SHA: ${{ fromJSON(inputs.base-ref).sha }}
+        run: test "$PRODUCER_SHA" = "$GITHUB_SHA"
+
+      - name: Verified rust ${{ fromJSON(inputs.rust-ref).run }}/${{ fromJSON(inputs.rust-ref).attempt }} ${{ fromJSON(inputs.rust-ref).backend }}/${{ fromJSON(inputs.rust-ref).id }}
+        if: fromJSON(inputs.rust-ref).run == github.run_id
+        env:
+          PRODUCER_SHA: ${{ fromJSON(inputs.rust-ref).sha }}
+        run: test "$PRODUCER_SHA" = "$GITHUB_SHA"
+
+      - name: Compare verified components with the previous firmware
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REUSED: ${{ fromJSON(inputs.base-ref).run != github.run_id || fromJSON(inputs.base-ref).attempt != github.run_attempt }}
+          BASE_SOURCE_ATTEMPT: ${{ fromJSON(inputs.base-ref).run == github.run_id && fromJSON(inputs.base-ref).attempt != github.run_attempt && fromJSON(inputs.base-ref).attempt || '' }}
+          LLVM_STATUS: ${{ inputs.llvm-status }}
+          RUST_REUSED: ${{ fromJSON(inputs.rust-ref).run != github.run_id || fromJSON(inputs.rust-ref).attempt != github.run_attempt }}
+          RUST_SOURCE_ATTEMPT: ${{ fromJSON(inputs.rust-ref).run == github.run_id && fromJSON(inputs.rust-ref).attempt != github.run_attempt && fromJSON(inputs.rust-ref).attempt || '' }}
+          PACKAGE_EXACT: ${{ steps.download-release.outputs.rejected == 'true' && steps.packages.outputs.mode == 'exact' && 'false' || steps.exact.outputs.restored }}
+          PACKAGE_PARTIAL: ${{ steps.download-release.outputs.rejected == 'true' && steps.packages.outputs.mode == 'partial' && 'false' || steps.rebuilt.outputs.restored }}
+        run: python3 scripts/component-report.py "$RUNNER_TEMP/firmware-artifact" --github
+
+      - name: Report package reuse
+        if: github.event_name == 'workflow_dispatch' && (steps.exact.outputs.restored == 'true' || steps.rebuilt.outputs.restored == 'true')
+        env:
+          SOURCE_RUN: ${{ steps.packages.outputs.run-id }}
+          REUSE: ${{ steps.packages.outputs.mode == 'exact' && '整套软件包已复用' || '已复用经校验的软件包，并重建发生变更的独立包' }}
+        run: echo "$REUSE。来源运行 $SOURCE_RUN，本次镜像已通过单口、双口和四口验收。" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Name the verified firmware bundle
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          shopt -s nullglob
+          images=("$RUNNER_TEMP/firmware-artifact/"*.img.gz)
+          (( ${#images[@]} == 1 ))
+          name=${images[0]##*/}
+          name=${name%.img.gz}
+          [[ $name =~ ^terry-immortalwrt-[0-9]+\.[0-9]+\.[0-9]+-x86_64_ext4_efi-[0-9]{8}$ ]]
+          echo "FIRMWARE_NAME=$name" >> "$GITHUB_ENV"
+          # Releases are isolated by attempt tag. Actions retries share the same run.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then name="$name-attempt-$GITHUB_RUN_ATTEMPT"; fi
+          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
+
+      - name: Publish the verified firmware to GitHub Releases
+        if: github.event_name == 'workflow_dispatch'
+        id: release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          zipfile="$RUNNER_TEMP/$FIRMWARE_NAME.zip"
+          (cd "$RUNNER_TEMP/firmware-artifact" && zip -q -0 "$zipfile" ./*)
+          python3 scripts/release-payload.py upload "$tag" "$zipfile" --filename "$FIRMWARE_NAME.zip" \
+            --components "$RUNNER_TEMP/firmware-artifact/components.json"
+
+      - name: Save a temporary Actions artifact if publication failed
+        id: artifact
+        if: github.event_name == 'workflow_dispatch' && steps.release.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/firmware-artifact/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Link the firmware bundle
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PROVISIONED: ${{ github.event.inputs.pppoe_username != '' }}
+          DOWNLOAD_URL: ${{ steps.release.outcome == 'success' && steps.release.outputs.release-url || steps.artifact.outputs.artifact-url }}
+        run: |
+          [[ "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts/"* ||
+             "$DOWNLOAD_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/terry-ci-firmware-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
+          provision='未预置 PPPoE 账号和密码'
+          if [[ "$PROVISIONED" == true ]]; then provision='已预置本次 PPPoE 账号和密码'; fi
+          printf '[下载已验收的固件 %s](%s)（%s）。\n' "$FIRMWARE_NAME" "$DOWNLOAD_URL" "$provision" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$DOWNLOAD_URL" == */releases/tag/* ]]; then
+            echo 'GitHub Release 只保留最新一份验收成功的固件。' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '::warning::Release unavailable. The temporary firmware artifact expires in 7 days.'
+            echo '本次固件已转存到 Actions，请在 7 天内下载。上一份已验证的 Release 会继续保留。' >> "$GITHUB_STEP_SUMMARY"
+          fi

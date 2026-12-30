@@ -1,0 +1,152 @@
+#!/bin/sh
+# No networking here. The 98 hook runs before PPPoE and service startup.
+set -eu
+umask 077
+export LC_ALL=C
+slot=/etc/terry-restore.bin
+pending=/etc/terry-restore.pending
+fresh=/etc/.terry-network-pending
+[ "$(id -u)" = 0 ]
+[ -f "$slot" ] && [ ! -L "$slot" ] || exit 1
+# Some targets have no stat applet. Only inspect the numeric fields of ls.
+length=$(ls -ldn "$slot" | awk '
+	NR == 1 && $1 == "-rw-------" && $2 == 1 && $3 == 0 && $4 == 0 && $5 <= 4194304 { print $5; ok=1 }
+	END { exit !(ok && NR == 1) }')
+[ ! -e "$pending" ] && [ ! -L "$pending" ] || exit 1
+
+IFS=' ' read -r magic size digest extra < "$slot"
+[ "$magic" = TERRY1 ] && [ -z "$extra" ] && [ "${#digest}" = 64 ] || exit 1
+case "$digest" in *[!0-9a-f]*) exit 1 ;; esac
+case "$size" in ''|0*|*[!0-9]*) exit 1 ;; esac
+[ "${#size}" -le 7 ] && [ "$size" -le 4190208 ] && [ "$size" -ge 1536 ] &&
+	[ $((size % 512)) -eq 0 ] && [ "$length" -eq $((size + 4096)) ] || exit 1
+[ -f "$fresh" ] && [ ! -L "$fresh" ] && [ ! -s "$fresh" ] &&
+	[ ! -e "$fresh.intent" ] && [ ! -L "$fresh.intent" ] || exit 1
+# A selective sysupgrade backup need not include /etc/config/network.
+# 80_mount_root extracts these archives and S95done removes them later.
+for backup in /sysupgrade.tgz /tmp/sysupgrade.tar; do
+	[ ! -e "$backup" ] && [ ! -L "$backup" ] || exit 1
+done
+
+work=$(mktemp -d /etc/.terry-restore.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+stage=$work/profile
+mkdir "$stage"
+dd if="$slot" of="$work/data" bs=512 skip=8 count=$((size / 512))
+sum=$(sha256sum < "$work/data")
+[ "${sum%% *}" = "$digest" ]
+
+# The uploader generates a flat list of ordinary USTAR members. Reject links,
+# unexpected top-level entries, duplicates and any tar path rewrite warnings.
+tar -tvf "$work/data" > "$work/list" 2>"$work/errors"
+[ ! -s "$work/errors" ]
+awk '
+	NF != 6 || $1 != "-rw-------" || $2 != "0/0" || $6 !~ /^[a-zA-Z0-9_.\/-]+$/ ||
+		$6 ~ /(^|\/)\./ || $6 ~ /\/\/|\/$/ || seen[$6]++ { exit 1 }
+	$6 !~ /^(etc|usr|www)\// && $6 !~ /^(admin|admin_name|authorized_keys|domain|device)$/ { exit 1 }
+	END { if (!seen["admin"] || !seen["admin_name"] || !seen["authorized_keys"] || !seen["domain"] || !seen["device"]) exit 1 }
+' "$work/list"
+tar -xf "$work/data" -C "$stage"
+for file in admin admin_name authorized_keys device domain; do
+	[ -f "$stage/$file" ] && [ -s "$stage/$file" ] && [ ! -L "$stage/$file" ] || exit 1
+	# Require a single LF-terminated record. A truncated read or embedded NUL
+	# must not let a different byte string pass the text checks below.
+	tr -d '\000' < "$stage/$file" | awk 'NR == 1 { print; exit }' | cmp -s - "$stage/$file"
+done
+grep -Eq '^[a-z_][a-z0-9_-]{0,30}$' "$stage/admin_name"
+if grep -Fxq root "$stage/admin_name"; then exit 1; fi
+grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' "$stage/device"
+grep -Eq '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]*[a-z0-9])?$' "$stage/domain"
+awk 'NF != 2 || $1 != "ssh-ed25519" || length($2) != 68 || $2 !~ /^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+\/]+$/ { exit 1 }' "$stage/authorized_keys"
+grep -Eq '^\$5\$(rounds=[1-9][0-9]{3,8}\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{43}$|^\$6\$(rounds=[1-9][0-9]{3,8}\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}$' "$stage/admin"
+
+# Match the address before any configuration can override the WAN device.
+for wait in 1 2 3 4 5; do
+	[ ! -r /sys/class/net/eth0/address ] || break
+	sleep 1
+done
+# Use the same permanent identity as the uploader, even if WAN had a cloned
+# address. addr_assign_type 0 is the kernel's NET_ADDR_PERM.
+permanent=$(ethtool -P eth0 2>/dev/null) || permanent=
+case "$permanent" in
+	'Permanent address: '??:??:??:??:??:??) actual=${permanent##* } ;;
+	*) [ "$(cat /sys/class/net/eth0/addr_assign_type)" = 0 ] || exit 1
+	   IFS= read -r actual < /sys/class/net/eth0/address ;;
+esac
+case "$actual" in 00:00:00:00:00:00|?[13579bdf]:*) exit 1 ;; esac
+[ "$actual" = "$(cat "$stage/device")" ]
+
+# Read both private fields from files only. Check the existing account in
+# both databases before installing either of the two prepared replacements.
+for file in /etc/passwd /etc/shadow; do
+	[ -f "$file" ] && [ ! -L "$file" ] || exit 1
+done
+awk -F: -v pw="$work/passwd" -v sp="$work/shadow" '
+	BEGIN { OFS=":" }
+	FILENAME == ARGV[1] { login=$0; next }
+	FILENAME == ARGV[2] { hash=$0; next }
+	FILENAME == ARGV[3] {
+		if ($1 == "root" || $1 == login) {
+			if (NF != 7 || $2 != "x" || $3 != "0" || $4 !~ /^[0-9]+$/ ||
+			    $6 !~ /^\// || $7 !~ /^\//) exit 1
+			if ($1 == login) { if (++old_pw > 1) exit 1; next }
+			if (++roots_pw > 1) exit 1
+			account=login ":x:0:" $4 "::" $6 ":" $7
+		}
+		print > pw
+		next
+	}
+	$1 == "root" {
+		if (++roots_sp > 1 || NF != 9 || !length(hash)) exit 1
+		$2=hash
+		print > sp
+		$1=login
+		admin=$0
+		next
+	}
+	$1 == login { if (++old_sp > 1 || NF != 9) exit 1; next }
+	{ print > sp }
+	END {
+		if (roots_pw != 1 || roots_sp != 1 || old_pw != old_sp) exit 1
+		print account > pw
+		print admin > sp
+		if (close(pw) || close(sp)) exit 1
+	}
+' "$stage/admin_name" "$stage/admin" /etc/passwd /etc/shadow
+
+[ ! -L /etc/dropbear ] && [ ! -L /etc/dropbear/authorized_keys ] || exit 1
+mkdir -p /etc/dropbear
+[ ! -e /etc/dropbear/authorized_keys ] || [ -f /etc/dropbear/authorized_keys ] || exit 1
+chmod 0644 "$work/passwd"
+chmod 0600 "$work/shadow" "$stage/authorized_keys"
+rm -f "$stage/admin" "$stage/admin_name" "$slot"
+: > "$stage/ready"
+
+# Keep the old inodes (permissions included) in the private /etc workspace.
+# A failed link aborts before the first change. Publish ready only after all
+# three renames succeed, and undo completed renames if the handoff fails.
+ln /etc/shadow "$work/old-shadow"
+ln /etc/passwd "$work/old-passwd"
+keys=/etc/dropbear/authorized_keys
+if [ -f "$keys" ]; then ln "$keys" "$work/old-keys"; fi
+if mv -f "$work/shadow" /etc/shadow &&
+	mv -f "$work/passwd" /etc/passwd &&
+	mv -f "$stage/authorized_keys" "$keys" &&
+	mv "$stage" "$pending"; then
+	exit 0
+fi
+
+# On this single filesystem a missing source identifies a completed rename.
+# Keep trying the remaining files even if an independent rollback fails.
+failed=0
+if [ ! -e "$stage/authorized_keys" ]; then
+	if [ -f "$work/old-keys" ]; then
+		mv -f "$work/old-keys" "$keys" || failed=1
+	else
+		rm -f "$keys" || failed=1
+	fi
+fi
+[ -e "$work/passwd" ] || mv -f "$work/old-passwd" /etc/passwd || failed=1
+[ -e "$work/shadow" ] || mv -f "$work/old-shadow" /etc/shadow || failed=1
+[ "$failed" = 0 ] || mkdir -m 0700 /var/run/terry-restore-login-incomplete
+exit 1

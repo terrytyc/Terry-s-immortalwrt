@@ -1,0 +1,6 @@
+terry_mark_fresh_network() {
+	# 80_mount_root restores saved configuration. 82_config_generate creates network.
+	[ -s /etc/config/network ] || : > /etc/.terry-network-pending
+}
+
+boot_hook_add preinit_main terry_mark_fresh_network

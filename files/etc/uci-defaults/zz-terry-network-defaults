@@ -1,0 +1,166 @@
+#!/bin/sh
+
+pending=/etc/.terry-network-pending
+[ -f "$pending" ] || exit 0
+# A failed uci-defaults script does not stop the defaults loop. Resume only
+# after PPPoE and never replay a completed package over later admin changes.
+case "$(cat "$pending")" in
+	pppoe-ready) remaining="network dhcp firewall" ;;
+	network-ready) remaining="dhcp firewall" ;;
+	dhcp-ready) remaining=firewall ;;
+	firewall-ready) remaining= ;;
+	*) exit 1 ;;
+esac
+
+# The UCI file and the progress marker cannot be renamed together. If a
+# previous boot stopped between them, never replay defaults over a changed
+# file. An unchanged file is safe to retry. Keep no copy of the config.
+write_progress() {
+	local tmp
+	tmp=$(mktemp "$pending.XXXXXX") || exit 1
+	echo "$2" > "$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; exit 1; }
+}
+intent=$pending.intent
+if [ -f "$intent" ]; then
+	read -r package before < "$intent" || exit 1
+	case "$package" in network|dhcp|firewall) ;; *) exit 1 ;; esac
+	[ "${#before}" = 64 ] || exit 1
+	case "$before" in *[!0-9a-f]*) exit 1 ;; esac
+	if [ "$package" = "${remaining%% *}" ]; then
+		current=$(sha256sum < "/etc/config/$package") || exit 1
+		if [ "${current%% *}" != "$before" ]; then
+			write_progress "$pending" "$package-ready"
+			remaining=${remaining#"$package"}
+		fi
+	fi
+	rm -f "$intent" || exit 1
+fi
+
+find_lan_bridge() {
+	local name type
+	config_get name "$1" name
+	config_get type "$1" type
+	if [ "$name" = br-lan ] && [ "$type" = bridge ]; then
+		lan_bridge="network.$1"
+	fi
+}
+
+stage_uci() { uci -q -t "$stage" "$@"; }
+delete_if_present() {
+	local parent listing key
+	if stage_uci get "$1" >/dev/null; then
+		stage_uci delete "$1" || exit 1
+		return
+	fi
+	# A failed get can also mean a read error. Confirm absence in the same
+	# staged package or section before adding defaults or marking it complete.
+	parent=${1%.*}
+	listing=$(stage_uci show "$parent") || exit 1
+	case "$listing" in "${1%%.*}."?*=*) ;; *) exit 1 ;; esac
+	key=$1
+	# The printed section name may differ from its anonymous UCI selector.
+	case "$parent" in *.*) key="${listing%%=*}.${1##*.}" ;; esac
+	case "
+$listing" in *"
+$key="*) exit 1 ;; esac
+}
+set_options() {
+	local setting
+	for setting do
+		stage_uci set "$setting" || exit 1
+	done
+}
+
+lan_ports() {
+	local path port
+	for path in /sys/class/net/eth[1-9]*; do
+		[ -d "$path" ] || continue
+		port=${path##*/}
+		case "${port#eth}" in *[!0-9]*) continue ;; esac
+		echo "$port"
+	done
+}
+
+stage_network() {
+	local ports
+	. /lib/functions.sh
+	lan_bridge=
+	config_load network || exit 1
+	config_foreach find_lan_bridge device
+	[ -n "$lan_bridge" ] || exit 1
+
+	# One driver can finish before another even starts. Wait the full
+	# discovery window on fresh installs, then take one snapshot.
+	sleep 5 || exit 1
+	ports=$(lan_ports)
+	delete_if_present "$lan_bridge.ports"
+	for port in $ports; do
+		stage_uci add_list "$lan_bridge.ports=$port" || exit 1
+	done
+	for option in network.wan6 network.lan.ip6assign network.globals.ula_prefix; do
+		delete_if_present "$option"
+	done
+	set_options \
+		"$lan_bridge.igmp_snooping=1" \
+		"$lan_bridge.stp=0" \
+		"$lan_bridge.bridge_empty=1" \
+		"$lan_bridge.ipv6=0" \
+		network.terry_eth0=device \
+		network.terry_eth0.name=eth0 \
+		network.terry_eth0.ipv6=0 \
+		network.lan.force_link=1 \
+		network.lan.delegate=0 \
+		network.wan.ipv6=0 \
+		network.wan.delegate=0 \
+		network.globals.packet_steering=2
+}
+
+stage_dhcp() {
+	delete_if_present 'dhcp.@dnsmasq[0].interface'
+	stage_uci add_list 'dhcp.@dnsmasq[0].interface=lan' || exit 1
+	set_options \
+		dhcp.lan.ra=disabled \
+		dhcp.lan.dhcpv6=disabled \
+		dhcp.lan.ndp=disabled \
+		dhcp.lan.start=100 \
+		dhcp.lan.limit=100 \
+		dhcp.lan.leasetime=24h \
+		'dhcp.@dnsmasq[0].authoritative=1' \
+		'dhcp.@dnsmasq[0].localservice=1' \
+		'dhcp.@dnsmasq[0].domain=lan' \
+		'dhcp.@dnsmasq[0].local=/lan/' \
+		'dhcp.@dnsmasq[0].expandhosts=1' \
+		'dhcp.@dnsmasq[0].rebind_protection=0' \
+		'dhcp.@dnsmasq[0].sequential_ip=1' \
+		'dhcp.@dnsmasq[0].cachesize=0'
+}
+
+stage_firewall() {
+	set_options \
+		'firewall.@defaults[0].fullcone=1' \
+		'firewall.@defaults[0].flow_offloading=0' \
+		'firewall.@defaults[0].flow_offloading_hw=0'
+}
+
+# The defaults loop commits all shared deltas even on failure. Flush earlier
+# defaults, then stage every remaining package privately before committing any.
+umask 077
+stage=$(mktemp -d /tmp/terry-network.XXXXXX) || exit 1
+trap 'rm -f "$stage/network" "$stage/dhcp" "$stage/firewall"; rmdir "$stage"' EXIT
+for package in $remaining; do
+	uci -q commit "$package" || exit 1
+	"stage_$package" || exit 1
+done
+for package in $remaining; do
+	before=$(sha256sum < "/etc/config/$package") || exit 1
+	write_progress "$intent" "$package ${before%% *}"
+	stage_uci commit "$package" || { rm -f "$intent"; exit 1; }
+	write_progress "$pending" "$package-ready"
+	rm -f "$intent" || exit 1
+done
+# ImmortalWrt's 99-default-settings discards all dnsmasq messages.
+# Only undo that exact setting on a new installation.
+if [ -f /etc/dnsmasq.conf ] && grep -Fxq 'log-facility=/dev/null' /etc/dnsmasq.conf; then
+	sed -i 's|^log-facility=/dev/null$|#log-facility=/dev/null|' /etc/dnsmasq.conf || exit 1
+fi
+rm -f "$pending"

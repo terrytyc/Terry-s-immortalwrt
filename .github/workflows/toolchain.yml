@@ -1,0 +1,120 @@
+name: Build the x86 toolchain and kernel
+
+on:
+  workflow_call:
+    outputs:
+      source-ref:
+        value: ${{ jobs.toolchain.outputs.source-ref }}
+      base-ref:
+        value: ${{ jobs.toolchain.outputs.base-ref }}
+      rust-ref:
+        value: ${{ jobs.toolchain.outputs.rust-ref }}
+      llvm-ref:
+        value: ${{ jobs.toolchain.outputs.llvm-ref }}
+      llvm-unavailable:
+        value: ${{ jobs.toolchain.outputs.llvm-unavailable }}
+      rust-key:
+        value: ${{ jobs.toolchain.outputs.rust-key }}
+      llvm-key:
+        value: ${{ jobs.toolchain.outputs.llvm-key }}
+      packages-key:
+        value: ${{ jobs.toolchain.outputs.packages-key }}
+      partial-key:
+        value: ${{ jobs.toolchain.outputs.partial-key }}
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      source-ref: ${{ steps.source.outputs.ref }}
+      base-ref: ${{ steps.base.outputs.restored == 'true' && steps.prior.outputs.base-ref || steps.save.outputs.ref }}
+      rust-ref: ${{ steps.prior.outputs.rust-ref }}
+      llvm-ref: ${{ steps.prior.outputs.llvm-ref }}
+      llvm-unavailable: ${{ steps.prior.outputs.llvm-unavailable }}
+      rust-key: ${{ steps.configure.outputs.rust-key }}
+      llvm-key: ${{ steps.configure.outputs.llvm-key }}
+      packages-key: ${{ steps.configure.outputs.packages-key }}
+      partial-key: ${{ steps.configure.outputs.partial-key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/runner-setup
+      - name: Resolve the official stable sources and feeds
+        run: bash scripts/prepare-source.sh "$SOURCE_DIR"
+      - name: Resolve published third-party releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/third-party-releases.py resolve "$SOURCE_DIR" > /dev/null
+          python3 scripts/core_releases.py resolve "$SOURCE_DIR"
+      - name: Configure the firmware
+        run: |
+          bash scripts/configure-firmware.sh "$SOURCE_DIR"
+          {
+            echo '### 本次核心程序来源'
+            echo
+            jq -r '.cores | to_entries[] | if .value.fallback then
+              "- \(.key) 沿用 ImmortalWrt 稳定版（\(.value.fallback)）"
+              else "- \(.key) [\(.value.version)](\(.value.url)) 已通过上游校验和离线配置测试" end' \
+              "$SOURCE_DIR/.terry-core-releases.json"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Preflight the resolved OpenAppFilter templates
+        run: |
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends lua5.1
+          python3 -B scripts/preflight-oaf.py "$SOURCE_DIR"
+      - name: Compute stage fingerprints
+        id: configure
+        run: |
+          bash scripts/checkpoint-key.sh "$SOURCE_DIR" >> "$GITHUB_OUTPUT"
+          jq -r '"待校验的独立工具 APK（\(.standalone | length) 个）　\(.standalone | keys | join("、"))"' \
+            "$SOURCE_DIR/.terry-package-inputs.json" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"可单独重编的软件包（\(.leaves|length) 个）　\(.leaves|keys|map(split("/")[-1])|join("、"))。"' \
+            "$SOURCE_DIR/.terry-package-inputs.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Snapshot this run's resolved sources
+        env:
+          CACHE_KEY: ${{ steps.configure.outputs.packages-key }}
+        run: bash scripts/stage-state.sh pack source
+      - name: Save the current sources for downstream jobs
+        id: source
+        uses: ./.github/actions/save-state
+        with:
+          stage: source
+          cache-key: ${{ steps.configure.outputs.packages-key }}
+      - name: Find compatible main build checkpoints
+        id: prior
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.configure.outputs.base-key }}
+          RUST_KEY: ${{ steps.configure.outputs.rust-key }}
+          LLVM_KEY: ${{ steps.configure.outputs.llvm-key }}
+        run: python3 scripts/resolve-toolchain-checkpoint.py
+      - name: Verify the matching compiler and kernel
+        id: base
+        if: steps.prior.outputs.base-ref != ''
+        uses: ./.github/actions/restore-state
+        with:
+          stage: toolchain
+          mode: probe
+          ref: ${{ steps.prior.outputs.base-ref }}
+      - name: Download sources and compile tools, cross-toolchain and kernel
+        if: steps.prior.outputs.base-ref == '' || steps.base.outputs.restored == 'false'
+        env:
+          CACHE_KEY: ${{ steps.configure.outputs.base-key }}
+        run: |
+          bash scripts/build-base-stage.sh
+          bash scripts/stage-state.sh pack toolchain
+          echo '基础工具链和内核已从本次解析的稳定源码编译。' >> "$GITHUB_STEP_SUMMARY"
+      - id: save
+        if: steps.prior.outputs.base-ref == '' || steps.base.outputs.restored == 'false'
+        uses: ./.github/actions/save-state
+        with:
+          stage: toolchain
+          cache-key: ${{ steps.configure.outputs.base-key }}

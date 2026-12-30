@@ -1,0 +1,229 @@
+#!/bin/sh
+# Apply data from a verified private image. Never execute a profile's scripts.
+# The caller owns the single-run lock and reports only the failed phase.
+set -eu
+umask 077
+exec >/dev/null 2>&1
+[ "$#" = 1 ] && [ "$1" = /etc/terry-restore.pending ] || exit 1
+cd /
+stage=$1
+[ -d "$stage" ] && [ ! -L "$stage" ] || exit 1
+work=$(mktemp -d /tmp/terry-restore.XXXXXX)
+tmp=
+trap 'rm -rf "$work"; [ -z "$tmp" ] || rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+
+icons=www/luci-static/resources/oaf/app_icons
+schedule=etc/luci-app-adguardhome-core/schedule
+manager=usr/share/luci-app-adguardhome/core-manager.sh
+cron=etc/crontabs/root
+
+# Check the destination tree before writing anything. In particular, /etc/config
+# and each parent of the two deferred files must be ordinary directories.
+for dir in etc etc/config etc/AdGuardHome etc/crontabs etc/fwxd etc/luci-app-adguardhome-core \
+	etc/passwall etc/passwall/rules usr usr/bin usr/bin/pushbot usr/bin/pushbot/api \
+	usr/share usr/share/luci-app-adguardhome www www/luci-static www/luci-static/resources \
+	www/luci-static/resources/oaf "$icons"; do
+	[ ! -L "$dir" ] && { [ ! -e "$dir" ] || [ -d "$dir" ]; } || exit 1
+done
+
+allow_file() {
+	case "$1" in
+		etc/config/*)
+			case "${1#etc/config/}" in
+				acme|aghmanager|arpbind|autoreboot|ddns|dhcp|dropbear|firewall|fwx|irqbalance|luci|\
+				msd_lite|network|nlbwmon|omcproxy|passwall|pushbot|system|terry_performance|ttyd|\
+				uhttpd|upnpd|vlmcsd|watchcat) return 0 ;;
+			esac ;;
+		etc/AdGuardHome/AdGuardHome.yaml|etc/fwxd/feature.bin|etc/hosts|\
+		etc/sysupgrade.conf|usr/bin/pushbot/api/ipv4.list|usr/bin/pushbot/api/ip_blacklist|\
+		"$cron"|"$schedule"|"$icons/default.png") return 0 ;;
+		etc/passwall/rules/*|etc/fwxd/*)
+			local rule=${1##*/}
+			[ "$1" = "etc/passwall/rules/$rule" ] || [ "$1" = "etc/fwxd/$rule" ] || return 1
+			[ "${#rule}" -le 63 ] || return 1
+			case "$rule" in ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) return 1 ;; *) return 0 ;; esac ;;
+		"$icons/"*.png)
+			local stem=${1#"$icons/"}
+			[ "${#stem}" -le 16 ] || return 1
+			case "${stem%.png}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac ;;
+	esac
+	return 1
+}
+
+(
+	cd "$stage"
+	for tree in etc usr www; do
+		[ -e "$tree" ] || [ -L "$tree" ] || continue
+		find "$tree" ! -type d -print
+	done
+) > "$work/files"
+while IFS= read -r file; do
+	allow_file "$file"
+	[ -f "$stage/$file" ] && [ ! -L "$stage/$file" ] || exit 1
+	[ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } || exit 1
+done < "$work/files"
+
+# Keep all UCI changes private until validation succeeds. Refuse to merge
+# unsaved edits from LuCI into the uploaded package.
+mkdir "$work/delta"
+for src in "$stage/etc/config/"*; do
+	[ -f "$src" ] || exit 1
+	name=${src##*/}
+	[ ! -s "/tmp/.uci/$name" ] || exit 1
+	case "$name" in
+		arpbind|msd_lite|omcproxy)
+			# Empty optional packages may retain documentation comments.
+			grep -Eqv '^[[:space:]]*(#.*)?$' "$src" || {
+				[ "$?" = 1 ] || exit 1
+				continue
+			} ;;
+	esac
+	grep -Eq '^[[:space:]]*config[[:space:]]' "$src"
+	uci -q -c "$stage/etc/config" -C '' -t "$work/delta" export "$name"
+done
+for name in acme aghmanager dhcp firewall network passwall uhttpd; do
+	[ -s "$stage/etc/config/$name" ] || exit 1
+done
+[ "$(uci -q -c "$stage/etc/config" -C '' get aghmanager.config.enabled)" = 0 ] || exit 1
+
+# Only merge the current WAN's two PPPoE fields. UCI's own quoted form
+# round-trips via stdin, including whitespace and embedded single quotes.
+cfg() { uci -q -c "$work" -C '' -t "$work/delta" "$@"; }
+prepare_network() (
+	cp "$stage/etc/config/network" "$work/network"
+	[ -d /sys/class/net/eth0 ] && [ "$(cfg get network.wan.device)" = eth0 ] &&
+		[ "$(cfg get network.wan.proto)" = pppoe ] &&
+		[ "$(cfg get network.lan.device)" = br-lan ] &&
+		[ "$(uci -q get network.wan.device)" = eth0 ] &&
+		[ "$(uci -q get network.wan.proto)" = pppoe ] || exit 1
+	ports=
+	for path in /sys/class/net/eth[1-9]*; do
+		[ -d "$path" ] || continue
+		port=${path##*/}
+		case "${port#eth}" in *[!0-9]*) continue ;; esac
+		ports="${ports:+$ports }$port"
+	done
+	set -f
+	bridge=
+	cfg show network > "$work/sections"
+	for dev in $(sed -n 's/^\(network\.[^.]*\)=device$/\1/p' "$work/sections"); do
+		[ "$(cfg get "$dev.name")" = br-lan ] || continue
+		[ -z "$bridge" ] && [ "$(cfg get "$dev.type")" = bridge ] || exit 1
+		bridge=$dev
+	done
+	[ -n "$bridge" ] || exit 1
+	if old=$(cfg get "$bridge.ports"); then
+		for port in $old; do
+			case "$port" in eth[0-9]*) case "${port#eth}" in *[!0-9]*) ;; *) continue ;; esac ;; esac
+			ports="${ports:+$ports }$port"
+		done
+		cfg delete "$bridge.ports"
+	fi
+	if [ -z "$ports" ]; then
+		case "$(cfg get "$bridge.bridge_empty")" in 1|on|yes|true) ;; *) exit 1 ;; esac
+	fi
+	for port in $ports; do cfg add_list "$bridge.ports=$port"; done
+	login=$(uci -q show network.wan.username)
+	secret=$(uci -q show network.wan.password)
+	printf 'set %s\n' "$login" "$secret" | cfg batch
+	cfg commit network
+	[ "$(cfg get "$bridge.ports" || :)" = "$ports" ] || exit 1
+	for key in username password; do
+		value=$(uci -q get "network.wan.$key")
+		[ -n "$value" ] && [ "$(cfg get "network.wan.$key")" = "$value" ] || exit 1
+	done
+)
+prepare_network
+
+if [ -f "$stage/$schedule" ]; then
+	[ -f "$manager" ] && [ ! -L "$manager" ] || exit 1
+	read -r policy at < "$stage/$schedule"
+	case "$policy" in auto_on|auto_update) ;; *) exit 1 ;; esac
+	case "$at" in [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;; *) exit 1 ;; esac
+	printf '%s %s\n' "$policy" "$at" | cmp -s - "$stage/$schedule"
+fi
+if [ -f "$stage/$cron" ]; then
+	# Only this specific maintenance command can be imported as a root job.
+	trim='[ -x /usr/sbin/fstrim ] && /usr/sbin/fstrim -v / 2>&1 | /usr/bin/logger -t fstrim # terry-weekly-fstrim'
+	read -r minute hour dom month dow rest < "$stage/$cron"
+	case "$minute" in [0-9]|[0-5][0-9]) ;; *) exit 1 ;; esac
+	case "$hour" in [0-9]|[01][0-9]|2[0-3]) ;; *) exit 1 ;; esac
+	case "$dow" in [0-6]) ;; *) exit 1 ;; esac
+	printf '%s %s * * %s %s\n' "$minute" "$hour" "$dow" "$trim" | cmp -s - "$stage/$cron"
+fi
+
+# Keep package ownership and permissions via cp -p, including on BusyBox
+# without stat. Replace each individual file atomically on its filesystem.
+install_file() {
+	local source="$stage/$1" dest="$1"
+	[ "$dest" != etc/config/network ] || source="$work/network"
+	if [ "$dest" = etc/AdGuardHome/AdGuardHome.yaml ]; then
+		# The manager recognizes a fresh 0700 workdir and gives its core
+		# temporary traversal while preparing the in-memory copy.
+		mkdir -p etc/AdGuardHome
+	else
+		(umask 022; mkdir -p "${dest%/*}")
+	fi
+	tmp=$(mktemp "$dest.XXXXXX")
+	if [ "$dest" = etc/AdGuardHome/AdGuardHome.yaml ]; then
+		# Match the manager's secure_config_inode, not old APK permissions.
+		chown 0:853 "$tmp"
+		chmod 0640 "$tmp"
+	elif [ -f "$dest" ]; then
+		cp -p "$dest" "$tmp"
+	else
+		case "$dest" in etc/config/*) ;; *) chmod 0644 "$tmp" ;; esac
+	fi
+	case "$dest" in
+		etc/config/acme|etc/config/ddns|etc/config/network|etc/config/pushbot) chmod 0600 "$tmp" ;;
+	esac
+	# PushBot packages may mark their data lists executable.
+	chmod a-x "$tmp"
+	cat "$source" > "$tmp"
+	mv -f "$tmp" "$dest"
+	tmp=
+}
+
+while IFS= read -r file; do
+	# Stage HTTPS and the entire PassWall configuration until ACME succeeds.
+	case "$file" in
+		etc/config/uhttpd|etc/config/passwall|"$schedule"|"$cron"|"$icons/"*) continue ;;
+	esac
+	install_file "$file"
+done < "$work/files"
+
+# Batch the several hundred public PNGs instead of forking per icon.
+if [ -d "$stage/$icons" ]; then
+	(umask 022; mkdir -p "$icons")
+	tmp=$(mktemp -d "$icons/.restore.XXXXXX")
+	cp "$stage/$icons/"*.png "$tmp/"
+	chmod 0644 "$tmp/"*.png
+	mv -f "$tmp/"*.png "$icons/"
+	rmdir "$tmp"
+	tmp=
+fi
+
+if [ -f "$stage/$schedule" ]; then
+	/bin/sh "$manager" "$policy" "" "$at" 9>&-
+fi
+if [ -f "$stage/$cron" ]; then
+	# Read crontab *after* the manager has scheduled its own job.
+	(umask 022; mkdir -p etc/crontabs)
+	previous=/dev/null
+	[ ! -f "$cron" ] || previous=$cron
+	awk '
+		NR==1 { managed=$0; next }
+		/#[ \t]*terry-weekly-fstrim[ \t]*$/ { next }
+		!/^[ \t]*#/ && /(^|[ \t\/])fstrim([ \t]|$)/ { existing=1 }
+		{ print }
+		END { if (!existing) print managed }
+	' "$stage/$cron" "$previous" > "$work/root"
+	crontab -c /etc/crontabs "$work/root"
+fi
+
+link=etc/rc.d/S99sing-box
+if [ ! -L etc/rc.d ] && [ ! -L etc/init.d ] && [ -L "$link" ] && [ ! -e "$link" ] &&
+	[ ! -L etc/init.d/sing-box ] && [ "$(readlink "$link")" = '../init.d/sing-box' ]; then
+	rm -f "$link"
+fi

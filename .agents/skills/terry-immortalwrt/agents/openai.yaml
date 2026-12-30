@@ -1,0 +1,4 @@
+interface:
+  display_name: "Terry 的 ImmortalWrt 固件维护"
+  short_description: "维护主分支、离线自检、按需打包并将验收通过的新固件上传到路由器"
+  default_prompt: "使用 $terry-immortalwrt 核对主分支并运行离线自检。"

@@ -1,0 +1,14 @@
+{
+	"admin/network/terry-performance": {
+		"title": "网络性能优化",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "network/terry-performance"
+		},
+		"depends": {
+			"acl": [ "luci-app-terry-performance" ],
+			"uci": { "terry_performance": true }
+		}
+	}
+}

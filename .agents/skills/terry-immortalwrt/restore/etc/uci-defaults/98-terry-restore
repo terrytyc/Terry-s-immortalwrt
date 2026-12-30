@@ -1,0 +1,16 @@
+#!/bin/sh
+# The defaults loop continues after a failure. A rejected private image must
+# never reach its PPPoE payload, even if the administrator reboots it later.
+if /bin/sh /usr/libexec/terry-restore-early </dev/null >/dev/null 2>&1; then
+	exit 0
+fi
+pending=/etc/.terry-network-pending
+if [ -f "$pending" ] && [ ! -L "$pending" ] && [ ! -s "$pending" ]; then
+	# Allow zz-terry-network-defaults to bring up the normal management LAN.
+	echo pppoe-ready > "$pending"
+fi
+[ -L /etc/terry-restore.pending ] || rm -f /etc/terry-restore.pending/ready
+rm -f /etc/uci-defaults/99-terry-pppoe-local /etc/terry-restore.bin
+# S10boot runs before S12log. Carry no profile data into the boot-only marker.
+mkdir -m 0700 /var/run/terry-restore-preflight-failed
+exit 0

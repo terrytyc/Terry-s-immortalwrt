@@ -1,0 +1,308 @@
+#!/bin/sh
+# Started by procd on a freshly provisioned installation only. A failed
+# delivery needs attention; an ordinary boot must never replay the profile.
+set -u
+umask 077
+pending=/etc/terry-restore.pending
+[ -d "$pending" ] && [ ! -L "$pending" ] &&
+	[ -f "$pending/ready" ] && [ ! -L "$pending/ready" ] || exit 0
+exec </dev/null >/dev/null 2>&1
+mv "$pending/ready" "$pending/running" || exit 0
+
+stage() {
+	step="$1"
+	logger -t terry-restore "$step"
+}
+
+fail() {
+	printf '%s\n' "$step" > "$pending/failed"
+	logger -t terry-restore "Failed at $step; check from LAN. No automatic reboot."
+	exit 1
+}
+
+# With an argument, start a new wait. Otherwise charge all elapsed time,
+# including probes and backoff, to the same deadline. NTP may step the clock.
+budget() {
+	local uptime idle
+	read -r uptime idle < /proc/uptime || return 1
+	now=${uptime%%.*}
+	case "$now" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$#" = 0 ] || deadline=$((now + $1))
+	left=$((deadline - now))
+	[ "$left" -gt 0 ]
+}
+
+pause() {
+	local seconds="$1"
+	budget || return 1
+	[ "$seconds" -le "$left" ] || seconds="$left"
+	[ "$seconds" = 0 ] || sleep "$seconds" || return 1
+	budget
+}
+
+# Only interrupt read-only checks. Never kill an init script in the middle
+# of a configuration change, a service start or an issuance request.
+probe() {
+	local limit="$1"
+	shift
+	budget || return 125
+	[ "$limit" -le "$left" ] || limit="$left"
+	timeout -s KILL "$limit" "$@"
+}
+
+# Bound our wait for a writer, not the writer itself. On timeout leave the
+# in-flight operation alone and fail the stage without retrying or rebooting.
+apply_change() {
+	local child
+	budget || return 125
+	"$@" &
+	child=$!
+	while kill -0 "$child" 2>/dev/null; do
+		pause 1 || return 125
+	done
+	wait "$child" && budget
+}
+
+wait_for() {
+	local passes=0 target="${2:-1}" sample previous=
+	while :; do
+		sample=
+		if "$1"; then
+			# A probe may identify the observed service instance. A new
+			# instance needs its own full run of consecutive successes.
+			[ "$sample" = "$previous" ] || passes=0
+			previous=$sample
+			passes=$((passes + 1))
+			if [ "$passes" -ge "$target" ]; then
+				budget
+				return $?
+			fi
+		else
+			passes=0
+		fi
+		pause 5 || return 1
+	done
+}
+
+boot_ready() {
+	# PassWall's S99 boot() launches an asynchronous delayed restart, even
+	# when the factory profile is disabled. Let this finish before replacing it.
+	[ ! -e /etc/.terry-network-pending ] && [ ! -e /etc/.terry-network-pending.intent ] &&
+		[ ! -e /etc/uci-defaults/40_luci-AdGuardHome ] &&
+		probe 5 pidof uhttpd && probe 5 pidof dnsmasq || return 1
+	if probe 5 /etc/init.d/passwall enabled; then
+		[ -f /var/lock/passwall_ready.lock ] || return 1
+	else
+		[ "$?" = 1 ] || return 1
+	fi
+	probe 15 /bin/sh /usr/share/luci-app-adguardhome/core-manager.sh trusted
+}
+
+dns_ok() {
+	# Follow the queried name through the answer section only. FakeDNS
+	# addresses are valid here; this checks local resolution, not egress.
+	local reply
+	reply=$(probe 5 drill @127.0.0.1 "$1." A) || return 1
+	printf '%s\n' "$reply" | awk -v query="$1." '
+		function valid(ip, parts, i) {
+			if (split(ip, parts, /[.]/) != 4) return 0
+			for (i = 1; i <= 4; ++i)
+				if (parts[i] !~ /^[0-9]+$/ || parts[i] > 255) return 0
+			return parts[1] > 0 && parts[1] != 127 && parts[1] < 224
+		}
+		/^;; .*rcode:/ && !/rcode:[[:space:]]*NOERROR([,[:space:]]|$)/ { failed=1 }
+		/^;; ANSWER SECTION:/ { answer=1; next }
+		/^;;/ { answer=0 }
+		answer && $3 == "IN" && NF >= 5 {
+			name=tolower($1)
+			if ($4 == "A" && valid($5)) addr[name]=1
+			if ($4 == "CNAME") {
+				dest=tolower($5)
+				if ((name in alias) && alias[name] != dest) failed=1
+				alias[name]=dest
+			}
+		}
+		END {
+			name=tolower(query)
+			while (name in alias) {
+				if (seen[name]++ || (name in addr)) exit 1
+				name=alias[name]
+			}
+			exit failed || !(name in addr)
+		}'
+}
+
+acme_ready() {
+	# dnsmasq's 25-dnsmasqsec hotplug writes this on ntpd's stratum event.
+	local wan
+	[ -s /var/state/dnsmasqsec ] &&
+		wan=$(probe 5 ubus call network.interface.wan status) &&
+		[ "$(printf '%s\n' "$wan" | probe 5 jsonfilter -e '@.up')" = true ] &&
+		dns_ok api.cloudflare.com
+}
+
+certificate_ok() {
+	local cert_public key_public
+	[ -s "$chain" ] && [ -s "$key" ] &&
+		probe 10 openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt -untrusted "$chain" \
+			-purpose sslserver -verify_hostname "$domain" "$chain" &&
+		probe 10 openssl x509 -in "$chain" -noout -checkend 300 &&
+		cert_public=$(probe 10 openssl x509 -in "$chain" -pubkey -noout) &&
+		key_public=$(probe 10 openssl pkey -in "$key" -pubout -passin pass:) &&
+		[ -n "$cert_public" ] && [ "$cert_public" = "$key_public" ] && budget
+}
+
+issuance_state_ok() {
+	local dir file
+	for file in "$chain" "$key"; do
+		[ ! -e "$file" ] && [ ! -L "$file" ] || return 1
+	done
+	# No existing state on the first request. A failed DNS challenge can
+	# leave this run's request, key and settings, but no issued certificate.
+	[ ! -L /etc/acme ] || return 1
+	for dir in "/etc/acme/$domain" "/etc/acme/${domain}_ecc"; do
+		[ ! -L "$dir" ] || return 1
+		[ -e "$dir" ] || continue
+		[ "$1" != 0 ] && [ -d "$dir" ] || return 1
+		for file in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+			[ ! -L "$file" ] || return 1
+			[ -e "$file" ] || continue
+			[ -f "$file" ] || return 1
+			case "$file" in
+				"$dir/$domain".key|"$dir/$domain".csr|"$dir/$domain".csr.conf|"$dir/$domain".conf) ;;
+				*) return 1 ;;
+			esac
+		done
+	done
+	return 0
+}
+
+issue() {
+	local delay started
+	# acme.sh can spend 20 minutes on TXT propagation alone. Share one
+	# 40-minute deadline across the initial attempt and both retries.
+	budget 2400 || return 1
+	for delay in 0 120 300; do
+		pause "$delay" || return 1
+		issuance_state_ok "$delay" || return 1
+		probe 5 /etc/init.d/acme running
+		[ "$?" = 1 ] && budget || return 1
+		apply_change /etc/init.d/acme renew || {
+			# Never submit another job after losing track of the previous one.
+			[ "$?" != 125 ] && budget || return 1
+			continue
+		}
+		# renew only queues work. Wait for the hook and its procd instance
+		# to exit. Only retry a finished job that left no certificate.
+		budget || return 1
+		started=$now
+		while :; do
+			pause 5 || return 1
+			probe 5 /etc/init.d/acme running
+			# A timed-out status check is not evidence the issuer stopped.
+			[ "$?" = 1 ] || continue
+			budget || return 1
+			if [ -s "$chain" ] && [ -s "$key" ]; then
+				certificate_ok
+				return $?
+			fi
+			[ "$now" -lt "$((started + 30))" ] || break
+		done
+	done
+	return 1
+}
+
+install_config() {
+	local src="$pending/etc/config/$1" dst="/etc/config/$1" tmp
+	[ -f "$src" ] && [ ! -L "$src" ] && [ -f "$dst" ] && [ ! -L "$dst" ] || return 1
+	[ ! -s "/tmp/.uci/$1" ] || return 1
+	tmp=$(mktemp "$dst.XXXXXX") || return 1
+	cat "$src" > "$tmp" && mv -f "$tmp" "$dst" && return 0
+	rm -f "$tmp"
+	return 1
+}
+
+enable_service() {
+	apply_change "$1" enable && probe 5 "$1" enabled && apply_change "$1" start
+}
+
+adg_ready() {
+	probe 5 /etc/init.d/AdGuardHome isrunning && probe 35 /etc/init.d/AdGuardHome install_check &&
+		dns_ok downloads.immortalwrt.org
+}
+
+global_proxy() {
+	# Match PassWall's complete argv. The config validators run -test and
+	# check with the very same global.json but never serve client traffic.
+	local bin a b c extra config=/tmp/etc/passwall/acl/default/global.json
+	IFS= read -r -d '' bin && IFS= read -r -d '' a && IFS= read -r -d '' b &&
+		IFS= read -r -d '' c && ! IFS= read -r -d '' extra || return 1
+	case "${bin##*/}" in
+		xray|sing-box) [ "$a" = run ] && [ "$b" = -c ] && [ "$c" = "$config" ] ;;
+		sslocal) [ "$a" = -c ] && [ "$b" = "$config" ] && [ "$c" = -v ] ;;
+		*) return 1 ;;
+	esac
+}
+
+start_ticks() {
+	# Field 22 of /proc/PID/stat. The parenthesized name can contain
+	# whitespace and closing parentheses, so strip it before splitting.
+	awk -v pid="$1" '$1 == pid && sub(/^.*\) /, "") && $20 ~ /^[0-9]+$/ { print $20 }' "/proc/$1/stat"
+}
+
+both_ready() {
+	local port sockets pid started
+	# A busy lock can make PassWall start return success without a proxy.
+	# Read only the data field written by set_cache_var, never source the cache.
+	port=$(probe 5 awk -F"'" '$1 == "ACL_GLOBAL_redir_port=" && NF == 3 && $3 == "" &&
+		$2 ~ /^[1-9][0-9]*$/ { print $2 }' /tmp/etc/passwall/var) || return 1
+	[ "$port" -gt 0 ] && [ "$port" -le 65535 ] || return 1
+	sockets=$(probe 5 ss -lntp) || return 1
+	for pid in $(probe 5 pidof xray sing-box sslocal); do
+		started=$(start_ticks "$pid") && [ -n "$started" ] || continue
+		global_proxy < "/proc/$pid/cmdline" || continue
+		printf '%s\n' "$sockets" | awk -v pid="$pid" -v port="$port" '
+			{ state = ($1 ~ /^tcp6?$/ ? 2 : 1) }
+			$state == "LISTEN" && $(state+3) ~ (":" port "$") && index($0, ",pid=" pid ",") { ok=1 }
+			END { exit !ok }' || continue
+		adg_ready && dns_ok www.cloudflare.com && [ "$started" = "$(start_ticks "$pid")" ] || return 1
+		sample="$pid:$started:$port"
+		return 0
+	done
+	return 1
+}
+
+stage boot
+budget 180 && wait_for boot_ready || fail
+stage configuration
+IFS= read -r domain < "$pending/domain" || fail
+case "$domain" in ''|.*|*..*|*.|*[!a-z0-9.-]*) fail ;; esac
+chain="/etc/ssl/acme/$domain.fullchain.crt"
+key="/etc/ssl/acme/$domain.key"
+/usr/libexec/terry-restore-files "$pending" || fail
+stage network
+budget 300 && wait_for acme_ready || fail
+stage acme
+issue && install_config uhttpd || fail
+stage adguardhome
+budget 60 && [ ! -s /tmp/.uci/aghmanager ] && apply_change uci -q set aghmanager.config.enabled=1 &&
+	apply_change uci -q commit aghmanager && enable_service /etc/init.d/AdGuardHome && wait_for adg_ready || fail
+stage passwall
+# Require two consecutive samples, five seconds apart, within the same wait.
+budget 90 && install_config passwall && apply_change uci -q set 'passwall.@global[0].enabled=1' &&
+	apply_change uci -q commit passwall && enable_service /etc/init.d/passwall && wait_for both_ready 2 || fail
+stage cleanup
+link=/etc/rc.d/S99terry_restore
+if [ -L "$link" ] && [ "$(readlink "$link")" = '../init.d/terry_restore' ]; then
+	rm -f "$link" || fail
+fi
+rm -rf "$pending" && sync || fail
+stage reboot
+/sbin/reboot || {
+	# The profile and boot link have already been removed. Preserve only
+	# the failure phase, never a ready marker or enough data to replay.
+	mkdir -m 0700 "$pending" && printf '%s\n' reboot > "$pending/failed" && sync
+	logger -t terry-restore 'Reboot request failed; reboot manually.'
+	exit 1
+}
+stage complete

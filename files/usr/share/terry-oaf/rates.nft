@@ -1,0 +1,23 @@
+destroy table bridge terry_oaf
+table bridge terry_oaf {
+	set upload {
+		type ether_addr
+		flags dynamic,timeout
+		timeout 10m
+		size 2048
+	}
+	set download {
+		type ether_addr
+		flags dynamic,timeout
+		timeout 10m
+		size 2048
+	}
+	chain to_router {
+		type filter hook input priority 5; policy accept;
+		ether daddr $gateway ether type { ip, ip6 } update @upload { ether saddr counter }
+	}
+	chain from_router {
+		type filter hook output priority 5; policy accept;
+		ether saddr $gateway ether daddr & 01:00:00:00:00:00 == 00:00:00:00:00:00 ether type { ip, ip6 } update @download { ether daddr counter }
+	}
+}

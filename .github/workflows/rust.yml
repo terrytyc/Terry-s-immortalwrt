@@ -1,0 +1,131 @@
+name: Build the Rust toolchain
+
+on:
+  workflow_call:
+    inputs:
+      source-ref:
+        required: true
+        type: string
+      base-ref:
+        required: true
+        type: string
+      rust-key:
+        required: true
+        type: string
+      llvm-key:
+        required: true
+        type: string
+      rust-ref:
+        required: false
+        type: string
+      llvm-ref:
+        required: false
+        type: string
+      llvm-unavailable:
+        required: true
+        type: boolean
+    outputs:
+      llvm-status:
+        value: ${{ jobs.llvm.outputs.llvm-status }}
+      rust-ref:
+        value: ${{ jobs.llvm.outputs.reused-rust || jobs.rust.outputs.ref }}
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  llvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      llvm-status: ${{ steps.llvm.outputs.restored == 'true' && 'reused' || steps.save.outcome == 'success' && 'built' || 'skipped' }}
+      reused-rust: ${{ steps.rust.outputs.restored == 'true' && inputs.rust-ref || '' }}
+      llvm-ref: ${{ steps.llvm.outputs.restored == 'true' && inputs.llvm-ref || steps.save.outputs.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: inputs.rust-ref != '' || inputs.llvm-ref != ''
+        run: echo "SOURCE_DIR=$GITHUB_WORKSPACE/.build/immortalwrt" >> "$GITHUB_ENV"
+      - name: Verify the matching Rust checkpoint
+        id: rust
+        if: inputs.rust-ref != ''
+        uses: ./.github/actions/restore-state
+        with:
+          stage: rust
+          mode: probe
+          ref: ${{ inputs.rust-ref }}
+      - name: Stop if the Rust probe needs an unverified LLVM fallback
+        if: inputs.llvm-unavailable && steps.rust.outputs.restored != 'true'
+        run: |
+          echo '::error::Rust 探测未通过且 LLVM 查询不完整。请重新运行全部作业以重新查询检查点。'
+          echo '未能核实 LLVM 检查点，已停止编译。请重新运行全部作业。' >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+      - name: Verify the matching LLVM checkpoint
+        id: llvm
+        if: (steps.rust.outputs.restored != 'true' || github.event_name == 'schedule') && inputs.llvm-ref != ''
+        uses: ./.github/actions/restore-state
+        with:
+          stage: llvm
+          mode: probe
+          ref: ${{ inputs.llvm-ref }}
+      - uses: ./.github/actions/runner-setup
+        if: (steps.rust.outputs.restored != 'true' || github.event_name == 'schedule') && steps.llvm.outputs.restored != 'true'
+      - uses: ./.github/actions/restore-build
+        if: (steps.rust.outputs.restored != 'true' || github.event_name == 'schedule') && steps.llvm.outputs.restored != 'true'
+        with:
+          source-ref: ${{ inputs.source-ref }}
+          base-ref: ${{ inputs.base-ref }}
+      - name: Compile the bundled LLVM
+        if: (steps.rust.outputs.restored != 'true' || github.event_name == 'schedule') && steps.llvm.outputs.restored != 'true'
+        env:
+          CACHE_KEY: ${{ inputs.llvm-key }}
+        run: |
+          bash scripts/stage-state.sh mark llvm
+          bash scripts/build-rust-stage.sh llvm
+          echo 'LLVM 已从本次源码编译。' >> "$GITHUB_STEP_SUMMARY"
+      - name: Save the LLVM checkpoint
+        id: save
+        if: (steps.rust.outputs.restored != 'true' || github.event_name == 'schedule') && steps.llvm.outputs.restored != 'true'
+        uses: ./.github/actions/save-state
+        with:
+          stage: llvm
+          cache-key: ${{ inputs.llvm-key }}
+
+  rust:
+    needs: llvm
+    if: needs.llvm.outputs.reused-rust == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      ref: ${{ steps.save.outputs.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/runner-setup
+      - uses: ./.github/actions/restore-build
+        with:
+          source-ref: ${{ inputs.source-ref }}
+          base-ref: ${{ inputs.base-ref }}
+      - name: Configure Rust before restoring LLVM
+        run: bash scripts/build-rust-stage.sh configure
+      - name: Restore llvm ${{ fromJSON(needs.llvm.outputs.llvm-ref).run }}/${{ fromJSON(needs.llvm.outputs.llvm-ref).attempt }} ${{ fromJSON(needs.llvm.outputs.llvm-ref).backend }}/${{ fromJSON(needs.llvm.outputs.llvm-ref).id }}
+        uses: ./.github/actions/restore-state
+        with:
+          stage: llvm
+          ref: ${{ needs.llvm.outputs.llvm-ref }}
+      - name: Compile and install the Rust toolchain
+        env:
+          CACHE_KEY: ${{ inputs.rust-key }}
+        run: |
+          bash scripts/stage-state.sh mark rust
+          bash scripts/build-rust-stage.sh rust
+          echo 'RUST 已从本次源码编译。' >> "$GITHUB_STEP_SUMMARY"
+      - name: Save the compiled Rust checkpoint
+        id: save
+        uses: ./.github/actions/save-state
+        with:
+          stage: rust
+          cache-key: ${{ inputs.rust-key }}

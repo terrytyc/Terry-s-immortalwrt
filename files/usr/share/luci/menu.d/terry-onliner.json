@@ -1,0 +1,12 @@
+{
+	"admin/status/onliner": {
+		"title": "在线设备",
+		"order": 12,
+		"action": { "type": "view", "path": "status/terry-onliner" },
+		"depends": { "acl": [ "terry-onliner" ] }
+	},
+	"admin/status/onliner/onliner": {
+		"action": { "type": "alias", "path": "admin/status/onliner" },
+		"depends": { "acl": [ "terry-onliner" ] }
+	}
+}

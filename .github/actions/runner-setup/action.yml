@@ -1,0 +1,54 @@
+name: Prepare the firmware runner
+description: Install build tools and check available disk space
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        [[ "$GITHUB_REPOSITORY_ID" == 1489333502 && "$GITHUB_REF" == refs/heads/main ]]
+        minimum=$((25 * 1024 * 1024 * 1024))
+        measure() {
+          available=$(df -B1 --output=avail "$GITHUB_WORKSPACE" | tail -1)
+          [[ $available =~ ^[[:space:]]*[0-9]+$ ]]
+        }
+        # Stop as soon as enough space is available. Never prune a self-hosted machine.
+        next=0
+        reserve() {
+          measure
+          while (( available < minimum && next < 3 )) && [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; do
+            case $next in
+              0) sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                   /usr/local/.ghcup /usr/share/swift /usr/share/miniconda \
+                   /usr/local/share/boost /usr/local/share/vcpkg /opt/hostedtoolcache ;;
+              1) if command -v docker >/dev/null && sudo docker info >/dev/null 2>&1; then
+                   sudo docker image prune --all --force
+                 fi ;;
+              2) # Keep Chrome for the real firmware's WAN chart checks.
+                 if [[ $GITHUB_JOB != firmware || $GITHUB_EVENT_NAME == schedule ]]; then
+                   sudo rm -rf -- /opt/google/chrome
+                 fi
+                 sudo rm -rf -- /opt/microsoft/msedge /opt/az \
+                   /usr/local/aws-cli /usr/local/aws-sam-cli /usr/lib/google-cloud-sdk ;;
+            esac
+            next=$((next + 1))
+            measure
+          done
+        }
+        reserve
+        sudo apt-get -o Acquire::Retries=3 update
+        sudo apt-get install -y --no-install-recommends \
+          bison build-essential clang cmake cpio curl device-tree-compiler \
+          flex g++-multilib gawk gcc-multilib gettext git libelf-dev libgmp-dev \
+          libmpc-dev libmpfr-dev libncurses-dev libssl-dev llvm ninja-build pkgconf \
+          python3 python3-dev python3-pyelftools python3-setuptools python3-venv \
+          rsync swig texinfo unzip wget xxd zlib1g-dev zstd
+        sudo apt-get clean
+        reserve
+        printf 'Runner: %s CPUs, %s MiB free after cleanup.\n\n' \
+          "$(nproc)" "$((available / 1024 / 1024))" >> "$GITHUB_STEP_SUMMARY"
+        if (( available < minimum )); then
+          echo '::error::Less than 25 GiB remains after cleanup and dependency installation.'
+          exit 1
+        fi
+        if [[ $GITHUB_JOB == firmware && $GITHUB_EVENT_NAME != schedule ]]; then google-chrome --version; fi
+        echo "SOURCE_DIR=$GITHUB_WORKSPACE/.build/immortalwrt" >> "$GITHUB_ENV"

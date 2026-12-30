@@ -1,0 +1,127 @@
+name: Assemble and verify a personalized firmware image
+description: Provision and check the delivered image on one, two and four ports
+runs:
+  using: composite
+  steps:
+    - name: Prepare sparse firmware image assembly
+      shell: bash
+      run: |
+        sudo apt-get install -y --no-install-recommends e2fsprogs qemu-system-x86 qemu-utils ovmf python3-pexpect lua5.1
+        bash scripts/prepare-image-space.sh "$SOURCE_DIR"
+
+    - name: Exercise the actual APK solver on isolated packages
+      shell: bash
+      run: TERRY_TEST_APK="$SOURCE_DIR/staging_dir/host/bin/apk" python3 -B tests/test_prefer_stable_apks.py RealApk
+
+    - name: Select and verify published stable APKs and PassWall Geo data
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        download() {
+          local source=$1 status
+          shift
+          "$@" || {
+            status=$?
+            if (( status == 75 )); then
+              echo "TERRY_TRANSFER_FAILED=$source" >> "$GITHUB_ENV"
+              echo "$source 下载重试后仍失败。源恢复后可重试失败的作业，若源码快照已失效请重跑全部作业。" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::$source download failed after retries. Retry the failed job when the source is reachable."
+            fi
+            return "$status"
+          }
+        }
+        download APK python3 scripts/prefer-stable-apks.py "$SOURCE_DIR"
+        download Geo python3 scripts/passwall_geodata.py "$RUNNER_TEMP/passwall-geo"
+
+    - name: Add the PPPoE provisioning file
+      env:
+        PPPOE_EXPECTED_FILE: ${{ github.event.inputs.pppoe_username != '' && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
+      shell: bash
+      run: python3 scripts/provision-pppoe.py "$SOURCE_DIR/files/etc/uci-defaults/99-terry-pppoe-local"
+
+    - name: Assemble the firmware from the compiled packages
+      shell: bash
+      run: |
+        available=$(df -B1 --output=avail "$SOURCE_DIR" | tail -1)
+        printf 'Image assembly started with %s MiB free.\n\n' \
+          "$((available / 1024 / 1024))" >> "$GITHUB_STEP_SUMMARY"
+        df -h "$SOURCE_DIR"
+        if (( available < 2 * 1024 * 1024 * 1024 )); then
+          echo '::error::Less than 2 GiB remains for package installation and sparse image assembly.'
+          exit 1
+        fi
+        # Build the image and its manifest. profiles.json is for a firmware selector.
+        # Install the verified pair from its own tagged index in the first APK transaction.
+        python3 scripts/passwall_pair.py "$SOURCE_DIR"
+        make -C "$SOURCE_DIR" -j"$(nproc)" package/install V=s
+        python3 scripts/prefer-stable-apks.py --pin-projects "$SOURCE_DIR"
+        roots=("$SOURCE_DIR"/build_dir/target-*/root-x86)
+        [[ ${#roots[@]} -eq 1 && -d "${roots[0]}" ]]
+        # The current release data belongs to the image, outside APK checkpoints.
+        geo_dir="${roots[0]}/usr/share/v2ray"
+        [[ ! -L "$geo_dir" && "$(realpath -m "$geo_dir")" == "$(realpath "${roots[0]}")/usr/share/v2ray" ]]
+        install -d -m 0755 "$geo_dir"
+        install -m 0644 -t "$geo_dir" "$RUNNER_TEMP/passwall-geo"/{geoip,geosite}.dat
+        python3 scripts/component-report.py --snapshot "${roots[0]}"
+        python3 scripts/passwall_pair.py "$SOURCE_DIR" --recovery "${roots[0]}"
+        python3 scripts/patch-oaf.py --install-hook "${roots[0]}"
+        node tests/test_oaf_rates.js "${roots[0]}"
+        node tests/test_oaf_mobile.js "${roots[0]}"
+        python3 scripts/patch-nlbwmon.py "${roots[0]}/www/luci-static/resources/view/nlbw/display.js"
+        python3 scripts/patch-package-manager.py "${roots[0]}"
+        node tests/test_package_manager.js "${roots[0]}"
+        # Reinstall after any package checkpoint, including a partial restore.
+        shopt -s nullglob
+        targets=("$SOURCE_DIR"/staging_dir/target-*)
+        kernels=("$SOURCE_DIR"/build_dir/target-*/linux-x86_64/linux-[0-9]*/.config)
+        if (( ${#targets[@]} != 1 || ${#kernels[@]} != 1 )) ||
+           ! grep -Fxq CONFIG_MICROCODE=y "${kernels[0]}" ||
+           ! grep -Fxq CONFIG_BLK_DEV_INITRD=y "${kernels[0]}"; then
+          echo '::error::Expected one x86 target with kernel microcode and initrd support.'
+          exit 1
+        fi
+        boot="${targets[0]}/root-x86/boot"
+        mkdir -p "$boot"
+        cp --remove-destination "$RUNNER_TEMP/intel-ucode"/intel-ucode.{img,license} "$boot/"
+        make -C "$SOURCE_DIR" -j"$(nproc)" target/install V=s
+
+    - name: Validate and collect the firmware
+      id: delivery
+      env:
+        PPPOE_EXPECTED_FILE: ${{ github.event.inputs.pppoe_username != '' && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
+      shell: bash
+      run: |
+        cd "$SOURCE_DIR/bin/targets/x86/64"
+        shopt -s nullglob
+        images=(*-ext4-combined-efi.img.gz)
+        manifests=(*.manifest)
+        if (( ${#images[@]} != 1 || ${#manifests[@]} != 1 )); then
+          echo '::error::Expected one compressed ext4 UEFI image and its package manifest.'
+          exit 1
+        fi
+        image=${images[0]}
+        python3 "$GITHUB_WORKSPACE/scripts/normalize-image-gpt.py" "$image"
+        release=$(sed -n 's/^CONFIG_VERSION_NUMBER="\([0-9.]*\)"$/\1/p' "$SOURCE_DIR/.config")
+        bash "$GITHUB_WORKSPACE/scripts/verify-firmware.sh" "$image" "${manifests[0]}" "$release" \
+          "$RUNNER_TEMP/intel-ucode" "$RUNNER_TEMP/passwall-geo"
+        artifact="$RUNNER_TEMP/firmware-artifact"
+        build_date=$(TZ=Asia/Shanghai date +%F)
+        bash "$GITHUB_WORKSPACE/scripts/collect-firmware.sh" "$image" "${manifests[0]}" \
+          "$SOURCE_DIR/.terry-source-versions" "$artifact" "$build_date"
+        cat "$RUNNER_TEMP"/{intel-ucode,passwall-geo}/version.txt >> "$artifact/source-versions.txt"
+        cp "$RUNNER_TEMP/intel-ucode"/intel-ucode.{license,tsv} "$artifact/"
+        python3 "$GITHUB_WORKSPACE/scripts/verify-apk-origins.py" \
+          "$SOURCE_DIR" "${manifests[0]}" "$RUNNER_TEMP/terry-apk-installed" "$artifact/apk-origins.json"
+        {
+          printf '### Firmware verified\n\n```text\n'
+          cat "$artifact/SHA256SUMS"
+          cat "$RUNNER_TEMP"/{intel-ucode,passwall-geo}/version.txt
+          printf '\nSelected package versions:\n'
+          awk '$1 ~ /^(apk-openssl|apk-mbedtls|dnsmasq-full|luci-app-adguardhome-manager|luci-i18n-adguardhome-manager-zh-cn|luci-app-passwall|luci-i18n-passwall-zh-cn|luci-app-oaf|luci-app-pushbot|pushbot-bark-crypto|sing-box|xray-core|kmod-wireguard|wireguard-tools|luci-proto-wireguard)$/ ||
+               $1 ~ /^(ethtool-full|ss|tcpdump|drill|htop|fstrim|shadowsocks-rust-sslocal)$/ ||
+               $1 ~ /^(i915-firmware-(guc|huc)|kmod-(i2c-i801|itco-wdt|tcp-bbr|sched|sched-cake|ifb))$/ { print }' "${manifests[0]}"
+          printf '```\n'
+          echo '固件已预置 PassWall、PassWall 2 稳定源和签名公钥。默认安装 PassWall。'
+          echo 'AdGuard Home 已预装管理器、中文包和官方核心，服务默认关闭。'
+        } >> "$GITHUB_STEP_SUMMARY"

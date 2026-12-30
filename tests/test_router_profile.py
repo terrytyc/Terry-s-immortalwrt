@@ -1,0 +1,524 @@
+"""No real profile, private GitHub repository or SSH connection is used."""
+import base64
+from contextlib import nullcontext
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".agents/skills/terry-immortalwrt/scripts"))
+import delivery_config
+import profile_store as store
+import router_profile as p
+import router_ssh
+
+DOMAIN = "fixture.example.org"
+ACCESS = p.RouterAccess(2222, "testadmin")
+TEST_LAN = b"02:00:00:00:00:02\n"
+TEST_ADMIN = b"$6$test$" + b"x"*86 + b"\n"
+
+
+def fixture(key):
+    files = dict.fromkeys(p.DATA, b"config fixture\n")
+    files.update({
+        p.NETWORK: b"config interface 'wan'\n option device 'eth0'\n option proto 'pppoe'\n"
+                   b" option username 'old user'\n option password 'mock-old'\n"
+                   b"config interface 'lan'\n option device 'br-lan'\n"
+                   b" option proto 'static'\n option ipaddr '192.0.2.1'\n option netmask '255.255.255.0'\n"
+                   b"config device\n option name 'br-lan'\n option type 'bridge'\n list ports 'eth1'\n",
+        "etc/config/ddns": b"config service\n option lookup_host 'fixture.example.org'\n",
+        "etc/config/acme": b"config acme\n option account_email 'me@example.org'\nconfig cert 'router'\n option enabled '1'\n"
+                           b" option validation_method 'dns'\n option dns 'dns_cf'\n"
+                           b" list domains 'fixture.example.org'\n list credentials 'CF_Token=\"dummy\"'\n",
+        "etc/config/aghmanager": b"config adguardhome 'config'\n option enabled '1'\n"
+                                 b" option managed_dnsmasq_owner 'stale'\n"
+                                 b" list jail_mount '/user'\n list jail_mount '/old'\n"
+                                 b" list managed_jail_mount '/old'\n option managed_tls_fingerprint 'stale'\n"
+                                 b"config luci 'luci'\n option redirect 'dnsmasq-upstream'\n",
+        "etc/config/dhcp": b"config dnsmasq\n list server '/office.example.org/192.0.2.1'\n",
+        "etc/config/passwall": b"config global\n option node 'main'\n option enabled '0'\n"
+                               b"config nodes 'main'\n option type 'Xray'\n option protocol '_shunt'\n"
+                               b"config shunt_rules 'example'\n option domain_list 'example.org\nconfig global\n#foo'\n",
+        "etc/config/dropbear": b"config dropbear\n option Port '2222'\n",
+        "etc/config/uhttpd": b"config uhttpd 'main'\n list listen_https '0.0.0.0:443'\n"
+                             b" option cert '/etc/ssl/acme/fixture.example.org.fullchain.crt'\n"
+                             b" option key '/etc/ssl/acme/fixture.example.org.key'\n"
+                             b" list ucode_prefix '/cgi-bin/luci=/usr/share/ucode/luci/uhttpd.uc'\n"
+                             b"config cert 'defaults'\n option key_type 'ec'\n",
+        "etc/config/ttyd": b"config ttyd\n option command '/bin/login'\n option ssl '1'\n"
+                           b" option ssl_cert '/etc/ssl/acme/fixture.example.org.fullchain.crt'\n"
+                           b" option ssl_key '/etc/ssl/acme/fixture.example.org.key'\n",
+        p.YAML: b"tls:\n  enabled: true\n"
+                b"  certificate_path: '/etc/ssl/acme/fixture.example.org.fullchain.crt'\n"
+                b"  private_key_path: /etc/ssl/acme/fixture.example.org.key\n",
+        "etc/crontabs/root": b"10 3 * * 3 [ -x /usr/sbin/fstrim ] && /usr/sbin/fstrim -v / 2>&1 | "
+                             b"/usr/bin/logger -t fstrim # terry-weekly-fstrim\n",
+        p.POLICY: b"auto_update 04:20\n",
+        p.ICON_DIR + "default.png": b"\x89PNG\r\n\x1a\nfoo",
+        "etc/passwall/rules/more": b"example.org\n",
+        "etc/fwxd/list": b"\0binary",
+        "router_restore_after_update.bat": b'set "SSH_PUBLIC_KEY=' + key.strip() + b' no-copy"\nexit 99\n',
+    })
+    return files
+
+
+def imported(files):
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w") as z:
+        for path, data in files.items():
+            z.writestr(DOMAIN + "/" + path, data)
+    raw.seek(0)
+    return p.import_zip(raw, DOMAIN)
+
+
+class Profile(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        key = Ed25519PrivateKey.generate()
+        identity = self.enterContext(os.fdopen(os.memfd_create("test-key"), "wb"))
+        self.identity = f"/proc/{os.getpid()}/fd/{identity.fileno()}"
+        identity.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+                                         serialization.NoEncryption()))
+        identity.flush()
+        self.pub = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH) + b"\n"
+        fingerprint = hashlib.sha256(base64.b64decode(self.pub.split()[1])).digest()
+        self.settings = delivery_config.Settings(
+            "fixture/private-store", "SHA256:" + base64.b64encode(fingerprint).decode().rstrip("="),
+            hashlib.sha256(DOMAIN.encode()).hexdigest())
+        self.enterContext(patch.object(delivery_config, "load", return_value=self.settings))
+        self.original = fixture(self.pub)
+        self.files = imported(self.original)
+
+    def test_import_uses_data_only(self):
+        self.assertNotIn(b"mock-old", self.files[p.NETWORK])
+        self.assertNotIn(b"username", self.files[p.NETWORK])
+        self.assertNotIn("router_restore_after_update.bat", self.files)
+        self.assertEqual(self.files["authorized_keys"], self.pub)
+        manager = self.files["etc/config/aghmanager"]
+        self.assertNotIn(b"stale", manager)
+        self.assertNotIn(b"/old", manager)
+        self.assertIn(b"/user", manager)
+        self.assertIn(b"enabled '0'", manager)
+        for path in ("etc/shadow", "etc/init.d/test", "etc/fwxd/../../profile", "etc/passwall/rules/../other"):
+            with self.subTest(path=path), self.assertRaises(p.ProfileError):
+                imported(self.original | {path: b"reject"})
+
+    def test_reject_bad_templates_and_wrong_targets(self):
+        for name, old, new in (("etc/config/acme", b"dummy", b"$(cmd)"),
+                               ("etc/config/acme", b"me@example.org", b""),
+                               ("etc/config/acme", b"config cert 'router'\n", b""),
+                               ("etc/config/acme", b"option account_email 'me@example.org'\nconfig cert 'router'",
+                                b"config cert 'router'\n option account_email 'me@example.org'"),
+                               ("etc/config/ddns", b"fixture", b"wrong"),
+                               ("etc/config/passwall", b"config global", b"config fixture"),
+                               ("etc/config/dropbear", b"2222", b"65536"),
+                               ("etc/config/ttyd", b"fixture", b"other"),
+                               (p.NETWORK, b"eth0", b"eth1"),
+                               ("etc/crontabs/root", b"logger", b"other")):
+            with self.subTest(name=name), self.assertRaises(p.ProfileError):
+                imported(self.original | {name: self.original[name].replace(old, new)})
+        with self.subTest("profile selection"):
+            self.assertEqual(p.select(DOMAIN.upper()+"."), "fixture")
+            self.assertIsNone(p.select("another.example.org"))
+            with self.assertRaises(p.ProfileError):
+                p.select(DOMAIN, "another")
+            with self.assertRaises(p.ProfileError):
+                p.select("192.0.2.5")
+            self.assertEqual(p.select("192.0.2.5", "fixture"), "fixture")
+        with patch.object(store, "read_router", return_value=TEST_LAN) as read:
+            with self.assertRaises(p.ProfileError):
+                store.verify_target("master", "wrong.example.org", DOMAIN)
+            read.assert_not_called()
+            self.assertEqual(store.verify_target("master", "192.0.2.5", DOMAIN), TEST_LAN)
+            self.assertIn("lookup_host", read.call_args.args[1])
+            self.assertIn("acme.", read.call_args.args[1])
+            read.return_value = b"00:00:00:00:00:00\n"
+            with self.assertRaises(p.ProfileError):
+                store.verify_target("master", DOMAIN, DOMAIN)
+
+    def test_preflight_rejects_incompatible_lan_adg_and_passwall_before_delivery(self):
+        adg, pw = "etc/config/aghmanager", "etc/config/passwall"
+        for path, old, new in (
+                (p.NETWORK, b"interface 'lan'", b"interface 'lan2'"),
+                (p.NETWORK, b"device 'br-lan'", b"device 'eth1'"),
+                (p.NETWORK, b"name 'br-lan'", b"name 'br-wan'"),
+                (p.NETWORK, b"type 'bridge'", b"type 'macvlan'"),
+                (p.NETWORK, b"list ports 'eth1'", b"config device\n option name 'br-lan'\n option type 'bridge'"),
+                (adg, b"adguardhome 'config'", b"other 'config'"),
+                (adg, b"luci 'luci'", b"luci 'wrong'"),
+                (adg, b"dnsmasq-upstream", b"invalid"),
+                (adg, b"option enabled '0'", b"option enabled '0'\n option config_file '/tmp/other'"),
+                (adg, b"option enabled '0'", b"option enabled '0'\n option work_dir '/tmp'"),
+                (pw, b"node 'main'", b"node 'missing'"),
+                (pw, b"nodes 'main'", b"nodes 'other'"),
+                (pw, b"nodes 'main'", b"nodes 'main'\nconfig nodes 'main'"),
+                (pw, b"Xray", b"unsupported"),
+                (pw, b"config global\n option", b"config global\nconfig global\n option"),
+                (pw, b"#foo'", b"#foo")):
+            with self.subTest(path=path, old=old, new=new):
+                self.assertIn(old, self.files[path])
+                with self.assertRaises(p.ProfileError):
+                    p.validate(self.files | {path: self.files[path].replace(old, new)}, DOMAIN)
+        for kind in (b"Sing-Box", b"SS-Rust"):
+            p.validate(self.files | {pw: self.files[pw].replace(b"Xray", kind)}, DOMAIN)
+        for blank in ("arpbind", "msd_lite", "omcproxy"):
+            self.assertEqual(p.normalize("etc/config/" + blank, b""), b"")
+        with self.assertRaises(p.ProfileError):
+            p.normalize("etc/config/passwall", b"")
+        untouched = b"config unrelated\n option enabled '1'\n"
+        self.assertTrue(p.normalize(adg, self.original[adg] + untouched).endswith(untouched))
+
+    def test_network_preflight_checks_the_configuration_used_after_reboot(self):
+        network = self.files[p.NETWORK]
+        address = b" option ipaddr '192.0.2.1'\n option netmask '255.255.255.0'\n"
+        self.assertIn(address, network)
+        for replacement in (b" option ipaddr '198.51.100.7/24'\n",
+                            b" list ipaddr '198.51.100.4/24'\n list ipaddr '203.0.113.8/25'\n",
+                            b" option ipaddr '10.0.1.2'\n option netmask '255.255.0.0'\n"):
+            p.validate(self.files | {p.NETWORK: network.replace(address, replacement)}, DOMAIN)
+        for old, new in ((b"device 'eth0'", b"device 'eth0'\n option auto 0"),
+                         (b"device 'eth0'", b"device 'eth0'\n option disabled on"),
+                         (b"proto 'static'", b"proto 'none'"),
+                         (b"proto 'static'", b"proto 'static'\n option auto off"),
+                         (b"proto 'static'", b"proto 'static'\n option disabled 1"),
+                         (address, b""), (address, b" option ipaddr 'invalid/24'\n"),
+                         (address, b" list ipaddr '0.0.0.0/24'\n"),
+                         (b"192.0.2.1", b"192.0.2.255"), (b"192.0.2.1", b"127.0.0.1"),
+                         (b"192.0.2.1", b"192.0.2.1/16"), (b"255.255.255.0", b"255.0.255.0")):
+            with self.subTest(new=new), self.assertRaises(p.ProfileError):
+                p.validate(self.files | {p.NETWORK: network.replace(old, new)}, DOMAIN)
+
+    def test_optional_configs_allow_comments_but_not_orphan_options(self):
+        for name in p.EMPTY_CONFIGS:
+            for data in (b"", b" \n\t", b"# obsolete\n\t # comment only\n"):
+                self.assertEqual(p.normalize(name, data), data)
+            with self.assertRaises(p.ProfileError):
+                p.normalize(name, b"# disabled\n option enabled 0\n")
+        with self.assertRaises(p.ProfileError):
+            p.normalize("etc/config/firewall", b"# not a configuration\n")
+
+    def test_active_tls_fields_and_luci_entry_must_match_exactly(self):
+        web, tty = "etc/config/uhttpd", "etc/config/ttyd"
+        for path in (web, tty, p.YAML):
+            for old in (b".fullchain.crt", b".key"):
+                with self.subTest(path=path, old=old), self.assertRaises(p.ProfileError):
+                    p.validate(self.files | {path: self.files[path].replace(old, old + b".old")}, DOMAIN)
+        for path, old, new in (
+                (web, b"option cert", b"# option cert"),
+                (web, b"uhttpd 'main'", b"uhttpd 'other'"),
+                (web, b"list listen_https", b"option enabled 0\n list listen_https"),
+                (web, b"listen_https", b"listen_http"),
+                (web, b"list ucode_prefix", b"option ucode_prefix"),
+                (web, b"list ucode_prefix", b"list ucode_prefix '/cgi-bin/luci=/old'\n list ucode_prefix"),
+                (web, b"/cgi-bin/luci=", b"/cgi-bin/old="),
+                (web, b"uhttpd.uc", b"uhttpd.uc.old"),
+                (tty, b"option command", b"option enable 0\n option command"),
+                (tty, b"option ssl '1'", b"option ssl '0'"),
+                (tty, b"option ssl_key", b"# option ssl_key"),
+                (tty, b"option ssl_key", b"config unused\n option ssl_key"),
+                (p.YAML, b"tls:", b"other:"),
+                (p.YAML, b"enabled: true", b"enabled: false"),
+                (p.YAML, b"certificate_path:", b"# certificate_path:"),
+                (p.YAML, b"enabled: true", b"enabled: false\n  enabled: true"),
+                (p.YAML, b"  private_key_path:", b"other:\n  private_key_path:")):
+            with self.subTest(path=path, new=new), self.assertRaises(p.ProfileError):
+                p.validate(self.files | {path: self.files[path].replace(old, new)}, DOMAIN)
+        for data in (b"tls: [private-example", self.files[p.YAML] + b"---\nprivate-example: true\n",
+                     b"tls: &private-example\n  nested: *private-example\n"):
+            with self.assertRaises(p.ProfileError) as exc:
+                p.validate(self.files | {p.YAML: data}, DOMAIN)
+            self.assertNotIn("private-example", str(exc.exception))
+
+    def test_only_supported_acme_key_types(self):
+        path = "etc/config/acme"
+        for kind in (b"ec256", b"ec384", b"rsa2048", b"rsa3072", b"rsa4096"):
+            p.validate(self.files | {path: self.files[path] + b" option key_type " + kind + b"\n"}, DOMAIN)
+        with self.assertRaises(p.ProfileError):
+            p.validate(self.files | {path: self.files[path] + b" option key_type unknown\n"}, DOMAIN)
+
+    def test_upstream_mode_rejects_only_incompatible_resolver_settings(self):
+        dhcp, adg = "etc/config/dhcp", "etc/config/aghmanager"
+        for line in (b"config dnsmasq", b"option port '0'", b"option port '5335'", b"option disabled '1'",
+                     b"list server '192.0.2.1'", b"list server '/#/192.0.2.1'", b"list server '/*/192.0.2.1'",
+                     b"list server '/.../192.0.2.1'", b"list server '/office/*./192.0.2.1'"):
+            with self.subTest(line=line), self.assertRaises(p.ProfileError):
+                p.validate(self.files | {dhcp: self.files[dhcp] + line + b"\n"}, DOMAIN)
+        for mode in (b"none", b"redirect"):
+            p.validate(self.files | {adg: self.files[adg].replace(b"dnsmasq-upstream", mode),
+                                     dhcp: self.files[dhcp] + b"list server '192.0.2.1'\n"}, DOMAIN)
+
+    def test_read_permanent_device_identity_or_kernel_confirmed_fallback(self):
+        box = shutil.which(os.environ.get("BUSYBOX", "busybox"))
+        (self.tmp / "cat").symlink_to(box)
+        (self.tmp / "address").write_bytes(TEST_LAN)
+        def fixture_query(config, command):
+            script = r"""
+id() { echo 0; }
+uci() {
+    case "$3" in
+        network.wan.device) echo eth0 ;;
+        network.wan.proto) echo pppoe ;;
+        acme.*|ddns.*) echo fixture.example.org ;;
+        *) return 1 ;;
+    esac
+}
+ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
+""" + command.replace("/sys/class/net/eth0/", "./")
+            self.assertNotIn("/sys/", script)
+            result = subprocess.run([box, "ash", "-c", script], cwd=self.tmp, env={"PATH": str(self.tmp)},
+                                    capture_output=True, timeout=5)
+            p.check(result.returncode == 0)
+            return result.stdout
+        self.enterContext(patch.object(store, "read_router", side_effect=fixture_query))
+        for source in (None, "1", "2", "3"):
+            if source is not None:
+                (self.tmp / "addr_assign_type").write_text(source + "\n")
+            with self.subTest(source=source), self.assertRaises(p.ProfileError):
+                store.verify_target("master", DOMAIN, DOMAIN)
+        other = b"02:00:00:00:99:99\n"
+        (self.tmp / "permanent").write_bytes(b"Permanent address: " + other)
+        self.assertEqual(store.verify_target("master", DOMAIN, DOMAIN), other)
+        (self.tmp / "addr_assign_type").write_text("0\n")
+        (self.tmp / "permanent").write_bytes(b"Permanent address: not set\n")
+        self.assertEqual(store.verify_target("master", DOMAIN, DOMAIN), TEST_LAN)
+        for bad in (b"00:00:00:00:00:00\n", b"01:00:00:00:00:00\n"):
+            (self.tmp / "permanent").write_bytes(b"Permanent address: " + bad)
+            with self.assertRaises(p.ProfileError):
+                store.verify_target("master", DOMAIN, DOMAIN)
+
+    def test_runtime_dns_takeover_and_oversized_records(self):
+        for setting in (b"option luci_adguardhome_owner 'tmp'", b"option noresolv '1'", b"option noresolv 'enabled'",
+                        b"list server '127.0.0.1#5335'", b"list addnmount '/tmp/etc/passwall'"):
+            with self.subTest(setting=setting), self.assertRaises(p.ProfileError):
+                p.normalize("etc/config/dhcp", b"config dnsmasq\n " + setting + b"\n")
+        p.normalize("etc/config/dhcp", b"config dnsmasq\n list server '192.0.2.3'\n")
+        with self.assertRaises(p.ProfileError):
+            p.validate(self.files | {p.ICON_DIR + "1.png": b"\x89PNG\r\n\x1a\n" + bytes(262144)}, DOMAIN)
+        with patch.object(p, "MAX", len(p.archive(self.files)) - 1), self.assertRaises(p.ProfileError):
+            p.validate(self.files, DOMAIN)
+
+    def test_private_access_format_is_strict_and_not_logged(self):
+        for port, name in ((1, "_"), (65535, "a" * 31), (22, "user_1-b")):
+            access = p.RouterAccess(port, name)
+            self.assertEqual(p.RouterAccess.decode(access.encode()), access)
+        self.assertNotIn(ACCESS.admin_name, repr(ACCESS))
+        self.assertNotIn(str(ACCESS.ssh_port), repr(ACCESS))
+        for port in (0, -1, 65536, "22", True, None):
+            with self.assertRaises(p.ProfileError):
+                p.RouterAccess(port, ACCESS.admin_name)
+        for name in ("", "root", "0user", "-bad", "bad:name", "user\n", "a" * 32, "a\x00", "名", None):
+            with self.assertRaises(p.ProfileError):
+                p.RouterAccess(ACCESS.ssh_port, name)
+        raw = ACCESS.encode()
+        for bad in (raw[:-1], raw + b"extra\n", raw.replace(b"2222", b"02222"), raw.replace(b"2222", b"65536"),
+                    raw.replace(b"testadmin", b"root"), raw.replace(b"router", b"vps"), raw + raw,
+                    raw.replace(b"testadmin", b"a\x00"), raw.replace(b"testadmin", b"a\xff")):
+            with self.assertRaises(p.ProfileError) as exc:
+                p.RouterAccess.decode(bad)
+            self.assertNotIn(ACCESS.admin_name, str(exc.exception))
+
+    def test_dropbear_matches_selected_enabled_root_listener(self):
+        name = "etc/config/dropbear"
+        listener = self.files[name]
+        other = b"config dropbear 'lan'\n option Port 22\n option Interface lan\n"
+        for body in (other + listener, listener + other, listener + b" option PasswordAuth off\n",
+                     listener + b" option Interface wan\n", listener + b" option Interface 'lan wan'\n",
+                     listener + b" option DirectInterface wan\n option Interface lan\n"):
+            p.validate(self.files | {name: body}, DOMAIN, access=ACCESS)
+        for body in (other, other + b"config unrelated\n option Port 2222\n", other + listener + b" option enable 0\n",
+                     other + listener + b" option RootLogin off\n", listener + b" option Port 2222\n",
+                     listener + b" option Interface lan\n", listener + b" option DirectInterface lan\n",
+                     listener + b" option Interface wan\n option DirectInterface 'lan wan'\n",
+                     other.replace(b"Interface lan", b"Interface wan") + listener + b" option Interface lan\n",
+                     listener.replace(b"option", b"list"), listener.replace(b"2222", b"0")):
+            with self.assertRaises(p.ProfileError):
+                p.validate(self.files | {name: body}, DOMAIN, access=ACCESS)
+        with patch.object(store, "read_router") as read, self.assertRaises(p.ProfileError):
+            store.delivery(self.files | {name: other}, "master", TEST_LAN, ACCESS)
+        read.assert_not_called()
+
+    def test_encrypted_access_records_are_bound_to_scope_and_private_revision(self):
+        def armor(data):
+            return p.age(data, recipient=self.pub, armor=True)
+
+        raw = b"terry-v1/access/vps\n" + b"a"*64 + b"\n" + b"b"*64 + b"\n"
+        record = armor(raw)
+        router = armor(ACCESS.encode())
+        verify = self.enterContext(patch.object(store, "verify_private"))
+        run = self.enterContext(patch.object(store, "run"))
+        main = "e" * 40
+        for revision in (None, "c" * 40, "d" * 64):
+            run.reset_mock()
+            run.side_effect = ([main.encode() + b"\n"] if revision is None else []) + [record, router]
+            self.assertEqual(store.connection_settings(self.identity, revision), ("a"*64, "b"*64, ACCESS))
+            if revision is None:
+                self.assertIn(f"repos/{self.settings.repository}/commits/main", run.call_args_list[0].args)
+            for call in run.call_args_list:
+                self.assertIn("GET", call.args)
+            self.assertEqual([call.args[-1] for call in run.call_args_list[-2:]],
+                             [f"repos/{self.settings.repository}/contents/access/{key}.age?ref={revision or main}"
+                              for key in ("vps", "router")])
+        self.assertEqual(verify.call_count, 3)
+        for bad in ("bad/ref", "a" * 39, "a" * 41, "a" * 63, "a" * 65):
+            with self.assertRaises(p.ProfileError):
+                store.connection_settings(self.identity, bad)
+            run.side_effect = [bad.encode()]
+            with self.assertRaises(p.ProfileError):
+                store.connection_settings(self.identity)
+        for value in (b"", raw, record[:100], record + b"A"*4096, armor(raw[:-2]),
+                      armor(raw.replace(b"access", b"common")), armor(raw + b"extra\n"), router):
+            run.side_effect = [value]
+            with self.assertRaises(p.ProfileError):
+                store.connection_settings(self.identity, main)
+        for value in (b"", ACCESS.encode(), record, router[:100], router + b"A"*4096,
+                      armor(ACCESS.encode()[:-1]), p.ProfileError("missing")):
+            run.side_effect = [record, value]
+            with self.assertRaises(p.ProfileError):
+                store.connection_settings(self.identity, main)
+        for name in ("access/vps.age", "access/router.age", "admin_name"):
+            with self.assertRaises(p.ProfileError):
+                p.expand(p.items(self.files) | {name: record}, "fixture")
+
+    def test_scope_and_privacy(self):
+        for name in ("etc/config/ttyd", p.NETWORK, "etc/config/arpbind", "etc/config/acme", p.YAML,
+                     "etc/config/dhcp", "etc/config/pushbot", "etc/hosts"):
+            with self.assertRaises(p.ProfileError):
+                store.relative("common", name)
+        for name in ("etc/config/upnpd", "etc/config/dropbear", "authorized_keys", "etc/config/passwall",
+                     "etc/config/fwx", "etc/passwall/rules/new", "etc/fwxd/new", "usr/bin/pushbot/api/ipv4.list"):
+            self.assertEqual(store.relative("common", name), Path("common", name + ".age"))
+        with patch.object(store, "run", return_value=json.dumps(
+                {"full_name": self.settings.repository, "private": False, "visibility": "public", "default_branch": "main"})):
+            with self.assertRaises(p.ProfileError):
+                store.verify_private()
+        with patch.object(store, "snapshot") as snapshot, self.assertRaises(p.ProfileError):
+            store.sync(DOMAIN, "fixture", "device", "authorized_keys")
+        snapshot.assert_not_called()
+
+    def test_archive_admin_is_transient(self):
+        with patch.object(store, "read_router", return_value=TEST_ADMIN) as read:
+            payload = store.delivery(self.files, "master", TEST_LAN, ACCESS)
+        self.assertNotIn("admin", self.files)
+        self.assertNotIn("admin_name", self.files)
+        self.assertNotIn(ACCESS.admin_name, read.call_args.args[1])
+        self.assertNotIn(ACCESS.encode(), payload)
+        self.assertNotIn(TEST_ADMIN.decode(), read.call_args.args[1])
+        with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
+            self.assertTrue(all(m.isreg() and m.mode == 0o600 and m.uid == 0 for m in tar))
+            self.assertEqual(tar.extractfile("admin").read(), TEST_ADMIN)
+            self.assertEqual(tar.extractfile("admin_name").read(), ACCESS.admin_name.encode() + b"\n")
+            self.assertEqual(tar.extractfile("device").read(), TEST_LAN)
+        for invalid in (b"", b"!\n", TEST_ADMIN*2, b"$6$short$bad\n"):
+            with patch.object(store, "read_router", return_value=invalid), self.assertRaises(p.ProfileError):
+                store.delivery(self.files, "master", TEST_LAN, ACCESS)
+
+    def test_sync_dropbear_rejects_removal_of_the_selected_management_port(self):
+        with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", {}))), \
+                patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))), \
+                patch.object(p, "unseal", return_value=self.files.copy()), \
+                patch.object(store, "read_router", side_effect=[TEST_LAN, b"config dropbear\n option Port 22\n"]), \
+                patch.object(store, "update") as update, self.assertRaises(p.ProfileError):
+            store.sync(DOMAIN, "fixture", "common", "etc/config/dropbear")
+        update.assert_not_called()
+
+    def test_migration_is_explicit_and_never_changes_other_routers(self):
+        with patch.object(store, "snapshot") as snapshot:
+            for name, port in (("etc/config/network", 3333), (store.DROPBEAR, 0), (store.DROPBEAR, True)):
+                with self.assertRaises(p.ProfileError):
+                    store.sync(DOMAIN, "fixture", "common", name, migration_port=port)
+            snapshot.assert_not_called()
+        with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", {}))), \
+                patch.object(store, "run", return_value=b"fixture\0other\0"), \
+                patch.object(router_ssh, "connection") as connect, self.assertRaises(p.ProfileError):
+            store.sync(DOMAIN, "fixture", "common", store.DROPBEAR, migration_port=3333)
+        connect.assert_not_called()
+
+    def test_sync_current_port_can_replace_an_old_dropbear_template(self):
+        next_access = p.RouterAccess(3333, ACCESS.admin_name)
+        replacement = b"config dropbear\n option Port 3333\n"
+        records = {}
+        for k, data in p.items(self.files).items():
+            scope = "common" if p.shared(k) else "fixture"
+            records[k] = (scope, p.seal(scope, k, data, self.pub))
+        with self.assertRaises(p.ProfileError):
+            p.unseal("fixture", records, self.identity, access=next_access)
+        with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", records))), \
+                patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, next_access))), \
+                patch.object(store, "read_router", side_effect=[TEST_LAN, replacement]), \
+                patch.object(store, "update") as update, patch("sys.stdout", new_callable=io.StringIO):
+            store.sync(DOMAIN, "fixture", "common", store.DROPBEAR)
+            update.assert_called_once_with(self.tmp, "rev", "common", store.DROPBEAR, replacement, self.pub)
+
+    def test_real_age_private_roundtrip_and_single_file_git_sync(self):
+        # Real ephemeral Ed25519 identity, in-memory age decryption and local Git.
+        repo = self.tmp / "private"
+        repo.mkdir()
+        def git(*args, directory=repo):
+            return subprocess.check_output(["git", *args], cwd=directory, stderr=subprocess.DEVNULL)
+        git("init", "-q", "-b", "main")
+        store.initial(repo, DOMAIN, self.files)
+        self.assertTrue(all(x.read_bytes().startswith(b"age-encryption.org/v1\n") for x in repo.rglob("*.age")))
+        for f in repo.rglob("*.age"):
+            self.assertNotIn(b"mock-old", f.read_bytes())
+        git("add", "common", "profiles")
+        git("-c", "user.email=test@example.org", "-c", "user.name=Test", "commit", "-qm", "seed")
+        target = self.tmp / "remote.git"
+        git("clone", "--bare", str(repo), str(target))
+        with patch.object(store, "remote", return_value=str(target)), patch.object(store, "verify_private"), \
+                patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1"}), \
+                patch.object(store, "gh_environment", return_value={
+                    "PATH": os.environ["PATH"], "HOME": str(self.tmp), "GIT_AUTHOR_NAME": "Test",
+                    "GIT_AUTHOR_EMAIL": "test@example.org", "GIT_COMMITTER_NAME": "Test",
+                    "GIT_COMMITTER_EMAIL": "test@example.org"}):
+            with store.snapshot("fixture") as (root, rev, records):
+                self.assertEqual(p.unseal("fixture", records, self.identity, access=ACCESS), self.files)
+                with self.assertRaises(p.ProfileError):
+                    p.unseal("fixture", records, self.identity, access=p.RouterAccess(22, "other"))
+                wrong = records | {"etc/config/passwall": records["etc/config/luci"]}
+                with self.assertRaises(p.ProfileError):
+                    p.unseal("fixture", wrong, self.identity, access=ACCESS)
+                bad = records | {"domain": ("fixture", records["domain"][1][:-1])}
+                with self.assertRaises(p.ProfileError):
+                    p.unseal("fixture", bad, self.identity, access=ACCESS)
+            name = "etc/passwall/rules/domains_excluded"
+            value = b"new.example.org\n"
+            with patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))), \
+                    patch.object(store, "read_router", side_effect=[TEST_LAN, value]) as read, \
+                    patch("sys.stdout", new_callable=io.StringIO) as output:
+                store.sync(DOMAIN, "fixture", "common", name)
+                self.assertNotIn(value.decode(), output.getvalue())
+                self.assertEqual(read.call_count, 2)
+            with store.snapshot("fixture") as (root, new, updated):
+                self.assertNotEqual(rev, new)
+                self.assertEqual([n for n in records if records[n] != updated[n]], [name])
+                self.assertEqual(p.unseal("fixture", updated, self.identity, access=ACCESS), self.files | {name: value})
+                store.update(root, new, "fixture", name, b"device override\n", self.pub)
+            with store.snapshot("fixture") as (_, _, updated):
+                self.assertEqual(updated[name][0], "fixture")
+                self.assertEqual(p.unseal("fixture", updated, self.identity, access=ACCESS)[name], b"device override\n")
+            replacement = b"config dropbear\n option Port 3333\n option Interface wan\n"
+            with patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))) as conn, \
+                    patch.object(store, "read_router", side_effect=[TEST_LAN, replacement]), \
+                    patch("sys.stdout", new_callable=io.StringIO) as output:
+                store.sync(DOMAIN, "fixture", "common", store.DROPBEAR, migration_port=3333)
+                self.assertEqual(conn.call_args.kwargs["migration_port"], 3333)
+                self.assertNotIn(ACCESS.admin_name, output.getvalue())
+            changed = git("diff", "--name-only", "HEAD^", "HEAD", directory=target).splitlines()
+            self.assertEqual(changed, [b"access/router.age", b"common/etc/config/dropbear.age"])
+            locked = git("show", "HEAD:access/router.age", directory=target)
+            migrated = p.RouterAccess.decode(p.age(locked, identity=self.identity))
+            self.assertEqual(migrated, p.RouterAccess(3333, ACCESS.admin_name))
+            with store.snapshot("fixture") as (_, _, updated):
+                self.assertEqual(p.unseal("fixture", updated, self.identity, access=migrated)[store.DROPBEAR], replacement)
