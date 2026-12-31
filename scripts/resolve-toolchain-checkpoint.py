@@ -64,22 +64,23 @@ def actions_items(pages, collection):
 def api(endpoint, collection=None):
     args = ["gh", "api", endpoint]
     if collection:
-        args += ["--paginate", "--slurp"]
+        # One JSON line per page preserves the boundary and each Actions count.
+        args += ["--paginate", "--jq", "tojson"]
     for attempt in range(3):
         try:
-            result = json.loads(subprocess.check_output(args, stderr=subprocess.PIPE, timeout=30))
+            raw = subprocess.check_output(args, stderr=subprocess.PIPE, timeout=30)
             if not collection:
+                result = json.loads(raw)
                 if not isinstance(result, dict):
                     raise ValueError("Invalid checkpoint metadata.")
                 return result
             # GitHub releases return an array per page, Actions uses a named array.
-            if not isinstance(result, list) or not result:
-                raise ValueError("Missing checkpoint catalog pages.")
+            pages = [json.loads(line) for line in raw.splitlines()]
             if collection != "releases":
-                return actions_items(result, collection)
-            if any(not isinstance(page, list) for page in result):
+                return actions_items(pages, collection)
+            if not pages or any(not isinstance(page, list) for page in pages):
                 raise ValueError("Invalid checkpoint catalog.")
-            return [item for page in result for item in page]
+            return [item for page in pages for item in page]
         except API_ERRORS as exc:
             if (isinstance(exc, subprocess.CalledProcessError) and b"(HTTP 404)" in (exc.stderr or b"")
                     and ("/attempts/" in endpoint or "/git/ref/tags/" in endpoint

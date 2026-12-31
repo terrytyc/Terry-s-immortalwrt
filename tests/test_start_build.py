@@ -41,8 +41,7 @@ function Invoke-OfflineCli {
     if ($args[2] -eq 'POST') {
         if ($args[3] -cne "$endpoint/dispatches") { throw 'wrong dispatch endpoint' }
         $script:writes++
-        if ($stateToTest -eq 'ambiguous') { return '{}' }
-        return '{"workflow_run_id":84}'
+        return $dispatchReply
     }
     if ($args[2] -ne 'GET' -or $args[3] -notmatch "^$endpoint/runs\?branch=main&event=workflow_dispatch&status=(\w+)&per_page=1$") {
         throw 'expected a filtered GET'
@@ -82,15 +81,21 @@ foreach ($stateToTest in 'error','missing','malformed','wrong-path','duplicate',
 }
 if ($script:writes -ne 0) { throw 'unexpected dispatch' }
 $stateToTest = 'idle'
+$dispatchReply = '{"workflow_run_id":50000000002}'
 $result = Submit-FirmwareBuild Invoke-OfflineCli test/repo $body
-if (!$result.Submitted -or $result.Url -ne 'https://github.com/test/repo/actions/runs/84' -or $script:writes -ne 1) {
+if (!$result.Submitted -or $result.Url -ne 'https://github.com/test/repo/actions/runs/50000000002' -or $script:writes -ne 1) {
     throw 'idle workflow blocked dispatch'
 }
-$stateToTest = 'ambiguous'
-try { Submit-FirmwareBuild Invoke-OfflineCli test/repo $body } catch {
-    if ($script:writes -eq 2) { exit 0 }
+foreach ($dispatchReply in '{}','{"workflow_run_id":[84]}','{"workflow_run_id":"84"}','{"workflow_run_id":84.0}',
+                          '{"workflow_run_id":0}','{"workflow_run_id":true}','[{"workflow_run_id":84}]') {
+    $before = $script:writes
+    try { Submit-FirmwareBuild Invoke-OfflineCli test/repo $body } catch {
+        if ($script:writes -ne $before + 1 -or $_.Exception.Message -notlike 'GitHub *') { throw }
+        continue
+    }
+    throw 'ambiguous response should stop without retry'
 }
-throw 'ambiguous response should stop without retry'
+exit 0
 """
         result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", commands],
                                 cwd=SCRIPT.parent, capture_output=True, timeout=25)

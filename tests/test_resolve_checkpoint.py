@@ -859,29 +859,43 @@ class CheckpointTest(unittest.TestCase):
             endpoint = "repos/test/repo/actions/" + collection
             first = {"total_count": 2, collection: [{"id": 1}]}
             second = {"total_count": 2, collection: [{"id": 2}]}
-            complete = json.dumps([first, second])
+            complete = self.page_lines([first, second])
             for bad in ([first], [first, first], [first, dict(second, total_count=1)],
                         [{collection: []}], [{"total_count": 1, collection: []}],
                         [{"total_count": True, collection: [{"id": 1}]}],
                         [{"total_count": 1, collection: [{"id": 0}]}],
                         [{"total_count": 1, collection: [{}]}]):
                 with self.subTest(collection=collection, bad=bad), patch.object(
-                        resolver.subprocess, "check_output", side_effect=[json.dumps(bad), complete]) as query:
+                        resolver.subprocess, "check_output", side_effect=[self.page_lines(bad), complete]) as query:
                     self.assertEqual(resolver.api(endpoint, collection), [{"id": 1}, {"id": 2}])
                     self.assertEqual(query.call_count, 2)
-            with patch.object(resolver.subprocess, "check_output", return_value=json.dumps([first])) as query:
+            with patch.object(resolver.subprocess, "check_output", return_value=self.page_lines([first])) as query:
                 with self.assertRaisesRegex(ValueError, "Incomplete Actions"):
                     resolver.api(endpoint, collection)
                 self.assertEqual(query.call_count, 3)
             empty = [{"total_count": 0, collection: []}]
-            with patch.object(resolver.subprocess, "check_output", return_value=json.dumps(empty)):
+            with patch.object(resolver.subprocess, "check_output", return_value=self.page_lines(empty)):
                 self.assertEqual(resolver.api(endpoint, collection), [])
 
+    @staticmethod
+    def page_lines(pages):
+        return b"".join(json.dumps(page).encode() + b"\n" for page in pages)
+
     def test_github_release_pagination_is_an_array_per_page(self):
-        pages = [[{"id": 10}], [{"id": 22}]]
-        with patch.object(resolver.subprocess, "check_output", return_value=json.dumps(pages)) as command:
-            self.assertEqual(resolver.api("repos/test/repo/releases", "releases"), [{"id": 10}, {"id": 22}])
-            self.assertIn("--paginate", command.call_args.args[0])
+        pages = [[{"id": 10, "body": "first\nsecond"}], [{"id": 22}]]
+        with patch.object(resolver.subprocess, "check_output", return_value=self.page_lines(pages)) as command:
+            self.assertEqual(resolver.api("repos/test/repo/releases", "releases"), pages[0] + pages[1])
+            self.assertEqual(command.call_args.args[0][-3:], ["--paginate", "--jq", "tojson"])
+
+    def test_empty_github_page_is_distinct_from_missing_or_truncated_output(self):
+        self.enterContext(patch.object(resolver.time, "sleep"))
+        with patch.object(resolver.subprocess, "check_output", return_value=b"[]\n"):
+            self.assertEqual(resolver.api("repos/test/repo/releases", "releases"), [])
+        for collection in ("releases", "jobs", "artifacts"):
+            for raw in (b"", b"[]\n[", b"null\n"):
+                with self.subTest(collection=collection, raw=raw), patch.object(
+                        resolver.subprocess, "check_output", return_value=raw), self.assertRaises(ValueError):
+                    resolver.api("repos/test/repo/" + collection, collection)
 
     def test_verified_partial_refresh_requires_the_rebuild_pack_save_and_delivery_steps(self):
         h = History()

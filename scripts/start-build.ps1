@@ -15,6 +15,10 @@ function Get-BuildRequestJson([string]$Username, [string]$Password) {
     return [regex]::Replace($json, '[^\x00-\x7f]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
 }
 
+function Test-WorkflowRunId($Value) {
+    return ($Value -is [int] -or $Value -is [long]) -and $Value -gt 0
+}
+
 function Get-ActiveFirmwareBuild([string]$Gh, [string]$Endpoint) {
     $states = @('requested', 'waiting', 'pending', 'queued', 'in_progress')
     $projection = '{total_count, workflow_runs: [.workflow_runs[] | {id, path, status}]}'
@@ -31,7 +35,7 @@ function Get-ActiveFirmwareBuild([string]$Gh, [string]$Endpoint) {
         $run = $page.workflow_runs[0]
         if ($run.path -isnot [string] -or $run.path -cne '.github/workflows/build-router.yml' -or
                 $run.status -isnot [string] -or $states -cnotcontains $run.status -or
-                ($run.id -isnot [int] -and $run.id -isnot [long]) -or $run.id -le 0) { throw $failure }
+                !(Test-WorkflowRunId $run.id)) { throw $failure }
         return $run.id
     }
 }
@@ -43,9 +47,11 @@ function Submit-FirmwareBuild([string]$gh, [string]$repo, [string]$body) {
     if ($existing) { return [pscustomobject]@{ Url = "$runs/$existing"; Submitted = $false } }
     # This API version returns the exact run ID. Send the dispatch only once.
     $response = $body | & $gh api --method POST "$endpoint/dispatches" -H 'X-GitHub-Api-Version: 2026-03-10' --input - 2>$null
-    if (!$LASTEXITCODE -and $response) {
-        try { $detail = ConvertFrom-Json -InputObject ($response -join ' ') -ErrorAction Stop } catch { $detail = $null }
-        if ("$($detail.workflow_run_id)" -match '^[1-9]\d*$') {
+    # ConvertFrom-Json unwraps a one-element array on Windows PowerShell.
+    $raw = $response -join ' '
+    if (!$LASTEXITCODE -and $raw.TrimStart().StartsWith('{')) {
+        try { $detail = ConvertFrom-Json -InputObject $raw -ErrorAction Stop } catch { $detail = $null }
+        if (Test-WorkflowRunId $detail.workflow_run_id) {
             return [pscustomobject]@{ Url = "$runs/$($detail.workflow_run_id)"; Submitted = $true }
         }
     }
