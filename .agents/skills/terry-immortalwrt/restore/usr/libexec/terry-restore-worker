@@ -50,8 +50,7 @@ probe() {
 	timeout -s KILL "$limit" "$@"
 }
 
-# Bound our wait for a writer, not the writer itself. On timeout leave the
-# in-flight operation alone and fail the stage without retrying or rebooting.
+# On timeout leave the writer alone. Never retry an in-flight operation.
 apply_change() {
 	local child
 	budget || return 125
@@ -85,17 +84,18 @@ wait_for() {
 }
 
 boot_ready() {
-	# PassWall's S99 boot() launches an asynchronous delayed restart, even
-	# when the factory profile is disabled. Let this finish before replacing it.
 	[ ! -e /etc/.terry-network-pending ] && [ ! -e /etc/.terry-network-pending.intent ] &&
-		[ ! -e /etc/uci-defaults/40_luci-AdGuardHome ] &&
-		probe 5 pidof uhttpd && probe 5 pidof dnsmasq || return 1
+		probe 5 pidof uhttpd && probe 5 pidof dnsmasq
+}
+
+passwall_idle() {
+	# PassWall's S99 boot() launches an asynchronous delayed restart, even
+	# when the factory profile is disabled. Only PassWall needs to wait.
 	if probe 5 /etc/init.d/passwall enabled; then
-		[ -f /var/lock/passwall_ready.lock ] || return 1
+		[ -f /var/lock/passwall_ready.lock ]
 	else
-		[ "$?" = 1 ] || return 1
+		[ "$?" = 1 ]
 	fi
-	probe 15 /bin/sh /usr/share/luci-app-adguardhome/core-manager.sh trusted
 }
 
 dns_ok() {
@@ -226,15 +226,13 @@ enable_service() {
 	apply_change "$1" enable && probe 5 "$1" enabled && apply_change "$1" start
 }
 
-adg_ready() {
-	probe 5 /etc/init.d/AdGuardHome isrunning && probe 35 /etc/init.d/AdGuardHome install_check || return 1
-	# Prefer a fresh name after starting PassWall. Either answer proves
-	# local DNS works even if the other name is filtered.
-	if [ "$step" = passwall ]; then
-		dns_ok www.cloudflare.com || dns_ok downloads.immortalwrt.org
-	else
-		dns_ok downloads.immortalwrt.org || dns_ok www.cloudflare.com
-	fi
+adg_healthy() {
+	probe 5 /etc/init.d/AdGuardHome isrunning && probe 35 /etc/init.d/AdGuardHome install_check
+}
+
+warn_adg() {
+	adg_failed=1
+	logger -t terry-restore "Warning: AdGuard Home not ready, continuing with PassWall."
 }
 
 global_proxy() {
@@ -267,7 +265,7 @@ start_ticks() {
 	awk -v pid="$1" '$1 == pid && sub(/^.*\) /, "") && $20 ~ /^[0-9]+$/ { print $20 }' "/proc/$1/stat"
 }
 
-both_ready() {
+passwall_ready() {
 	local port sockets pid started
 	# A busy lock can make PassWall start return success without a proxy.
 	# Read only the data field written by set_cache_var, never source the cache.
@@ -282,7 +280,16 @@ both_ready() {
 			{ state = ($1 ~ /^tcp6?$/ ? 2 : 1) }
 			$state == "LISTEN" && $(state+3) ~ (":" port "$") && index($0, ",pid=" pid ",") { ok=1 }
 			END { exit !ok }' || continue
-		adg_ready && [ "$started" = "$(start_ticks "$pid")" ] || return 1
+		# If ADG is unavailable, local DNS may be down too. Still require
+		# the actual PassWall process and listening socket in both samples.
+		if ! dns_ok www.cloudflare.com && ! dns_ok www.kernel.org; then
+			if [ "$adg_failed" = 0 ]; then
+				adg_healthy && return 1
+				warn_adg
+			fi
+			logger -t terry-restore "Warning: local DNS unavailable with AdGuard Home down."
+		fi
+		[ "$started" = "$(start_ticks "$pid")" ] || return 1
 		sample="$pid:$started:$port"
 		return 0
 	done
@@ -302,12 +309,25 @@ budget 300 && wait_for acme_ready || fail
 stage acme
 issue && install_config uhttpd || fail
 stage adguardhome
-budget 60 && [ ! -s /tmp/.uci/aghmanager ] && apply_change uci -q set aghmanager.config.enabled=1 &&
-	apply_change uci -q commit aghmanager && enable_service /etc/init.d/AdGuardHome && wait_for adg_ready || fail
+adg_failed=0
+budget 60 && [ ! -e /etc/uci-defaults/40_luci-AdGuardHome ] &&
+	probe 15 /bin/sh /usr/share/luci-app-adguardhome/core-manager.sh trusted &&
+	[ ! -s /tmp/.uci/aghmanager ] && apply_change uci -q set aghmanager.config.enabled=1 &&
+	apply_change uci -q commit aghmanager && enable_service /etc/init.d/AdGuardHome && wait_for adg_healthy || warn_adg
+# A filtered name must not disable the final DNS check or prime its cache.
+if [ "$adg_failed" = 0 ] && ! dns_ok downloads.immortalwrt.org && ! dns_ok openwrt.org; then
+	logger -t terry-restore "Warning: local DNS not ready before PassWall."
+fi
 stage passwall
-# Require two consecutive samples, five seconds apart, within the same wait.
-budget 90 && install_config passwall && apply_change uci -q set 'passwall.@global[0].enabled=1' &&
-	apply_change uci -q commit passwall && enable_service /etc/init.d/passwall && wait_for both_ready 2 || fail
+# Always install the profile. If the factory startup exhausted the deadline,
+# avoid a concurrent start and let the next boot pick up the restored file.
+budget 90 || fail
+idle=0
+wait_for passwall_idle && idle=1
+install_config passwall || fail
+[ "$idle" = 1 ] && apply_change uci -q set 'passwall.@global[0].enabled=1' && apply_change uci -q commit passwall &&
+	enable_service /etc/init.d/passwall && wait_for passwall_ready 2 ||
+	logger -t terry-restore "Warning: PassWall or local DNS not ready, continuing with cleanup."
 stage cleanup
 link=/etc/rc.d/S99terry_restore
 if [ -L "$link" ] && [ "$(readlink "$link")" = '../init.d/terry_restore' ]; then

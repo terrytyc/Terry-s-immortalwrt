@@ -1,22 +1,24 @@
 -- Match the full OpenWrt LuCI PR #9020 protocol before leaving the view intact.
-local function unique(text, key)
-	local a, b = text:find(key, 1, true)
-	if a and not text:find(key, b + 1, true) then return a, b end
+local function unique(text, key, pattern)
+	local a, b = text:find(key, 1, not pattern)
+	if a and not text:find(key, b + 1, not pattern) then return a, b end
+end
+
+local function action_body(helper, name)
+	local _, pos = unique(helper, "\n[ \t]*" .. name .. "[ \t]*%)", true)
+	if not pos then return end
+	local body = helper:match("^(.-)\n[ \t]*;;", pos + 1)
+	if body then return (body:gsub("\n[ \t]*#[^\n]*", ""):gsub("%s+", " ")) end
 end
 
 local function native(helper, view)
-	local _, actions = helper:gsub("\n[ \t]*list%-upgradable[ \t]*%)", "")
-	local _, versions = helper:gsub("\n[ \t]*list%-available%-versions[ \t]*%)", "")
-	if actions ~= 1 or versions ~= 1 then return false end
-	local action = helper:match("\n\tlist%-upgradable%)(.-)\n\t;;")
+	local action = action_body(helper, "list%-upgradable")
 	if not action then return false end
-	action = action:gsub("\n[ \t]*#[^\n]*", ""):gsub("%s+", " ")
+	action = action:gsub("apk %-%-simulate %-%-no%-progress ", "apk --no-progress --simulate ")
 	local cmd = ' if [ $ipkg_bin = "apk" ]; then json_init ' ..
 		'plan=$(LC_ALL=C apk --no-progress --simulate upgrade --no-self-upgrade 2>&1) ' ..
 		'json_add_int code $? json_add_string stdout "$plan" json_dump else $ipkg_bin list-upgradable fi'
-	local metadata = helper:match("\n\tlist%-available%-versions%)(.-)\n\t;;")
-	if not metadata then return false end
-	metadata = metadata:gsub("\n[ \t]*#[^\n]*", ""):gsub("%s+", " ")
+	local metadata = action_body(helper, "list%-available%-versions")
 	local query = ' if [ "$ipkg_bin" = "apk" ]; then $ipkg_bin query --fields all --format json ' ..
 		'--available --all-matches \\* 2>/dev/null fi'
 	if action ~= cmd or metadata ~= query then
@@ -40,17 +42,17 @@ end
 -- Touch only the command in the known locked transaction. A different URL
 -- implementation, a second invocation or an edited guard needs review.
 local function url(helper, fragment)
-	local prefix = '\n\t\t\tif flock -x 200; then\n\t\t\t\tpkmcmd="$cmd $action $@"\n'
-	local suffix = '\n\t\t\t\tcode=$?\n\t\t\t\tstdout=$(cat /tmp/ipkg.out)'
-	local _, start = unique(helper, prefix)
-	local stop = unique(helper, suffix)
+	local prefix = '\n[ \t]*if flock %-x 200; then\n[ \t]*pkmcmd="$cmd $action $@"\n'
+	local suffix = '\n[ \t]*code=$%?\n[ \t]*stdout=$%(cat /tmp/ipkg%.out%)'
+	local _, start = unique(helper, prefix, true)
+	local stop = unique(helper, suffix, true)
 	assert(start and stop and start < stop, "unknown APK installation context")
 	local body = helper:sub(start + 1, stop - 1)
 	local other = ("\n" .. helper:sub(1, start) .. helper:sub(stop)):gsub("\n[ \t]*#[^\n]*", "")
 	assert(not other:find('://', 1, true) and not other:find('$cmd $action "$@"', 1, true),
 		"ambiguous APK installation command")
 	fragment = fragment:gsub("\n$", "")
-	if body == '\t\t\t\t$cmd $action "$@" </dev/null >/tmp/ipkg.out 2>/tmp/ipkg.err' then
+	if body:gsub("^[ \t]*", "") == '$cmd $action "$@" </dev/null >/tmp/ipkg.out 2>/tmp/ipkg.err' then
 		return helper:sub(1, start) .. fragment .. helper:sub(stop), "patched"
 	end
 	if body == fragment then return helper, "patched" end

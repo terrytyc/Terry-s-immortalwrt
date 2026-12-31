@@ -31,6 +31,24 @@ FIXED = STOCK.replace("let ubus = connect();", "let ubus;").replace(
 
 
 class LuCIRepairs(unittest.TestCase):
+    def test_dispatcher_tolerates_license_and_indentation_but_rejects_ambiguous_code(self):
+        script = Path(fixes.__file__).resolve().parents[1] / "files" / fixes.UBUS_FIX
+        header = "/* Copyright\n * upstream\n */\n"
+        for original, fixed in ((STOCK, FIXED), (header + STOCK.expandtabs(4), header + FIXED.expandtabs(4)),
+                                (header + STOCK.replace("\nlet ", "\n  let "),
+                                 header + FIXED.replace("\nlet ", "\n  let "))):
+            result = subprocess.check_output(["lua5.1", script, "--filter"], input=original.encode())
+            self.assertEqual(result, fixed.encode())
+            self.assertEqual(subprocess.check_output(["lua5.1", script, "--filter"], input=result), result)
+        for unknown in ("/*\n" + STOCK + "*/\n", STOCK.replace("import", "// import"),
+                        STOCK.replace("dispatch =", "/*\ndispatch =") + "*/\n",
+                        STOCK + "\n  let ubus;\n", STOCK + "\n  ubus ??= connect();\n",
+                        STOCK.replace("http = _http;", "other_call();")):
+            with self.subTest(unknown=unknown):
+                result = subprocess.run(["lua5.1", script, "--filter"], input=unknown.encode(), capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+
     def test_apk_hook_passes_only_live_commit_phases_and_never_blocks_apk(self):
         script = (Path(__file__).resolve().parents[1] / "files" / fixes.HOOK).read_text()
         with tempfile.TemporaryDirectory() as tmp:

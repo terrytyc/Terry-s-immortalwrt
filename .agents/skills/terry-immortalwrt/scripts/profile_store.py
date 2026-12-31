@@ -203,6 +203,23 @@ def read_router(config, command):
     return result.stdout
 
 
+def read_policy(config):
+    # core-cron.sh gives no-auto precedence and defaults to a daily check.
+    raw = read_router(config, r"""
+set -e
+dir=/etc/luci-app-adguardhome-core
+[ ! -L /etc ] && [ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
+for file in "$dir/no-auto" "$dir/schedule"; do
+    [ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } || exit 1
+done
+if [ -f "$dir/no-auto" ]; then echo off; else echo on; fi
+if [ -f "$dir/schedule" ]; then head -c 19 "$dir/schedule"; else echo 'auto_on 04:00'; fi
+""")
+    state, sep, schedule = raw.partition(b"\n")
+    check(sep and state in (b"on", b"off"))
+    return profile.disabled_policy(schedule) if state == b"off" else schedule
+
+
 def read_dhcp(config):
     # Read only the selected file and the manager's ownership metadata. Check
     # both sides of the read for committed and uncommitted configuration edits.
@@ -413,7 +430,12 @@ def sync(router, label, scope, name, *, migration_port=None):
             command = f'head -c 524289 "/{name}"'
             if name == profile.FSTRIM:
                 command = "grep ' # terry-weekly-fstrim$' /etc/crontabs/root | head -c 524289"
-            data = read_dhcp(config) if name == "etc/config/dhcp" else read_router(config, checks + command)
+            if name == profile.POLICY:
+                data = read_policy(config)
+            elif name == "etc/config/dhcp":
+                data = read_dhcp(config)
+            else:
+                data = read_router(config, checks + command)
             data = profile.normalize(name, data)
             changes = {}
             if migration_port is not None and migration_port != access.ssh_port:

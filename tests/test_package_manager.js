@@ -21,10 +21,10 @@ if (directory) {
         assert.deepEqual(read[helper + ' ' + query], ['exec']);
     assert(!Object.keys(read).some(k => k.startsWith(helper) &&
         ![' list-available', ' list-installed', ' list-available-versions', ' list-upgradable'].includes(k.slice(helper.length))));
-    const script = fs.readFileSync(path.join(target, helper), 'utf8');
-    assert.equal(script.match(/\n\tlist-upgradable\)/g)?.length, 1);
+    const script = fs.readFileSync(path.join(target, helper), 'utf8').replace(/[ \t]+/g, ' ');
+    assert.equal(script.match(/^ *list-upgradable *\)/gm)?.length, 1);
     assert(script.includes('json_add_string stdout "$plan"'));
-    assert(script.includes('LC_ALL=C apk --no-progress --simulate upgrade --no-self-upgrade'));
+    assert.match(script, /LC_ALL=C apk (?:--no-progress --simulate|--simulate --no-progress) upgrade --no-self-upgrade/);
     assert(script.includes('--available --all-matches'));
     assert.equal(script.split('apk:add:*://*)').length, 2);
     assert(script.includes('apk verify "$file"'));

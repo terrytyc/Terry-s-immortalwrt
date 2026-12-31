@@ -1,37 +1,38 @@
 -- openwrt/luci#9091. Run the same source check at assembly and after apk.
-local declaration = "\nlet ubus = connect();\nlet uci = cursor();"
-local deferred = "\nlet ubus;\nlet uci = cursor();"
-local entry = "\ndispatch = function(_http, path) {\n"
-local http = "\thttp = _http;\n"
-local connect = "\tubus ??= connect();\n"
-local function unique(text, key)
-	local a, b = text:find(key, 1, true)
-	if a and not text:find(key, b + 1, true) then return a end
+local function unique(text, pattern)
+	local a, b = text:find(pattern)
+	if a and not text:find(pattern, b + 1) then return a, b end
 end
 
 local function fix(text)
-	local import = unique(text, "import { connect } from 'ubus';")
-	local decl = unique(text, "\nlet ubus")
-	local start = unique(text, entry)
-	local call = unique(text, "connect()")
+	-- Mask standalone block comments, including a leading license, without
+	-- changing offsets or treating a quoted path glob as a comment.
+	local source = "\n" .. text
+	local code = source:gsub("\n[ \t]*/%*.-%*/", function(s) return (" "):rep(#s) end)
+	local import = unique(code, "\n[ \t]*import { connect } from 'ubus';")
+	local decl, name = unique(code, "\n[ \t]*let ubus")
+	local start, entry = unique(code, "\n[ \t]*dispatch = function%(_http, path%) {\n")
+	local call = unique(code, "connect%(%s*%)")
 	if not (import and decl and start and call and import < decl and decl < start)
-		or text:sub(1, decl):find("/*", 1, true) then
+		or code:sub(1, decl):find("/*", 1, true) then
 		return nil, "unknown or ambiguous LuCI dispatcher"
 	end
-	local body = start + #entry
-	local function at(pos, key)
-		return text:sub(pos, pos + #key - 1) == key
-	end
-	if at(decl, deferred) and (at(body, http .. connect) or at(body, connect .. http)) then
+	local declaration, body = source:sub(name + 1, start), source:sub(entry + 1)
+	local cursor = ";\n[ \t]*let uci = cursor%(%);"
+	local http = "([ \t]*)http = _http;\n"
+	local connect = "[ \t]*ubus %?%?= connect%(%);\n"
+	if declaration:match("^" .. cursor) and (body:match("^" .. http .. connect)
+			or body:match("^" .. connect .. http)) then
 		return text
 	end
-	if not at(decl, declaration) or not at(body, http .. "\n\tlet version = determine_version();")
-		or text:find("ubus ??=", 1, true) then
+	local indent = body:match("^" .. http .. "\n[ \t]*let version = determine_version%(%);")
+	if not indent or not declaration:match("^ = connect%(%)" .. cursor)
+		or code:find("ubus[ \t]*%?%?=") then
 		return nil, "unrecognized LuCI ubus initialization"
 	end
 	-- Rewrites and aliases dispatch recursively in the same request.
-	return text:sub(1, decl - 1) .. deferred .. text:sub(decl + #declaration, body - 1)
-		.. http .. connect .. text:sub(body + #http)
+	return source:sub(2, name) .. source:sub(name + #" = connect()" + 1, entry)
+		.. body:gsub("^" .. http, "%0" .. indent .. "ubus ??= connect();\n")
 end
 
 if ... == "--filter" or ... == "--check" then

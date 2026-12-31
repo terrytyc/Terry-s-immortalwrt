@@ -46,7 +46,7 @@ local raw = xray.gen_config({flag="test", node="sample", no_run="1", redir_port=
     dns_listen_port="10530", remote_dns_query_strategy="UseIPv4",
     remote_dns_doh=doh .. ",192.0.2.2", remote_dns_fake=fake and "1" or nil})
 local config = assert(api.jsonc.parse(raw))
-local proxy, remote, synthetic, routed
+local proxy, remote, synthetic
 for _, out in ipairs(config.outbounds) do
     if out.protocol == "vless" then proxy = out.tag end
 end
@@ -59,7 +59,23 @@ for _, server in ipairs(config.dns.servers) do
 end
 -- Xray picks the first matching rule. nil means the synthetic TCP/443
 -- request cannot be classified offline. Xray still validates the config.
-assert(proxy and type(remote) == "string" and remote ~= "")
+assert(type(proxy) == "string" and proxy ~= "" and type(remote) == "string" and remote ~= "")
+local function includes443(ports)
+    if type(ports) == "number" then return ports == 443 end
+    if type(ports) ~= "string" then return nil end
+    local result = false
+    for item in ports:gmatch("[^,]+") do
+        local first, last = item:match("^%s*(%d+)%s*%-%s*(%d+)%s*$")
+        first = tonumber(first or item:match("^%s*(%d+)%s*$"))
+        last = tonumber(last) or first
+        if not first or last < first or last > 65535 then
+            result = nil -- e.g. an env: reference; another item can still match
+        elseif first <= 443 and 443 <= last then
+            return true
+        end
+    end
+    return result
+end
 local known = {inboundTag=true, ruleTag=true, type=true, network=true, port=true, outboundTag=true}
 local function matches(rule)
     if rule.inboundTag and type(rule.inboundTag) ~= "table" then return nil end
@@ -71,34 +87,48 @@ local function matches(rule)
         if not found then return false end
     end
     if rule.network and rule.network ~= "" then
-        if type(rule.network) ~= "string" then return nil end
-        local network = rule.network:gsub("%s", "")
+        local network = rule.network
+        if type(network) == "table" then network = table.concat(network, ",") end
+        if type(network) ~= "string" then return nil end
+        network = network:gsub("%s", "")
         if network == "udp" then return false end
         if network ~= "tcp" and network ~= "tcp,udp" and network ~= "udp,tcp" then return nil end
     end
     if rule.port then
-        local port = tonumber(rule.port)
-        if not port then return nil end
-        if port ~= 443 then return false end
+        local match = includes443(rule.port)
+        if not match then return match end
     end
     for key in pairs(rule) do if not known[key] then return nil end end
     return true
 end
+-- An earlier conditional rule and the first guaranteed match are all
+-- possible destinations. Without a guaranteed match Xray uses outbound 1.
+if config.routing == nil then config.routing = {} end
+if config.routing.rules == nil then config.routing.rules = {} end
 local rules = config.routing.rules
-local uncertain, possible_proxy = false, false
+local fallback = config.outbounds[1].tag or ""
+local possible_proxy, possible_other = false, false
+local function consider(tag)
+    if not tag then -- e.g. a balancer with a runtime choice of outbounds
+        possible_proxy, possible_other = true, true
+    elseif tag == proxy then
+        possible_proxy = true
+    else
+        possible_other = true
+    end
+end
 for _, rule in ipairs(rules) do
     local matched = matches(rule)
     if matched then
-        routed = rule.outboundTag
+        fallback = rule.outboundTag
         break
     elseif matched == nil then
-        uncertain = true
-        possible_proxy = possible_proxy or not rule.outboundTag or rule.outboundTag == proxy
+        consider(rule.outboundTag)
     end
 end
--- An unknown direct selector followed by definite direct is still a failure.
-assert(routed == proxy or possible_proxy or (uncertain and not routed))
-if uncertain then assert(io.open(cache .. "/doh-unknown", "w")):close() end
+consider(fallback)
+assert(possible_proxy)
+if possible_other then assert(io.open(cache .. "/doh-unknown", "w")):close() end
 assert((synthetic == true) == fake and (config.fakedns ~= nil and #config.fakedns > 0) == fake)
 -- Test common PassWall rules using the same Geo links as app.sh.
 table.insert(rules, 1, {ip={"geoip:cn", "geoip:private"}, outboundTag="direct"})
@@ -166,7 +196,8 @@ apk_plan_probe() (
 case "$*" in
     'query --fields all --format json --available --all-matches *')
         echo '[{"name":"demo","version":"2"}]'; exit 0 ;;
-    '--no-progress --simulate upgrade --no-self-upgrade') [ "$LC_ALL" = C ] || exit 9 ;;
+    '--no-progress --simulate upgrade --no-self-upgrade'|'--simulate --no-progress upgrade --no-self-upgrade')
+        [ "$LC_ALL" = C ] || exit 9 ;;
     *) exit 9 ;;
 esac
 case "$sample" in
@@ -354,8 +385,8 @@ page:close()
 if arg[1]:match("/dispatcher%.uc$") then
     local fix = dofile("/usr/share/terry-luci/dispatcher.lua")
     assert(fix(text) == text)
-    local stale, decl = text:gsub("\nlet ubus;\n", "\nlet ubus = connect();\n")
-    local stock, call = stale:gsub("(\n\thttp = _http;)\n\tubus %?%?= connect%(%);", "%1")
+    local stale, decl = text:gsub("(\n[ \t]*let ubus);\n", "%1 = connect();\n")
+    local stock, call = stale:gsub("(\n[ \t]*http = _http;)\n[ \t]*ubus %?%?= connect%(%);", "%1")
     if decl ~= 1 or call ~= 1 then os.exit(79) end
     assert(stock ~= text and fix(stock) == text)
     assert(io.write(stock))
@@ -843,7 +874,7 @@ check onliner-no-legacy-controller test ! -e /usr/lib/lua/luci/controller/online
 check nlbwmon-aliases grep -Fq 'terryhosts.reservations()' /www/luci-static/resources/view/nlbw/display.js
 check nlbwmon-startup nlbwmon_ready
 check package-manager-call test -x /usr/libexec/package-manager-call
-check package-manager-plan grep -Fq 'list-upgradable)' /usr/libexec/package-manager-call
+check package-manager-plan grep -Eq '^[[:blank:]]*list-upgradable[[:blank:]]*\)' /usr/libexec/package-manager-call
 check package-manager-plan-status apk_plan_probe
 check uloop-task-callback-release uloop_task_probe
 check package-manager-url grep -Fq 'apk:add:*://*)' /usr/libexec/package-manager-call

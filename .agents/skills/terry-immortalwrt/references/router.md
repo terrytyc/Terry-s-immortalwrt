@@ -45,7 +45,7 @@ python3 -I .agents/skills/terry-immortalwrt/scripts/upload_firmware.py "$RUN_ID"
 python3 -I .agents/skills/terry-immortalwrt/scripts/profile_store.py enroll-zip "$ZIP" --router "$ROUTER_HOST" --identity "$IDENTITY_PATH"
 ```
 
-登记时不连接设备。工具核对短名和域名冲突，在同一版本上合并公共配置、检查管理端口和整套还原数据，只将新增设备的独立密文提交并推送到私库 `main`。已有设备的变更使用单文件同步。
+登记时不连接设备。工具核对短名和域名冲突，在同一版本上合并公共配置、检查管理端口和整套还原数据，只将新增设备的独立密文提交并推送到私库 `main`。若 ZIP 含 `etc/luci-app-adguardhome-core/no-auto`，会为该设备单独记录停用核心自动更新，优先于旧计划和公共设置。已有设备的变更使用单文件同步。
 
 ## 同步还原配置
 
@@ -58,6 +58,8 @@ python3 -I .agents/skills/terry-immortalwrt/scripts/profile_store.py sync --rout
 使用临时 IP 时加 `--profile "$PROFILE"`。设备范围写入 `profiles/<完整域名>/`，优先于 `common/`。首次指定设备独立配置时，即使内容与公共文件相同也会创建独立副本。网络、DHCP、ARP 绑定、防火墙、域名、证书、管理入口及设备相关配置不能写到公共层。写入公共层前，逐台校验所有仍继承该文件的设备，任一校验失败则不推送。不要把包含 DNS 临时接管状态的 DHCP 配置、管理员密码哈希、PPPoE 或证书私钥同步到私库。程序会规范化网络与 ADG 模板，仅接收指定的定时维护任务。禁止将设备端脚本作为还原程序。
 
 同步 DHCP 时，在同一次只读查询中核对 DHCP 和 ADG 管理器的接管记录。仅在归属标记、端口、上游和原有 `noresolv` 状态均能确认时，才从副本移除接管设置，保留按域名转发的规则。配置在读取期间变化、有未提交的编辑、接管记录不完整或仍含临时 DNS 状态时停止。不会停止服务或写回设备。入库前和上传前均校验合并后的设备配置。
+
+同步 AdGuard Home 核心更新计划时指定 `etc/luci-app-adguardhome-core/schedule`。工具同时核对同目录的 `no-auto` 标记，并将结果合并为一份加密记录。标记存在时记录停用，两者均缺省时记录管理器的默认计划，每天 04:00 仅检查更新。
 
 所有设备共用 Dropbear，须使用 `--scope common`。仅在用户明确要求同步已经生效的管理端口变更时，才可对 `etc/config/dropbear` 加 `--migrate-port`，从标准输入提供单行新端口。只用新端口连接，核实设备及实际 WAN 监听，再将模板和 `access/router.age` 两份密文放入同一个私库提交。多台设备共用连接设置时拒绝单机迁移。若私库连接设置已是新端口，只需常规同步 Dropbear。不会修改设备端口或防火墙。
 

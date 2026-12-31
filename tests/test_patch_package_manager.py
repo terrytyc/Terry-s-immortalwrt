@@ -109,11 +109,26 @@ class PackageManager(unittest.TestCase):
                 (NATIVE, VIEW.replace("packages.upgradable :", "packages.available.pkgs :")),
                 (NATIVE.replace("json_add_int code $?", "json_add_int code 0"), VIEW),
                 (NATIVE + "  list-upgradable )\n", VIEW),
+                (NATIVE.replace("--no-progress", "--simulate"), VIEW),
+                (NATIVE.replace("--simulate", "--no-network"), VIEW),
                 (NATIVE.replace("--all-matches", ""), VIEW),
                 (NATIVE.replace(manager.RUN_PACKAGE, manager.RUN_WITH_URL.replace("apk verify", "true")), VIEW),
                 (NATIVE.replace('if flock -x 200; then', 'if true; then'), VIEW)):
             with self.assertRaises(ValueError):
                 manager.inspect_helper(text, view)
+
+    def test_helper_allows_equivalent_indentation_and_option_order(self):
+        reformatted = NATIVE.expandtabs(4).replace("list-upgradable)", "list-upgradable )")
+        variant = reformatted.replace("--no-progress --simulate", "--simulate --no-progress")
+        for text in (reformatted, variant):
+            with self.subTest(variant=text == variant):
+                changed, native, status = manager.inspect_helper(text, VIEW)
+                self.assertTrue(native)
+                self.assertEqual(status, "patched")
+                self.assertEqual(changed, text.replace(manager.RUN_PACKAGE.expandtabs(4), manager.RUN_WITH_URL))
+                self.assertEqual(manager.inspect_helper(changed, VIEW), (changed, True, "patched"))
+        legacy = manager.patch_helper(HELPER.expandtabs(4))
+        self.assertEqual(manager.patch_helper(legacy), legacy)
 
     def test_plans_cover_helper_acl_and_frontend_as_one_package(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -191,13 +206,30 @@ class PackageManager(unittest.TestCase):
         for action in ("list-available-versions", "list-upgradable"):
             expected["luci-app-package-manager"]["read"]["file"]["/" + manager.HELPER + " " + action] = ["exec"]
         self.assertEqual(json.loads(patched), expected)
-        for existing in (patched, json.dumps(expected), patched.replace('[ "exec" ]', '["exec"]')):
+        for existing in (patched, json.dumps(expected), json.dumps(expected, indent=2)):
             self.assertEqual(manager.patch_acl(existing), existing)
-        duplicate = patched.replace('"unrelated": ["read"]',
-                                    '"/usr/libexec/package-manager-call list-upgradable": ["exec"]')
-        for ambiguous in (duplicate, patched.replace('[ "exec" ]', '[ "write" ]')):
+        key = '"/usr/libexec/package-manager-call list-upgradable"'
+        duplicate = patched.replace(key, f'{key}: ["exec"], {key}')
+        for ambiguous in (duplicate, patched.replace('"exec"', '"write"'),
+                          ACL.replace('"unrelated": ["read"]', f'{key}: ["write"]')):
             with self.assertRaises(ValueError):
                 manager.patch_acl(ambiguous)
+
+    def test_acl_repairs_missing_queries_by_structure_and_replays_stock_bytes(self):
+        partial = json.loads(ACL)
+        fields = partial["luci-app-package-manager"]["read"]["file"]
+        fields["/" + manager.HELPER + " list-upgradable"] = ["exec"]
+        for stock in (ACL.expandtabs(4), json.dumps(json.loads(ACL)), json.dumps(partial, indent=2)):
+            with self.subTest(stock=stock):
+                updated = manager.patch_acl(stock)
+                self.assertEqual(json.loads(updated), json.loads(manager.patch_acl(ACL)))
+                self.assertEqual(manager.patch_acl(updated), updated)
+                spec = fixes.plan(Path(manager.ACL).name, stock, updated)
+                self.assertEqual(fixes.undo_edits(spec, updated), stock)
+                for old, new in spec["edits"]:
+                    self.assertEqual(stock.count(old), 1)
+                    stock = stock.replace(old, new)
+                self.assertEqual(stock, updated)
 
     def test_unknown_view_leaves_helper_and_acl_untouched(self):
         with tempfile.TemporaryDirectory() as directory:

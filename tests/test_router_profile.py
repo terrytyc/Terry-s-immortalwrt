@@ -75,13 +75,13 @@ def fixture(key):
     return files
 
 
-def imported(files):
+def imported(files, *, local_only=False):
     raw = io.BytesIO()
     with zipfile.ZipFile(raw, "w") as z:
         for path, data in files.items():
             z.writestr(DOMAIN + "/" + path, data)
     raw.seek(0)
-    return p.import_zip(raw, DOMAIN)
+    return p.import_zip(raw, DOMAIN, local_only=local_only)
 
 
 class Profile(unittest.TestCase):
@@ -138,6 +138,55 @@ class Profile(unittest.TestCase):
                 p.expand(records | bad, DOMAIN, access=ACCESS)
         with self.assertRaises(p.ProfileError):
             p.expand({k: v for k, v in records.items() if k != p.NETWORK}, DOMAIN)
+
+    def test_optional_adg_schedule_and_disabled_marker(self):
+        base = self.original.copy()
+        schedule = base.pop(p.POLICY)
+        for extra, expected in (
+                ({}, None), ({p.POLICY: schedule}, schedule),
+                ({p.NO_AUTO: b""}, b"auto_off 04:00\n"),
+                ({p.NO_AUTO: b"", p.POLICY: schedule}, b"auto_off 04:20\n"),
+                ({p.POLICY: b"auto_on 12:34\r\n", p.NO_AUTO: b""}, b"auto_off 12:34\n"),
+                ({p.POLICY: b"stale", p.NO_AUTO: b""}, b"auto_off 04:00\n")):
+            with self.subTest(paths=tuple(extra)):
+                files = imported(base | extra)
+                self.assertNotIn(p.NO_AUTO, files)
+                self.assertEqual(files.get(p.POLICY), expected)
+                self.assertEqual(p.expand(p.items(files), DOMAIN, access=ACCESS), files)
+                local = imported(base | extra, local_only=True)
+                self.assertEqual(local.get(p.POLICY), expected if p.NO_AUTO in extra else None)
+        for invalid in (b"auto_on 24:00\n", b"auto_off 23:60\n", b"auto_off 09:30\nextra\n"):
+            with self.assertRaises(p.ProfileError):
+                imported(base | {p.POLICY: invalid})
+
+    def test_adg_policy_read_uses_effective_state_and_rejects_links(self):
+        folder = self.tmp / "etc/luci-app-adguardhome-core"
+        folder.mkdir(parents=True)
+        marker, schedule = folder / "no-auto", folder / "schedule"
+
+        def read(_, command):
+            script = command.replace("/etc", str(self.tmp / "etc"))
+            result = subprocess.run([os.environ.get("BUSYBOX", "busybox"), "ash", "-c", script],
+                                    capture_output=True)
+            p.check(result.returncode == 0)
+            return result.stdout
+
+        with patch.object(store, "read_router", side_effect=read):
+            self.assertEqual(store.read_policy("fixture"), b"auto_on 04:00\n")
+            marker.touch()
+            self.assertEqual(store.read_policy("fixture"), b"auto_off 04:00\n")
+            schedule.write_bytes(b"auto_update 16:42\n")
+            self.assertEqual(store.read_policy("fixture"), b"auto_off 16:42\n")
+            marker.unlink()
+            self.assertEqual(store.read_policy("fixture"), schedule.read_bytes())
+            marker.symlink_to(schedule)
+            with self.assertRaises(p.ProfileError):
+                store.read_policy("fixture")
+            marker.unlink()
+            schedule.unlink()
+            schedule.symlink_to(marker)
+            with self.assertRaises(p.ProfileError):
+                store.read_policy("fixture")
 
     def test_reject_bad_templates_and_wrong_targets(self):
         for name, old, new in (("etc/config/acme", b"dummy", b"$(cmd)"),
@@ -619,6 +668,7 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
     def test_optional_records_can_be_absent_during_common_sync(self):
         files = self.files.copy()
         files.pop(p.ICON_DIR + "default.png")
+        files.pop(p.POLICY)
         trim = files.pop(p.FSTRIM)
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.tmp, check=True)
         store.initial(self.tmp, DOMAIN, files)
@@ -626,7 +676,7 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
         subprocess.run(["git", "-c", "user.email=test@example.org", "-c", "user.name=Test",
                         "commit", "-qm", "seed"], cwd=self.tmp, check=True)
         common = store.read_tree(self.tmp)
-        self.assertTrue({"icons.tar", p.FSTRIM}.isdisjoint(common))
+        self.assertTrue({"icons.tar", p.FSTRIM, p.POLICY}.isdisjoint(common))
         records = store.read_tree(self.tmp, DOMAIN)
         self.assertEqual(p.unseal(DOMAIN, records, self.identity, access=ACCESS), files)
         with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", records))), \
@@ -635,6 +685,12 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
                 patch.object(store, "update") as update, patch("sys.stdout", new_callable=io.StringIO):
             store.sync(DOMAIN, "fixture", "common", p.FSTRIM)
             update.assert_called_once_with(self.tmp, "rev", "common", p.FSTRIM, trim, self.pub)
+        with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", records))), \
+                patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))), \
+                patch.object(store, "read_router", side_effect=[TEST_LAN, b"off\nauto_update 05:15\n"]), \
+                patch.object(store, "update") as update, patch("sys.stdout", new_callable=io.StringIO):
+            store.sync(DOMAIN, "fixture", "device", p.POLICY)
+            update.assert_called_once_with(self.tmp, "rev", DOMAIN, p.POLICY, b"auto_off 05:15\n", self.pub)
 
     def test_real_age_private_roundtrip_and_single_file_git_sync(self):
         # Real ephemeral Ed25519 identity, in-memory age decryption and local Git.

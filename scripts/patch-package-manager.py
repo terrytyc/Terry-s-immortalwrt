@@ -69,7 +69,10 @@ def inspect_helper(text, view):
     implementation, url, text = result.stdout.decode().split("\n", 2)
     if implementation == "native":
         return text, True, url
-    anchor = "\tinstall|update|upgrade|remove)\n"
+    anchors = re.findall(r"(?m)^[ \t]*install\|update\|upgrade\|remove[ \t]*\)\n", text)
+    if len(anchors) != 1:
+        raise ValueError("Unexpected package-manager install action")
+    anchor = anchors[0]
     if re.search(r"(?m)^[ \t]*list-(?:upgradable|available-versions)[ \t]*\)", text.replace(PLAN, "")):
         raise ValueError("Unexpected existing list-upgradable implementation")
     text = replace_once(text, anchor, PLAN + anchor)
@@ -89,10 +92,11 @@ def patch_acl(text):
             raise ValueError("Ambiguous duplicate package-manager ACL entry")
         return fields
 
-    expected = json.loads(text, object_pairs_hook=unique_fields)
-    files = expected["luci-app-package-manager"]["read"]["file"]
-    anchor = '\t\t\t\t"/usr/libexec/package-manager-call list-available": [ "exec" ],\n'
-    extra = ""
+    acl = json.loads(text, object_pairs_hook=unique_fields)
+    files = acl["luci-app-package-manager"]["read"]["file"]
+    if not isinstance(files, dict) or files.get("/" + HELPER + " list-available") != ["exec"]:
+        raise ValueError("Unexpected list-available ACL")
+    changed = False
     for action in ("list-available-versions", "list-upgradable"):
         cmd = "/" + HELPER + " " + action
         if cmd in files:
@@ -100,11 +104,9 @@ def patch_acl(text):
                 raise ValueError("Unexpected " + action + " ACL")
         else:
             files[cmd] = ["exec"]
-            extra += anchor.replace("list-available", action)
-    result = replace_once(text, anchor, anchor + extra) if extra else text
-    if json.loads(result, object_pairs_hook=unique_fields) != expected:
-        raise ValueError("Unexpected change to package-manager permissions")
-    return result
+            changed = True
+    # Preserve all original bytes on repeated assembly and native installations.
+    return json.dumps(acl, ensure_ascii=False, indent="\t") + "\n" if changed else text
 
 
 def patch_view(text):

@@ -37,6 +37,18 @@ local targets = {
 -- never consult or change the snapshot.
 local selected = targets
 local snapshot_path = "/var/run/terry-luci.before"
+-- Store only group names beside the plan. A reboot between transactions
+-- should not lose the single retry for an interrupted write or validation.
+local retry_path = "/usr/share/terry-oaf/luci-fixes.retry"
+local failed_groups = {}
+local function write_record(path, data)
+	local fd = assert(nx.open(path, nx.open_flags("creat", "excl", "wronly"), 600))
+	local count = fd:write(data)
+	if not fd:close() or count ~= #data then
+		fs.unlink(path)
+		error("cannot save LuCI repair state")
+	end
+end
 if hook then
 	local dependencies = {
 		nlbwmon = {hosts},
@@ -58,13 +70,12 @@ if hook then
 	local header = arg[2] .. "\n"
 	local st = fs.lstat(snapshot_path)
 	if arg[1] == "pre-commit" then
-		-- An interrupted transaction needs one normal full pass.
-		if st then fs.unlink(snapshot_path); return end
+		-- Preserve an interrupted transaction's header until a post-commit
+		-- actually runs. A different parent will fall back to a full pass.
+		if st then return end
 		local snapshot = header
 		for group, paths in pairs(targets) do snapshot = snapshot .. record(group, paths) end
-		local fd = assert(nx.open(snapshot_path, nx.open_flags("creat", "excl", "wronly"), 600))
-		local count = fd:write(snapshot)
-		if not fd:close() or count ~= #snapshot then fs.unlink(snapshot_path) end
+		write_record(snapshot_path, snapshot)
 		return
 	end
 	if st and st.type == "reg" and st.uid == 0 then
@@ -73,6 +84,13 @@ if hook then
 			selected = {}
 			for group, paths in pairs(targets) do
 				if not before:find("\n" .. record(group, paths), 1, true) then selected[group] = true end
+			end
+			local pending = fs.lstat(retry_path)
+			if pending and pending.type == "reg" and pending.uid == 0 and pending.size <= 128 then
+				local loaded, data = pcall(read, retry_path)
+				for group in (loaded and data or ""):gmatch("[^\n]+") do
+					if targets[group] and not selected[group] then selected[group] = "retry" end
+				end
 			end
 			if not next(selected) then fs.unlink(snapshot_path); return end
 		end
@@ -258,7 +276,10 @@ local function reconcile(path, text)
 	end
 end
 
-local function apply(label, paths, transform, validate)
+local function apply(group, label, transform, validate, paths)
+	if not selected[group] then return end
+	paths = paths or targets[group]
+	local writing = false
 	local pending, originals, contents, modes = {}, {}, {}, {}
 	local ok, err = pcall(function()
 		for i, path in ipairs(paths) do
@@ -288,6 +309,7 @@ local function apply(label, paths, transform, validate)
 		end
 		if #pending == 0 then return end
 		-- Validate every output before touching a single installed file.
+		writing = true
 		for _, file in ipairs(pending) do
 			file.tmp = file.path .. ".terry-new." .. suffix
 			file.backup = file.path .. ".terry-before." .. suffix
@@ -328,6 +350,9 @@ local function apply(label, paths, transform, validate)
 	end
 	if not ok then
 		verified = false
+		-- Unsupported upstream layouts never reach staging. A retry that
+		-- fails again must not keep unrelated transactions doing work.
+		if hook and writing and selected[group] ~= "retry" then failed_groups[group] = true end
 		print(label .. " skipped: " .. tostring(err))
 	elseif not check then
 		for i, path in ipairs(paths) do
@@ -337,13 +362,11 @@ local function apply(label, paths, transform, validate)
 	end
 end
 
-if selected.ubus then apply("LuCI ubus", targets.ubus, filtered) end
-if selected.bark then apply("PushBot Bark", targets.bark, bark) end
-if selected.oaf then
-	apply("OAF", targets.oaf, exact, integrated)
-	-- A native or unrecognised OAF release can still have the old mobile layout.
-	apply("OAF WAN axis", {dashboard}, filtered)
-end
+apply("ubus", "LuCI ubus", filtered)
+apply("bark", "PushBot Bark", bark)
+apply("oaf", "OAF", exact, integrated)
+-- A native or unrecognised OAF release can still have the old mobile layout.
+apply("oaf", "OAF WAN axis", filtered, nil, {dashboard})
 -- A package upgrade can add the native solver while leaving URL installs
 -- unchanged. Verify the three-file contract before touching just that call.
 local native_manager
@@ -373,14 +396,22 @@ local function repair_manager(path, spec, text)
 		return exact(path, spec, text)
 	end
 end
-if selected.packages then apply("LuCI package manager", targets.packages, repair_manager, inspect_manager) end
+apply("packages", "LuCI package manager", repair_manager, inspect_manager)
 if selected.nlbwmon then
 	local st = fs.lstat(hosts)
 	if owned(st) and st.size > 0 then
-		apply("nlbwmon", targets.nlbwmon, exact)
+		apply("nlbwmon", "nlbwmon", exact)
 	else
 		verified = false
 		print("nlbwmon skipped: missing or unsafe terryhosts.js")
+	end
+end
+if hook or (not check and verified) then
+	fs.unlink(retry_path)
+	if next(failed_groups) then
+		local data = ""
+		for group in pairs(failed_groups) do data = data .. group .. "\n" end
+		write_record(retry_path, data)
 	end
 end
 if lock then lock:close() end

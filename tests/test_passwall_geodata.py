@@ -155,6 +155,23 @@ esac
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 rules.exclusions(invalid)
 
+    def test_explicit_empty_exclusion_table_keeps_all_gfw_domains(self):
+        for body in ("", "  ", "-- nothing\n", "--[=[ 'ignored.example' ]=]"):
+            with self.subTest(body=body):
+                self.assertEqual(rules.exclusions(f"local excluded_domain = {{{body}}}"), set())
+        for bad in ("{,}", "{;}", "{} or compute()", "{}\nlocal excluded_domain = {}",
+                    "{}\nlocal excluded_domain = generate()"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                rules.exclusions("local excluded_domain = " + bad)
+        image = self.base / "root"
+        store = self.installed_passwall(image)
+        (store.parent / "rule_update.lua").write_text("local excluded_domain = { -- empty\n}\n")
+        geo.prepare(image / "usr/share/v2ray")
+        self.out.mkdir()
+        rules.install(image, self.out)
+        self.assertEqual((store / "gfwlist").read_text().splitlines(),
+                         ["example.org", "notexample.org", "other.cn", "test.EXAMPLE.org", "z.net"])
+
     def test_rule_failures_do_not_publish_partial_lists(self):
         geo.prepare(self.out)
         image = self.base / "root"
@@ -273,15 +290,35 @@ return {gen_config=function(v)
         global={network="tcp", outboundTag="direct"},
         unknown={inboundTag=tags, domain={"example.invalid"}, outboundTag="proxy"},
         range={inboundTag=tags, port="400-450", outboundTag="proxy"},
+        list={inboundTag=tags, port="80,443", outboundTag="direct"},
+        ["direct-range"]={inboundTag=tags, port="400-450", outboundTag="direct"},
+        ["array-network"]={inboundTag=tags, port="443-450", network={"tcp","udp"}, outboundTag="direct"},
+        ["dynamic-port"]={inboundTag=tags, port="env:PORT", outboundTag="direct"},
+        mixed={inboundTag=tags, port="80, 440-443,8080", outboundTag="direct"},
+        exclude={inboundTag=tags, port="80,401-442,444-450", outboundTag="direct"},
+        udp443={inboundTag=tags, port="443-450", network="udp", outboundTag="direct"},
         uncertain={inboundTag=tags, ip={"geoip:cn"}, outboundTag="direct"},
+        balancer={inboundTag=tags, balancerTag="pool"},
         tcp443={inboundTag=tags, port="443", network="tcp,udp", outboundTag="direct"}
     }
     local rules = {{inboundTag={"dns"},outboundTag=err == "route" and "direct" or "proxy"}}
+    local outbounds = {{protocol="vless", tag="proxy"}, {protocol="freedom", tag="direct"}}
     if overlap[err] then table.insert(rules, 1, overlap[err]) end
     if err == "later-direct" then table.insert(rules, overlap["early-direct"]) end
     if err == "only-direct" then rules = {overlap.uncertain, overlap["early-direct"]} end
-    if err == "no-route" then rules = {} end
-    return {outbounds={{protocol="vless", tag="proxy"}},
+    if err == "proxy-first" then rules = {overlap.range, overlap["early-direct"]} end
+    if err == "maybe-proxy" then rules = {overlap.unknown, overlap["early-direct"]} end
+    if err == "default-proxy" then rules = {} end
+    if err == "no-rules" then rules = nil end
+    if err == "default-with-direct" then rules = {overlap.uncertain} end
+    if err == "default-with-proxy" then rules = {overlap.unknown} end
+    if err == "default-direct" or err == "default-both-direct" or err == "default-mixed" then
+        outbounds[1], outbounds[2] = outbounds[2], outbounds[1]
+        rules = {}
+        if err == "default-both-direct" then rules = {overlap.uncertain} end
+        if err == "default-mixed" then rules = {overlap.unknown} end
+    end
+    return {outbounds=outbounds,
         dns={tag="dns", servers={{address=err ~= "doh" and "https://dns.example.invalid/dns-query" or "localhost"},
             fake and {address="fakedns"} or nil}},
         fakedns=fake and {{poolSize=256}} or nil,
@@ -325,17 +362,22 @@ timeout() {
         result = check(2)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [b"off", b"on", b"samples"])
-        for fault in ("later-direct", "unrelated", "udp", "port"):
+        for fault in ("later-direct", "unrelated", "udp", "port", "unknown", "range", "exclude", "udp443",
+                      "proxy-first", "default-proxy", "default-with-proxy", "no-rules"):
             with self.subTest(fault=fault):
-                self.assertEqual(check(2, fault=fault).returncode, 0)
-        for fault in ("unknown", "range", "uncertain", "samples"):
+                result = check(2, fault=fault)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(b"TERRY_WARN", result.stdout)
+        for fault in ("uncertain", "maybe-proxy", "default-with-direct", "default-mixed",
+                      "dynamic-port", "balancer", "samples"):
             with self.subTest(fault=fault):
                 result = check(2, fault=fault)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 marker = b"passwall-geosite-samples" if fault == "samples" else b"passwall-doh"
                 self.assertEqual(result.stdout.splitlines().count(b"TERRY_WARN " + marker), 1)
                 self.assertNotEqual(check(2, status=1, fault=fault).returncode, 0)
-        for fault in ("doh", "route", "fake", "early-direct", "global", "only-direct", "tcp443", "no-route"):
+        for fault in ("doh", "route", "fake", "early-direct", "global", "only-direct", "tcp443", "list",
+                      "mixed", "direct-range", "array-network", "default-direct", "default-both-direct"):
             with self.subTest(fault=fault):
                 self.assertNotEqual(check(2, fault=fault).returncode, 0)
         self.assertNotEqual(check(2, status=1).returncode, 0)

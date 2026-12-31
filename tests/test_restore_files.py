@@ -12,10 +12,13 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / ".agents/skills/terry-immortalwrt/restore/usr/libexec/terry-restore-files"
 TRIM = "20 4 * * 3 [ -x /usr/sbin/fstrim ] && /usr/sbin/fstrim -v / 2>&1 | /usr/bin/logger -t fstrim # terry-weekly-fstrim\n"
 ICONS = Path("www/luci-static/resources/oaf/app_icons")
+SCHEDULE = "etc/luci-app-adguardhome-core/schedule"
+MANAGER = "usr/share/luci-app-adguardhome/core-manager.sh"
 
 # The mock accepts the quoted forms from UCI show as input to UCI batch.
 # It must never see a credential in argv. Only synthetic data is used.
 MOCK = r"""
+logger() { echo "$*" >> warnings; }
 chown() {
     [ "$1" = 0:853 ] && [ -f "$2" ] || exit 83
     case "$2" in etc/AdGuardHome/AdGuardHome.yaml.*) echo "$1" > yaml-owner ;; *) exit 84 ;; esac
@@ -102,7 +105,7 @@ class RestoreFiles(unittest.TestCase):
         for cmd in ("awk", "cat", "chmod", "cmp", "cp", "cut", "find", "grep", "mkdir", "mktemp",
                     "mv", "readlink", "rm", "rmdir", "sed"):
             (self.root / "bin" / cmd).symlink_to(self.busybox)
-        manager = self.root / "usr/share/luci-app-adguardhome/core-manager.sh"
+        manager = self.root / MANAGER
         manager.write_text('echo "$1 $3" >> etc/crontabs/root\n')
         self.cron = self.root / "etc/crontabs/root"
         self.cron.write_text("existing\nold # terry-weekly-fstrim\n")
@@ -118,7 +121,7 @@ class RestoreFiles(unittest.TestCase):
             (self.root / "etc/config" / name).write_text("factory\n")
         self.add("etc/config/arpbind", "\n")
         self.add("etc/crontabs/root", TRIM)
-        self.add("etc/luci-app-adguardhome-core/schedule", "auto_update 04:10\n")
+        self.add(SCHEDULE, "auto_update 04:10\n")
         self.add("etc/hosts", "synthetic\n")
         self.add("usr/bin/pushbot/api/ipv4.list", "example\n")
         self.add("etc/AdGuardHome/AdGuardHome.yaml", "config\n")
@@ -213,6 +216,42 @@ class RestoreFiles(unittest.TestCase):
         self.assertEqual(default.read_bytes(), b"factory")
         self.assertEqual(self.cron.read_text(), previous + "auto_update 04:10\n")
 
+    def test_absent_policy_keeps_manager_default(self):
+        (self.stage / SCHEDULE).unlink()
+        self.execute()
+        self.assertEqual(self.cron.read_text(), "existing\n" + TRIM)
+        self.assertFalse((self.root / "warnings").exists())
+
+    def test_disabled_policy_uses_manager_and_does_not_copy_record(self):
+        self.add(SCHEDULE, "auto_off 17:12\n")
+        (self.root / MANAGER).write_text(
+            '[ "$#" = 3 ] && [ "$1" = auto_off ] && [ -z "$2" ] && [ "$3" = 17:12 ] || exit 1\n'
+            'echo yes > disabled\n')
+        self.execute()
+        self.assertTrue((self.root / "disabled").exists())
+        self.assertFalse((self.root / SCHEDULE).exists())
+        self.assertEqual(self.cron.read_text(), "existing\n" + TRIM)
+
+    def test_manager_failure_warns_and_keeps_restoring(self):
+        (self.root / MANAGER).write_text('echo fixture-detail >&2; exit 75\n')
+        self.execute()
+        self.assertEqual(self.cron.read_text(), "existing\n" + TRIM)
+        self.assertFalse(self.link.is_symlink())
+        warning = (self.root / "warnings").read_text()
+        self.assertIn("AdGuard Home schedule", warning)
+        self.assertNotIn("fixture-detail", warning)
+
+    def test_unsafe_manager_or_disabled_marker_is_rejected(self):
+        manager = self.root / MANAGER
+        manager.unlink()
+        manager.symlink_to(self.root / "etc/hosts")
+        self.execute(success=False)
+        manager.unlink()
+        marker = (self.root / SCHEDULE).with_name("no-auto")
+        marker.parent.mkdir()
+        marker.symlink_to(self.network)
+        self.execute(success=False)
+
     def test_remaining_profile_files_and_full_icon_set(self):
         for name in ("autoreboot", "ddns", "dropbear", "fwx", "irqbalance", "luci", "nlbwmon",
                      "pushbot", "system", "terry_performance", "ttyd", "upnpd", "vlmcsd", "watchcat"):
@@ -234,7 +273,7 @@ class RestoreFiles(unittest.TestCase):
                               ("etc/config/arpbind", "# disabled\noption bad 'value'\n"),
                               ("etc/config/dhcp", "# comment only\n"),
                               ("etc/config/firewall", "\n"),
-                              ("etc/luci-app-adguardhome-core/schedule", "auto_update 25:00\n"),
+                              (SCHEDULE, "auto_update 25:00\n"), (SCHEDULE, "auto_off 10:00\nextra\n"),
                               ("etc/crontabs/root", TRIM + "another line\n"),
                               ("etc/crontabs/root", TRIM.replace("fstrim -v", "other -v"))):
             with self.subTest(name=name):

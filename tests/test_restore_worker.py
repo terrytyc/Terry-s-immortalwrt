@@ -71,16 +71,22 @@ case "$name" in
     drill)
         [ "$1 $3" = '@127.0.0.1 A' ]
         case "$FAULT:$2" in
-            api_blocked:api.cloudflare.com.|service_dns:downloads.immortalwrt.org.|service_dns:www.cloudflare.com.)
+            api_blocked:api.cloudflare.com.|service_dns:downloads.immortalwrt.org.|service_dns:openwrt.org.)
                 exit 1 ;;
-            proxy_dns:*) [ ! -e "$ROOT/proxy-started" ] || exit 1 ;;
+            proxy_dns:*|adg_dns:*|adg_lost:*|adg_no_proxy:*) [ ! -e "$ROOT/proxy-started" ] || exit 1 ;;
+            cached:*)
+                if [ -e "$ROOT/proxy-started" ]; then
+                    [ -f "$ROOT/cached-$2" ] || exit 1
+                else
+                    touch "$ROOT/cached-$2"
+                fi ;;
             cloudflare_blocked:www.cloudflare.com.)
                 echo ';; ->>HEADER<<- opcode: QUERY, rcode: NXDOMAIN, id: 1' ;;
             downloads_blocked:downloads.immortalwrt.org.)
                 echo ';; ANSWER SECTION:'
                 echo "$2 60 IN A 0.0.0.0"
                 exit 0 ;;
-            transient:downloads.immortalwrt.org.|alternating:downloads.immortalwrt.org.)
+            transient:www.kernel.org.|alternating:www.kernel.org.)
                 # Simulate losing both DNS names in one post-start sample.
                 [ ! -e "$ROOT/proxy-started" ] || exit 1 ;;
         esac
@@ -171,10 +177,12 @@ case "$name" in
         esac ;;
     AdGuardHome)
         case "$1" in
-            enable) if [ "$FAULT" = slow_adg ]; then advance 30; fi ;;
+            enable) if [ "$FAULT" = slow_adg ]; then advance 30; fi
+                [ "$FAULT" != adg_enable ] ;;
             start)
                 if [ "$FAULT" = slow_adg ]; then advance 30; fi
-                [ "$FAULT" != adg ] ;;
+                case "$FAULT" in adg|adg_dns|adg_no_proxy|both_fail) exit 1 ;; esac ;;
+            isrunning) [ "$FAULT" != adg_lost ] || [ ! -e "$ROOT/proxy-started" ] ;;
             install_check)
                 if [ "$FAULT" = stalled ]; then advance "$limit"; exit 137; fi
                 [ "$FAULT" != integration ] ;;
@@ -189,15 +197,19 @@ case "$name" in
                     touch "$ROOT/blocked"
                     # Simulate a writer that outlives the worker deadline.
                     i=0
-                    until [ -f "$ROOT/etc/terry-restore.pending/failed" ]; do
+                    until [ ! -d "$ROOT/etc/terry-restore.pending" ]; do
                         i=$((i + 1)); [ "$i" -lt 200 ] || exit 1
                         /bin/sleep 0.01
                     done
                     touch "$ROOT/finished" ;;
             esac
         fi
-        [ "$1" != start ] || [ "$FAULT" != pw ] ;;
-    uci) [ "$FAULT" != uci ] ;;
+        if [ "$1" = start ]; then
+            case "$FAULT" in pw|both_fail) exit 1 ;; esac
+        fi
+        [ "$1" != enable ] || [ "$FAULT" != pw_enable ] ;;
+    uci) [ "$FAULT" != uci ] || exit 1
+        [ "$FAULT:$*" != "adg_uci:-q commit aghmanager" ] ;;
     reboot) [ "$FAULT" != reboot ] ;;
     sync|logger) : ;;
     *) exit 61 ;;
@@ -370,7 +382,9 @@ class Worker(unittest.TestCase):
         events = self.execute('downloads_blocked')
         before, after = events.split('passwall start')
         self.assertIn('downloads.immortalwrt.org.', before)
-        self.assertIn('www.cloudflare.com.', before)
+        self.assertIn('openwrt.org.', before)
+        self.assertNotIn('www.cloudflare.com.', before)
+        self.assertNotIn('www.kernel.org.', before)
         self.assertEqual(after.count('www.cloudflare.com.'), 2)
         self.assertEqual(events.count('\nreboot '), 1)
 
@@ -378,8 +392,42 @@ class Worker(unittest.TestCase):
         self.certificates('')
         after = self.execute('cloudflare_blocked').split('passwall start')[1]
         self.assertEqual(after.count('www.cloudflare.com.'), 2)
-        self.assertEqual(after.count('downloads.immortalwrt.org.'), 2)
+        self.assertEqual(after.count('www.kernel.org.'), 2)
+        self.assertNotIn('downloads.immortalwrt.org.', after)
+        self.assertNotIn('openwrt.org.', after)
         self.assertEqual(after.count('\nreboot '), 1)
+
+    def test_pre_proxy_dns_failure_does_not_skip_final_probes(self):
+        self.certificates('')
+        before, after = self.execute('service_dns').split('passwall start')
+        self.assertIn('Warning: local DNS not ready', before)
+        self.assertEqual(after.count('www.cloudflare.com.'), 2)
+        self.assertEqual(after.count('\nreboot '), 1)
+
+    def check_adg_warning(self, fault):
+        self.certificates('')
+        if fault == 'adg_trust':
+            (self.root / 'usr/share/luci-app-adguardhome/core-manager.sh').write_text('exit 1\n')
+        if fault == 'adg_defaults':
+            (self.root / 'etc/uci-defaults').mkdir()
+            (self.root / 'etc/uci-defaults/40_luci-AdGuardHome').touch()
+        if fault == 'adg_edited':
+            (self.root / 'tmp/.uci/aghmanager').write_text('pending')
+        events = self.execute(fault)
+        self.assertIn('Warning: AdGuard Home not ready', events)
+        self.assertEqual(events.count('acme renew'), 1)
+        self.assertEqual(events.count('passwall start'), 1)
+        self.assertEqual(events.count('ss -lntp'), 2)
+        self.assertEqual(events.count('\nreboot '), 1)
+        self.assertFalse(self.pending.exists())
+        self.assertFalse(self.link.is_symlink())
+        self.assertEqual(self.execute(), events)
+        if fault in ('adg_enable', 'adg_uci', 'adg_trust', 'adg_defaults', 'adg_edited'):
+            self.assertNotIn('AdGuardHome start', events)
+        if fault in ('slow_adg', 'stalled', 'integration'):
+            self.assertEqual(self.elapsed(), 5 + 60 + 5)
+        if fault in ('adg_dns', 'adg_lost'):
+            self.assertIn('Warning: local DNS unavailable', events)
 
     def test_proxy_options_are_independent_of_flag_order(self):
         script = (self.root / 'worker').read_text()
@@ -430,11 +478,12 @@ class Worker(unittest.TestCase):
         (self.root / 'new-sockets').write_text((self.root / 'sockets').read_text().replace(':1041', ':2082'))
         self.check_new_proxy_sample('swap_port')
 
-    def test_hung_start_fails_without_terminating_the_inflight_writer(self):
+    def test_hung_start_allows_cleanup_without_killing_or_restarting_writer(self):
         self.certificates('')
-        events = self.execute('blocked', rc=1)
-        self.assertEqual((self.pending / 'failed').read_text(), 'passwall\n')
-        self.assertNotIn('\nreboot ', events)
+        events = self.execute('blocked')
+        self.assertIn('Warning: PassWall', events)
+        self.assertEqual(events.count('passwall start'), 1)
+        self.assertEqual(events.count('\nreboot '), 1)
         for _ in range(200):
             if (self.root / 'finished').exists():
                 break
@@ -475,7 +524,7 @@ class Worker(unittest.TestCase):
         (self.pending / 'ready').unlink()
         self.assertEqual(self.execute(), '')
 
-    def check_failed(self, fault, step):
+    def check_outcome(self, fault, step):
         self.certificates(fault)
         if fault == 'defaults':
             (self.root / 'etc/.terry-network-pending').touch()
@@ -491,7 +540,7 @@ class Worker(unittest.TestCase):
             self.proxy(owner=1234)
         if fault == 'wrong_port':
             self.proxy(port=11041)
-        if fault == 'no_socket':
+        if fault in ('no_socket', 'adg_no_proxy'):
             (self.root / 'sockets').write_text('')
         if fault == 'bad_cache':
             (self.root / 'tmp/etc/passwall/var').write_text("ACL_GLOBAL_redir_port='1041;bad'\n")
@@ -499,10 +548,19 @@ class Worker(unittest.TestCase):
             (self.root / 'proc/123/stat').write_text("123 (xray) S 0 0\n")
         if fault == 'ntp':
             (self.root / 'var/state/dnsmasqsec').unlink()
-        events = self.execute(fault, rc=1)
-        self.assertEqual((self.pending / 'failed').read_text().strip(), step)
-        self.assertTrue(self.link.is_symlink())
-        self.assertNotIn('\nreboot ', events)
+        warning = step == 'passwall' and fault != 'edited'
+        events = self.execute(fault, rc=0 if warning else 1)
+        if warning:
+            self.assertIn('Warning: PassWall', events)
+            self.assertEqual((self.root / 'etc/config/passwall').read_text(), 'profile')
+            self.assertFalse(self.link.is_symlink())
+            self.assertFalse(self.pending.exists())
+            self.assertEqual(events.count('\nreboot '), 1)
+            self.assertLess(events.index('Warning: PassWall'), events.index('terry-restore cleanup'))
+        else:
+            self.assertEqual((self.pending / 'failed').read_text().strip(), step)
+            self.assertTrue(self.link.is_symlink())
+            self.assertNotIn('\nreboot ', events)
         if step == 'boot':
             self.assertNotIn('terry-restore-files', events)
         if step == 'network':
@@ -521,13 +579,20 @@ class Worker(unittest.TestCase):
             self.assertNotIn('passwall start', events)
             self.assertEqual((self.root / 'etc/config/passwall').read_text(), 'factory')
         # Include time spent in probes and clip the last sleep/timeout.
-        times = {'delayed': 180, 'wan': 300, 'busy': 2400, 'late_retry': 2400,
-                 'stalled': 5 + 60, 'alternating': 5 + 90, 'unknown': 5,
-                 'slow_adg': 5 + 60, 'slow_renew': 2400, 'late_pw': 5 + 90}
+        times = {'delayed': 5 + 90, 'wan': 300, 'busy': 2400, 'late_retry': 2400,
+                 'alternating': 5 + 90, 'unknown': 5,
+                 'slow_renew': 2400, 'late_pw': 5 + 90}
         if fault in times:
             self.assertEqual(self.elapsed(), times[fault])
-        if fault == 'stalled':
-            self.assertEqual(events.count('AdGuardHome install_check'), 2)
+        if fault in ('adg_no_proxy', 'both_fail'):
+            self.assertIn('Warning: AdGuard Home not ready', events)
+            self.assertIn('passwall start', events)
+        if fault in ('delayed', 'pw_enable'):
+            self.assertNotIn('passwall start', events)
+            self.assertIn('AdGuardHome start', events)
+        if fault == 'cached':
+            self.assertIn('www.kernel.org.', events)
+            self.assertNotIn('Warning: AdGuard Home not ready', events)
         if fault == 'unknown':
             self.assertNotIn('acme renew', events)
         if fault == 'late_retry':
@@ -543,18 +608,22 @@ class Worker(unittest.TestCase):
         self.assertEqual(self.execute(), events)
 
 
+for failure in ('adg', 'adg_enable', 'adg_uci', 'adg_trust', 'adg_defaults', 'adg_edited',
+                'stalled', 'slow_adg', 'integration', 'adg_dns', 'adg_lost'):
+    setattr(Worker, 'test_' + failure, lambda self, f=failure: self.check_adg_warning(f))
+
 for failure, stage in {'defaults': 'boot', 'files': 'configuration', 'wan': 'network',
-                       'api_blocked': 'network', 'service_dns': 'adguardhome', 'proxy_dns': 'passwall',
+                       'api_blocked': 'network', 'cached': 'passwall', 'proxy_dns': 'passwall',
                        'dns': 'network', 'ntp': 'network', 'timeout': 'acme', 'busy': 'acme',
                        'failed': 'acme', 'domain': 'acme', 'partial_cert': 'acme', 'linked_request': 'acme',
-                       'expired': 'acme', 'untrusted': 'acme', 'key': 'acme', 'uci': 'adguardhome',
-                       'adg': 'adguardhome', 'integration': 'adguardhome', 'pw': 'passwall',
-                       'delayed': 'boot', 'proxy': 'passwall', 'edited': 'passwall',
-                       'unknown': 'acme', 'late_retry': 'acme', 'stalled': 'adguardhome',
+                       'expired': 'acme', 'untrusted': 'acme', 'key': 'acme', 'uci': 'passwall',
+                       'adg_no_proxy': 'passwall', 'pw': 'passwall', 'both_fail': 'passwall',
+                       'delayed': 'passwall', 'proxy': 'passwall', 'edited': 'passwall', 'pw_enable': 'passwall',
+                       'unknown': 'acme', 'late_retry': 'acme',
                        'alternating': 'passwall', 'xray_check': 'passwall', 'sing_box_check': 'passwall',
-                       'slow_renew': 'acme', 'slow_adg': 'adguardhome', 'late_pw': 'passwall',
+                       'slow_renew': 'acme', 'late_pw': 'passwall',
                        'slow_pw': 'passwall', 'bad_stat': 'passwall', 'churn': 'passwall',
                        'unrelated_a': 'network', 'loop': 'network', 'no_target': 'network', 'nxdomain': 'network',
                        'wrong_owner': 'passwall', 'wrong_port': 'passwall', 'no_socket': 'passwall',
                        'bad_cache': 'passwall', 'unrelated': 'passwall'}.items():
-    setattr(Worker, 'test_' + failure, lambda self, f=failure, s=stage: self.check_failed(f, s))
+    setattr(Worker, 'test_' + failure, lambda self, f=failure, s=stage: self.check_outcome(f, s))

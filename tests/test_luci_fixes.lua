@@ -19,6 +19,7 @@ local display = "/www/luci-static/resources/view/nlbw/display.js"
 local tools = "/www/luci-static/resources/tools/terryhosts.js"
 local plan = "/usr/share/terry-oaf/luci-fixes.json"
 local before = "/var/run/terry-luci.before"
+local retry = "/usr/share/terry-oaf/luci-fixes.retry"
 local id = "1234567890abcdef1234567890abcdef"
 local broken = "validate_bark() {\n\tbad\n}\n"
 local wan = [[
@@ -129,7 +130,7 @@ local function sandbox()
 		end
 		assert(mode == 600)
 		if files[path] then return nil end
-		if path ~= before then writes = writes + 1 end
+		if path ~= before and path ~= retry then writes = writes + 1 end
 		return {write=function(_, s) files[path] = s; return #s end, close=function() return true end,
 			sync=function() return not fs.sync_error end}
 	end
@@ -308,9 +309,53 @@ for _, reason in ipairs({"missing", "mismatch", "interrupted", "busy"}) do
 		trace.busy = false
 	end
 	if reason == "interrupted" or reason == "busy" then phase("pre-commit", nil, "722") end
+	if reason == "interrupted" then phase("pre-commit", nil, "723") end
 	f[acl..".terry-before"] = f[acl]
-	assert(phase("post-commit", nil, "722") == 4 and not f[before] and not f[acl..".terry-before"])
+	assert(phase("post-commit", nil, reason == "interrupted" and "723" or "722") == 4)
+	assert(not f[before] and not f[acl..".terry-before"])
 	assert(phase("--check") == 4)
+end
+
+-- A temporary staging failure gets one chance on the next transaction.
+-- Exercise all ten package files; an unrelated group must stay untouched.
+for i, path in ipairs({d, u, view, list, manager, acl, packages, display, dispatch, bot}) do
+	local f, phase, trace = sandbox()
+	for file, text in pairs(fixed) do f[file] = text end
+	phase("pre-commit", nil, "731")
+	f[path] = i == 9 and stock or i == 10 and broken or "source"..i
+	trace.inos[path], trace.sync_error = 2, true
+	phase("post-commit", nil, "731")
+	assert(f[retry] and not f[before])
+	phase("--check", 1)
+	assert(f[retry])
+	trace.sync_error, trace.reads = false, {}
+	phase("pre-commit", nil, "732")
+	phase("post-commit", nil, "732")
+	assert(not f[retry] and f[path] == (fixed[path] or patched))
+	assert(not trace.reads[path == bot and dispatch or bot])
+	phase("--check")
+end
+
+do
+	local f, phase, trace = sandbox()
+	phase("pre-commit", nil, "741")
+	f[dispatch], f[bot], trace.compile_error = stock, broken, true
+	phase("post-commit", nil, "741")
+	assert(f[retry] == "ubus\n" and f[bot] == fixed[bot] and f[dispatch] == stock)
+	trace.reads = {}
+	phase("pre-commit", nil, "742")
+	trace.inos[view] = 2
+	phase("post-commit", nil, "742")
+	assert(trace.reads[dispatch] and not trace.reads[bot] and f[view] == fixed[view])
+	assert(not f[retry] and f[dispatch] == stock)
+	trace.reads, trace.compile_error = {}, false
+	phase("pre-commit", nil, "743")
+	phase("post-commit", nil, "743")
+	assert(not trace.reads[plan] and f[dispatch] == stock)
+	phase("pre-commit", nil, "744")
+	f[dispatch] = "unrecognised upstream revision"
+	phase("post-commit", nil, "744")
+	assert(not f[retry] and f[dispatch] == "unrecognised upstream revision")
 end
 
 files, run, fs = reinstall()

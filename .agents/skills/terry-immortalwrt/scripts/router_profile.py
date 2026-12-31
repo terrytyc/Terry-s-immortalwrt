@@ -10,6 +10,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tarfile
 import zipfile
 
@@ -24,6 +25,8 @@ luci msd_lite network nlbwmon omcproxy passwall pushbot system terry_performance
 uhttpd upnpd vlmcsd watchcat""".split()
 YAML = "etc/AdGuardHome/AdGuardHome.yaml"
 POLICY = "etc/luci-app-adguardhome-core/schedule"
+NO_AUTO = "etc/luci-app-adguardhome-core/no-auto"
+SCHEDULE = re.compile(rb"auto_(?:on|update|off) ((?:[01]\d|2[0-3]):[0-5]\d)\n")
 NETWORK = "etc/config/network"
 FSTRIM = "etc/crontabs/root"
 GEO_DIR = "/usr/share/v2ray"
@@ -45,7 +48,7 @@ def shared(name):
 
 
 ITEMS = DATA | {"domain", "authorized_keys", "icons.tar"}
-REQUIRED = ITEMS - {FSTRIM, "icons.tar"}
+REQUIRED = ITEMS - {POLICY, FSTRIM, "icons.tar"}
 MAX = 4 * 1024 * 1024 - 4096
 DOMAIN = delivery_config.DOMAIN
 
@@ -474,6 +477,25 @@ def web_binds_overlap(adg, web):
     return adg == web or (web.is_unspecified and adg.version == web.version)
 
 
+def blocks_dnsmasq(dns, local):
+    # A nonempty allow list takes precedence. Only report definite IPv4
+    # exclusions; the manager handles client IDs and other ACL syntax.
+    allowed = dns.get("allowed_clients") or []
+    clients = allowed or dns.get("disallowed_clients") or []
+    if not isinstance(clients, list):
+        return False
+    for client in clients:
+        try:
+            subnet = ipaddress.IPv4Network(str(client), strict=False)
+        except ValueError:
+            if allowed:
+                return False
+            continue
+        if local in subnet:
+            return not allowed
+    return bool(allowed)
+
+
 def check_adg_dns(dns, mode, http_port):
     # Match the manager's activation checks and its install_check probe.
     port = dns.get("port") if isinstance(dns, dict) else None
@@ -493,9 +515,11 @@ def check_adg_dns(dns, mode, http_port):
         check(wildcard, "ADG 的 DNS 重定向模式需要通配监听地址。")
         return
 
-    # Leave client ACL interpretation to the manager when it activates the YAML.
-    check(wildcard or ipaddress.IPv4Address("127.0.0.1") in addresses,
+    local = ipaddress.IPv4Address("127.0.0.1")
+    check(wildcard or local in addresses,
           "dnsmasq 无法通过 127.0.0.1 访问 ADG 的 DNS 端口。")
+    if blocks_dnsmasq(dns, local):
+        print("ADG 客户端规则阻止本机 dnsmasq 访问，ADG 可能无法启动。其余组件仍将继续还原。", file=sys.stderr)
 
 
 def check_tls(files, domain, mode):
@@ -564,7 +588,8 @@ def validate(files, domain, *, access=None):
             check(normalize(name, content) == content, "数据未规范化或仍包含旧拨号配置。")
         elif name not in REQUIRED:
             check(ICON.fullmatch(name) and len(content) <= 256 * 1024 and content.startswith(b"\x89PNG\r\n\x1a\n"))
-    check(re.fullmatch(rb"auto_(?:on|update) (?:[01]\d|2[0-3]):[0-5]\d\n", files[POLICY]))
+    if POLICY in files:
+        check(SCHEDULE.fullmatch(files[POLICY]))
     if FSTRIM in files:
         cron = rb"(?:[0-5]?\d) (?:[01]?\d|2[0-3]) \* \* [0-6] "
         trim = b"[ -x /usr/sbin/fstrim ] && /usr/sbin/fstrim -v / 2>&1 | /usr/bin/logger -t fstrim # terry-weekly-fstrim\n"
@@ -610,6 +635,13 @@ def validate(files, domain, *, access=None):
     archive(files | {"admin": bytes(128), "admin_name": bytes(32), "device": bytes(18)})
 
 
+def disabled_policy(previous=b""):
+    # The manager retains schedule when disabled. Fold its marker and optional
+    # last clock into one record so an old auto_update cannot be re-enabled.
+    match = SCHEDULE.fullmatch(previous.replace(b"\r\n", b"\n"))
+    return b"auto_off " + (match[1] if match else b"04:00") + b"\n"
+
+
 def import_zip(path, domain, *, local_only=False):
     check(DOMAIN.fullmatch(domain), "配置包的顶层目录应为完整域名。")
     files = {"domain": (domain + "\n").encode()}
@@ -618,6 +650,7 @@ def import_zip(path, domain, *, local_only=False):
     with zipfile.ZipFile(path) as source:
         entries = source.infolist()
         check(len(entries) <= 1600 and sum(i.file_size for i in entries) <= MAX)
+        disabled = prefix + NO_AUTO in source.namelist()
         seen = set()
         for entry in entries:
             name = entry.filename.removeprefix(prefix)
@@ -626,6 +659,12 @@ def import_zip(path, domain, *, local_only=False):
                   and name not in seen, "配置包路径不合法或重复。")
             seen.add(name)
             if entry.is_dir():
+                continue
+            if disabled and name in (NO_AUTO, POLICY):
+                check(stat.S_IFMT(entry.external_attr >> 16) in (0, stat.S_IFREG) and entry.file_size <= 512 * 1024)
+                if name == POLICY:
+                    files[POLICY] = disabled_policy(source.read(entry))
+                # Only the presence of no-auto matters. Never copy its bytes.
                 continue
             check(name == bat or name in DATA or RULE.fullmatch(name) or ICON.fullmatch(name), "配置包含未批准的文件。")
             if local_only and shared(name):
@@ -640,8 +679,11 @@ def import_zip(path, domain, *, local_only=False):
                 files["authorized_keys"] = public_key(keys[0] + b"\n")
             else:
                 files[name] = data if ICON.fullmatch(name) else normalize(name, data)
+    if disabled:
+        files.setdefault(POLICY, disabled_policy())
     if local_only:
-        check(files.keys() == LOCAL, "配置包缺少设备独立文件。")
+        # Explicit opt-out overrides an inherited schedule for this device only.
+        check(files.keys() == (LOCAL | {POLICY} if disabled else LOCAL), "配置包缺少设备独立文件。")
     else:
         validate(files, domain)
     return files
@@ -659,7 +701,7 @@ def archive(files):
 
 
 def items(files):
-    records = {k: v for k, v in files.items() if k in REQUIRED or k == FSTRIM or RULE.fullmatch(k)}
+    records = {k: v for k, v in files.items() if k in REQUIRED or k in (POLICY, FSTRIM) or RULE.fullmatch(k)}
     icons = {k: v for k, v in files.items() if ICON.fullmatch(k)}
     if icons:
         records["icons.tar"] = archive(icons)
