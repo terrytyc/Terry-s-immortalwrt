@@ -25,9 +25,11 @@ uhttpd upnpd vlmcsd watchcat""".split()
 YAML = "etc/AdGuardHome/AdGuardHome.yaml"
 POLICY = "etc/luci-app-adguardhome-core/schedule"
 NETWORK = "etc/config/network"
+FSTRIM = "etc/crontabs/root"
+GEO_DIR = "/usr/share/v2ray"
 EMPTY_CONFIGS = {"etc/config/" + name for name in ("arpbind", "msd_lite", "omcproxy")}
 DATA = {"etc/config/" + name for name in CONFIGS} | {
-    YAML, POLICY, "etc/crontabs/root", "etc/fwxd/feature.bin", "etc/hosts",
+    YAML, POLICY, FSTRIM, "etc/fwxd/feature.bin", "etc/hosts",
     "etc/passwall/rules/domains_excluded", "etc/sysupgrade.conf",
     "usr/bin/pushbot/api/ipv4.list", "usr/bin/pushbot/api/ip_blacklist",
 }
@@ -42,8 +44,8 @@ def shared(name):
     return name not in LOCAL
 
 
-REQUIRED = DATA | {"domain", "authorized_keys"}
-ITEMS = REQUIRED | {"icons.tar"}
+ITEMS = DATA | {"domain", "authorized_keys", "icons.tar"}
+REQUIRED = ITEMS - {FSTRIM, "icons.tar"}
 MAX = 4 * 1024 * 1024 - 4096
 DOMAIN = delivery_config.DOMAIN
 
@@ -268,8 +270,10 @@ def validate_services(files):
     sections = config_sections(files["etc/config/passwall"])
     global_settings = [opts for kind, _, opts in sections if kind == "global"]
     check(len(global_settings) == 1, "PassWall 全局配置缺失或重复。")
-    check(all(opts.get("v2ray_location_asset") in (None, "/usr/share/v2ray", "/usr/share/v2ray/")
-              for kind, _, opts in sections if kind == "global_rules"),
+    # PassWall reads @global_rules[0], even if later sections set a different path.
+    rules = next((opts for kind, _, opts in sections if kind == "global_rules"), {})
+    location = rules.get("v2ray_location_asset", GEO_DIR)
+    check(isinstance(location, str) and location.rstrip("/") == GEO_DIR,
           "PassWall Geo 目录与固件预置的 /usr/share/v2ray/ 不符。")
     selected = global_settings[0].get("node")
     nodes = [opts for kind, name, opts in sections if kind == "nodes" and name == selected]
@@ -489,24 +493,9 @@ def check_adg_dns(dns, mode, http_port):
         check(wildcard, "ADG 的 DNS 重定向模式需要通配监听地址。")
         return
 
-    local = ipaddress.IPv4Address("127.0.0.1")
-    check(wildcard or local in addresses, "dnsmasq 无法通过 127.0.0.1 访问 ADG 的 DNS 端口。")
-    # A nonempty allow list takes priority. Defer non-IP client identifiers
-    # to the core instead of treating them as proof of a blocked resolver.
-    allowed = dns.get("allowed_clients") or []
-    clients = allowed or dns.get("disallowed_clients") or []
-    check(isinstance(clients, list), "ADG 的 DNS 客户端列表无效。")
-    for client in clients:
-        try:
-            subnet = ipaddress.ip_network(client, strict=False)
-        except ValueError:
-            if allowed:
-                return
-            continue
-        if local in subnet:
-            check(allowed, "ADG 的 DNS 客户端黑名单阻止了 dnsmasq。")
-            return
-    check(not allowed, "ADG 的 DNS 客户端白名单未允许 dnsmasq。")
+    # Leave client ACL interpretation to the manager when it activates the YAML.
+    check(wildcard or ipaddress.IPv4Address("127.0.0.1") in addresses,
+          "dnsmasq 无法通过 127.0.0.1 访问 ADG 的 DNS 端口。")
 
 
 def check_tls(files, domain, mode):
@@ -558,11 +547,11 @@ def check_tls(files, domain, mode):
           == [prefix + "=/usr/share/ucode/luci/uhttpd.uc"]
           and not any(m.partition("=")[0].rstrip("/") == prefix for m in lua), "LuCI 入口不匹配。")
 
-    terminals = [opts for kind, _, opts in config_sections(files["etc/config/ttyd"])
-                 if kind == "ttyd" and opts.get("enable", "1") in ON]
-    check(terminals and all(isinstance(t.get("command"), str) and t["command"].strip()
-                            and t.get("ssl") in ON and t.get("ssl_cert") == cert and t.get("ssl_key") == key
-                            for t in terminals), "ttyd 的 TLS 配置与证书不匹配。")
+    for kind, _, opts in config_sections(files["etc/config/ttyd"]):
+        if kind == "ttyd" and opts.get("enable", "1") not in OFF:
+            check(isinstance(opts.get("command"), str) and opts["command"].strip()
+                  and opts.get("ssl") in ON and opts.get("ssl_cert") == cert and opts.get("ssl_key") == key,
+                  "ttyd 的 TLS 配置与证书不匹配。")
 
 
 def validate(files, domain, *, access=None):
@@ -575,11 +564,11 @@ def validate(files, domain, *, access=None):
             check(normalize(name, content) == content, "数据未规范化或仍包含旧拨号配置。")
         elif name not in REQUIRED:
             check(ICON.fullmatch(name) and len(content) <= 256 * 1024 and content.startswith(b"\x89PNG\r\n\x1a\n"))
-    check(ICON_DIR + "default.png" in files)
     check(re.fullmatch(rb"auto_(?:on|update) (?:[01]\d|2[0-3]):[0-5]\d\n", files[POLICY]))
-    cron = rb"(?:[0-5]?\d) (?:[01]?\d|2[0-3]) \* \* [0-6] "
-    trim = b"[ -x /usr/sbin/fstrim ] && /usr/sbin/fstrim -v / 2>&1 | /usr/bin/logger -t fstrim # terry-weekly-fstrim\n"
-    check(re.fullmatch(cron + re.escape(trim), files["etc/crontabs/root"]))
+    if FSTRIM in files:
+        cron = rb"(?:[0-5]?\d) (?:[01]?\d|2[0-3]) \* \* [0-6] "
+        trim = b"[ -x /usr/sbin/fstrim ] && /usr/sbin/fstrim -v / 2>&1 | /usr/bin/logger -t fstrim # terry-weekly-fstrim\n"
+        check(re.fullmatch(cron + re.escape(trim), files[FSTRIM]))
     # acme-common interprets each credential assignment. Permit just this
     # profile schema, not arbitrary shell expressions or validation providers.
     rows = [w for _, w in uci_lines(files["etc/config/acme"]) if w]
@@ -670,16 +659,21 @@ def archive(files):
 
 
 def items(files):
-    return {path: files[path] for path in files if path in REQUIRED or RULE.fullmatch(path)} | {
-        "icons.tar": archive({path: value for path, value in files.items() if ICON.fullmatch(path)})}
+    records = {k: v for k, v in files.items() if k in REQUIRED or k == FSTRIM or RULE.fullmatch(k)}
+    icons = {k: v for k, v in files.items() if ICON.fullmatch(k)}
+    if icons:
+        records["icons.tar"] = archive(icons)
+    return records
 
 
 def _unpack(records, profile):
-    check(records.keys() >= ITEMS and all(RULE.fullmatch(n) for n in records.keys() - ITEMS), "私库文件不完整。")
+    check(records.keys() >= REQUIRED and all(RULE.fullmatch(n) for n in records.keys() - ITEMS), "私库文件不完整。")
     directory_label(profile)
     check(records["domain"] == (profile + "\n").encode(), "加密域名与设备目录不符。")
     public_key(records["authorized_keys"])
     files = {k: v for k, v in records.items() if k != "icons.tar"}
+    if "icons.tar" not in records:
+        return files
     with tarfile.open(fileobj=io.BytesIO(records["icons.tar"]), mode="r:") as icons:
         for item in icons:
             check(item.isreg() and ICON.fullmatch(item.name) and item.name not in files
@@ -692,12 +686,14 @@ def expand(records, profile, *, access=None):
     files = _unpack(records, profile)
     # PassWall's DNS helper takes everything before the last slash.
     # Canonicalize legacy templates in memory, never rewrite the private source.
-    output, rules = [], False
+    output, rules, seen = [], False, False
     for line, words in uci_lines(files["etc/config/passwall"]):
         if words and words[0] == "config":
-            rules = words[1] == "global_rules"
-        elif rules and words == ["option", "v2ray_location_asset", "/usr/share/v2ray"]:
-            line = "\toption v2ray_location_asset '/usr/share/v2ray/'\n"
+            rules = not seen and words[1] == "global_rules"
+            seen = seen or rules
+        elif (rules and words[:2] == ["option", "v2ray_location_asset"]
+              and words[2].rstrip("/") == GEO_DIR and words[2] != GEO_DIR + "/"):
+            line = f"\toption v2ray_location_asset '{GEO_DIR}/'\n"
         output.append(line)
     files["etc/config/passwall"] = "".join(output).encode()
     validate(files, profile, access=access)

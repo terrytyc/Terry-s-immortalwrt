@@ -20,11 +20,14 @@ RULES = {
 
 def exclusions(source):
     # Read the actual packaged list without executing the updater or using UCI.
-    tables = re.findall(r"^local\s+excluded_domain\s*=\s*\{([^{}]*)\}", source, re.M)
+    # Ignore Lua comments and long strings, preserving quoted hostnames (xn--...).
+    tokens = r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(?:--)?\[(=*)\[.*?\]\2\]|--[^\r\n]*"""
+    source = re.sub(tokens, lambda m: m[1] or (" " if m[0].startswith("--") else "?"), source, flags=re.S)
+    tables = re.findall(r"^[ \t]*local\s+excluded_domain\s*=\s*\{([^{}]*)\}", source, re.M)
     if len(tables) != 1:
         raise ValueError("Cannot locate PassWall's excluded_domain table")
     names = set()
-    for item in tables[0].strip().removesuffix(",").split(","):
+    for item in re.split("[,;]", re.sub(r"[,;]\s*$", "", tables[0])):
         match = re.fullmatch(r"""(["'])([a-zA-Z0-9.-]+)\1""", item.strip())
         if not match:
             raise ValueError("Unrecognized PassWall excluded_domain entry")

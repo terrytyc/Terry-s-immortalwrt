@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,6 +31,30 @@ FIXED = STOCK.replace("let ubus = connect();", "let ubus;").replace(
 
 
 class LuCIRepairs(unittest.TestCase):
+    def test_apk_hook_passes_only_live_commit_phases_and_never_blocks_apk(self):
+        script = (Path(__file__).resolve().parents[1] / "files" / fixes.HOOK).read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "helper").touch()
+            (root / "lua").write_text('#!/bin/sh\necho "$@" >>calls\nexit 1\n')
+            (root / "logger").write_text('#!/bin/sh\nexit 1\n')
+            for tool in ("lua", "logger"):
+                (root / tool).chmod(0o755)
+            (root / "hook").write_text(script.replace("/usr/bin/lua", "./lua")
+                                       .replace("/" + fixes.HELPER, "./helper"))
+            (root / "hook").chmod(0o755)
+            proc = subprocess.Popen(["/bin/sh", "-ec", """
+                IPKG_INSTROOT=/tmp/root ./hook pre-commit
+                IPKG_INSTROOT=/tmp/root ./hook post-commit
+                ./hook unknown
+                ./hook pre-commit
+                ./hook post-commit
+                exit 0
+            """], cwd=root, env={"PATH": ".:/usr/bin:/bin"})
+            self.assertEqual(proc.wait(), 0)
+            self.assertEqual((root / "calls").read_text().splitlines(),
+                             [f"./helper {phase}-commit {proc.pid}" for phase in ("pre", "post")])
+
     def test_fix_only_the_bark_server_validator(self):
         original = fixes.GUARD + "\n\t" + fixes.BAD + "\n}\n"
         patched = original.replace(fixes.BAD, fixes.GOOD)

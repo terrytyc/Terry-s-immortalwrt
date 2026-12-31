@@ -18,6 +18,7 @@ fragment:close()
 local display = "/www/luci-static/resources/view/nlbw/display.js"
 local tools = "/www/luci-static/resources/tools/terryhosts.js"
 local plan = "/usr/share/terry-oaf/luci-fixes.json"
+local before = "/var/run/terry-luci.before"
 local id = "1234567890abcdef1234567890abcdef"
 local broken = "validate_bark() {\n\tbad\n}\n"
 local wan = [[
@@ -60,7 +61,7 @@ local function sandbox()
 		["/proc/sys/kernel/random/uuid"]=id.."\n",
 		[base.."terry_oaf_rates.lua"]="rates", [base.."terry_oaf_traffic.lua"]="history"}
 	local rules = {["pushbot.uc"]={bad="bad", good="good", guard="validate_bark() {"}}
-	local hashes, fs, io_mock, outputs = {}, {modes={[manager]=755}}, {}, {}
+	local hashes, fs, io_mock, outputs = {}, {modes={[manager]=755}, inos={}, reads={}}, {}, {}
 	for i, path in ipairs({d, u, view, list, manager, acl, packages, display}) do
 		local original = "source"..i
 		files[path] = i <= 4 and original or fixed[path]
@@ -80,6 +81,7 @@ local function sandbox()
 	end
 	function io_mock.open(path, mode)
 		assert(mode == "rb")
+		fs.reads[path] = true
 		return reader(assert(files[path]))
 	end
 	function io_mock.popen(cmd)
@@ -90,7 +92,8 @@ local function sandbox()
 	end
 	io_mock.stderr = {write=function() end}
 	function fs.lstat(p)
-		if files[p] then return {uid=0,gid=0,type="reg",size=#files[p],modedec=fs.modes[p] or 644} end
+		if files[p] then return {uid=0,gid=0,type="reg",size=#files[p],modedec=fs.modes[p] or 644,
+			dev=1,ino=fs.inos[p] or 1,mtime=1,ctime=1} end
 	end
 	function fs.glob(pattern)
 		local prefix, names = pattern:sub(1,-2), {}
@@ -126,7 +129,7 @@ local function sandbox()
 		end
 		assert(mode == 600)
 		if files[path] then return nil end
-		writes = writes + 1
+		if path ~= before then writes = writes + 1 end
 		return {write=function(_, s) files[path] = s; return #s end, close=function() return true end,
 			sync=function() return not fs.sync_error end}
 	end
@@ -147,8 +150,8 @@ local function sandbox()
 	end
 	function environment.print(line) outputs[#outputs+1] = line end
 	setmetatable(environment, {__index=_G})
-	local function run(option, expected)
-		environment.arg = {option}
+	local function run(option, expected, parent)
+		environment.arg = {option, parent}
 		setfenv(helper, environment)
 		local ok, err = pcall(helper)
 		if expected then assert(not ok and err == "exit "..expected, tostring(err)) else assert(ok, err) end
@@ -251,6 +254,63 @@ local function reinstall()
 	files[manager], files[acl], files[packages], files[display] = "source5", "source6", "source7", "source8"
 	fs.modes[manager] = 644
 	return files, run, fs
+end
+
+-- APK only supplies the phase. Unrelated transactions don't even read the
+-- plan or run any validators, even if an older file needs manual repair.
+do
+	local f, phase, trace = sandbox()
+	phase("pre-commit", 2, "invalid")
+	phase("pre-commit", nil, "701")
+	assert(f[before] and not f[before]:find("source1", 1, true) and not next(trace.reads))
+	f["/usr/bin/unrelated"] = "new"
+	assert(phase("post-commit", nil, "701") == 0)
+	assert(not f[before] and trace.reads[before] and not trace.reads[plan] and f[d] == "source1")
+	phase("pre-commit", nil, "702")
+	f[dispatch], f[bot] = stock, broken
+	assert(phase("post-commit", nil, "702") == 2)
+	assert(f[dispatch] == patched and f[bot] == fixed[bot] and f[d] == "source1")
+	assert(not trace.reads[d] and not trace.reads[manager] and not trace.reads[display])
+	phase("pre-commit", nil, "703")
+	assert(phase("--check", 1) == 2 and f[before])
+	trace.inos[view] = 2  -- same-size reinstall within one second
+	assert(phase("post-commit", nil, "703") == 6 and not f[before])
+	for _, path in ipairs({d, u, view, list}) do assert(f[path] == fixed[path]) end
+	phase("pre-commit", nil, "704")
+	f[view] = dashboard(wan)
+	assert(phase("post-commit", nil, "704") == 7 and f[view] == fixed[view])
+end
+
+do
+	local f, phase, trace = reinstall()
+	phase("pre-commit", nil, "711")
+	trace.inos[acl] = 2
+	assert(phase("post-commit", nil, "711") == 3 and trace.modes[manager] == 755)
+	for _, path in ipairs({manager, acl, packages}) do assert(f[path] == fixed[path]) end
+	assert(f[display] == "source8" and not trace.reads[display] and not trace.reads[bot])
+	phase("pre-commit", nil, "712")
+	trace.inos[tools] = 2
+	assert(phase("post-commit", nil, "712") == 4 and f[display] == fixed[display])
+	trace.reads = {}
+	phase("pre-commit", nil, "713")
+	trace.inos[base.."terry_oaf_rates.lua"] = 3
+	assert(phase("post-commit", nil, "713") == 4 and trace.reads[d] and not trace.reads[manager])
+end
+
+-- If a previous transaction was interrupted, the next pass can clean up
+-- verified leftovers. Missing or unrelated snapshots cannot suppress work.
+for _, reason in ipairs({"missing", "mismatch", "interrupted", "busy"}) do
+	local f, phase, trace = reinstall()
+	if reason ~= "missing" then phase("pre-commit", nil, "721") end
+	if reason == "busy" then
+		trace.inos[manager], trace.busy = 2, true
+		assert(phase("post-commit", nil, "721") == 0 and f[before])
+		trace.busy = false
+	end
+	if reason == "interrupted" or reason == "busy" then phase("pre-commit", nil, "722") end
+	f[acl..".terry-before"] = f[acl]
+	assert(phase("post-commit", nil, "722") == 4 and not f[before] and not f[acl..".terry-before"])
+	assert(phase("--check") == 4)
 end
 
 files, run, fs = reinstall()

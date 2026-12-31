@@ -116,6 +116,29 @@ class Profile(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(p.ProfileError):
                 imported(self.original | {path: b"reject"})
 
+    def test_optional_icons_and_fstrim_roundtrip(self):
+        cron, icon = "etc/crontabs/root", p.ICON_DIR + "default.png"
+        base = {name: data for name, data in self.original.items() if name not in (icon, cron)}
+        for extra in ({}, {cron: self.original[cron]}, {p.ICON_DIR + "42.png": self.original[icon]}):
+            with self.subTest(extra=tuple(extra)):
+                files = imported(base | extra)
+                records = p.items(files)
+                self.assertEqual("icons.tar" in records, any(p.ICON.fullmatch(k) for k in extra))
+                self.assertEqual(cron in records, cron in extra)
+                self.assertEqual(p.expand(records, DOMAIN, access=ACCESS), files)
+                with patch.object(store, "read_router", return_value=TEST_ADMIN):
+                    data = store.delivery(files, "master", TEST_LAN, ACCESS)
+                with tarfile.open(fileobj=io.BytesIO(data)) as bundle:
+                    self.assertEqual(set(bundle.getnames()), set(files) | {"admin", "admin_name", "device"})
+        records = p.items(imported(base))
+        for bad in ({"icons.tar": p.archive({p.ICON_DIR + "42.png": b"not a PNG"})},
+                    {"icons.tar": p.archive({"etc/config/typo": b"x"})},
+                    {cron: self.original[cron] + b"* * * * * whoami\n"}, {cron: b""}):
+            with self.assertRaises(p.ProfileError):
+                p.expand(records | bad, DOMAIN, access=ACCESS)
+        with self.assertRaises(p.ProfileError):
+            p.expand({k: v for k, v in records.items() if k != p.NETWORK}, DOMAIN)
+
     def test_reject_bad_templates_and_wrong_targets(self):
         for name, old, new in (("etc/config/acme", b"dummy", b"$(cmd)"),
                                ("etc/config/acme", b"me@example.org", b""),
@@ -200,11 +223,18 @@ class Profile(unittest.TestCase):
         opts = p.config_sections(restored)[-1][2]
         self.assertEqual(opts, {"v2ray_location_asset": "/usr/share/v2ray/", "geo2rule": "1"})
         self.assertEqual(p.expand(records | {name: restored}, DOMAIN, access=ACCESS)[name], restored)
+        inactive = rules + b" option v2ray_location_asset '/tmp/data'\n" + rules + (
+            b" option v2ray_location_asset '/usr/share/v2ray'\n")
+        for active, expected in ((original + rules, original + rules), (legacy, restored)):
+            expanded = p.expand(records | {name: active + inactive}, DOMAIN, access=ACCESS)[name]
+            self.assertEqual(expanded, expected + inactive)
+        double = legacy.replace(b"v2ray';", b"v2ray//';")
+        self.assertEqual(p.expand(records | {name: double}, DOMAIN, access=ACCESS)[name], restored)
         for setting in (b"option v2ray_location_asset ''", b"option v2ray_location_asset '/tmp/data'",
                         b"option v2ray_location_asset '/usr/share/v2ray/../other'",
                         b"list v2ray_location_asset '/usr/share/v2ray/'"):
             with self.subTest(setting=setting), self.assertRaisesRegex(p.ProfileError, "PassWall Geo"):
-                p.expand(records | {name: records[name] + rules + setting + b"\n"}, DOMAIN, access=ACCESS)
+                p.expand(records | {name: records[name] + rules + setting + b"\n" + rules}, DOMAIN, access=ACCESS)
 
     def test_sync_rejects_incompatible_passwall_geo_directory_before_write(self):
         name = "etc/config/passwall"
@@ -262,7 +292,6 @@ class Profile(unittest.TestCase):
                 (web, b"list ucode_prefix", b"list ucode_prefix '/cgi-bin/luci=/old'\n list ucode_prefix"),
                 (web, b"/cgi-bin/luci=", b"/cgi-bin/old="),
                 (web, b"uhttpd.uc", b"uhttpd.uc.old"),
-                (tty, b"option command", b"option enable 0\n option command"),
                 (tty, b"option ssl '1'", b"option ssl '0'"),
                 (tty, b"option ssl_key", b"# option ssl_key"),
                 (tty, b"option ssl_key", b"config unused\n option ssl_key"),
@@ -278,6 +307,14 @@ class Profile(unittest.TestCase):
             with self.assertRaises(p.ProfileError) as exc:
                 p.validate(self.files | {p.YAML: data}, DOMAIN)
             self.assertNotIn("private-example", str(exc.exception))
+
+    def test_ttyd_tls_only_required_for_enabled_instances(self):
+        key = "etc/config/ttyd"
+        disabled = b"config ttyd\n option enable '0'\n option ssl '0'\n"
+        for value in (disabled, disabled + self.files[key]):
+            p.validate(self.files | {key: value}, DOMAIN)
+        with self.assertRaisesRegex(p.ProfileError, "ttyd"):
+            p.validate(self.files | {key: disabled + self.files[key].replace(b"ssl '1'", b"ssl '0'")}, DOMAIN)
 
     def test_adg_and_luci_https_bindings(self):
         web = "etc/config/uhttpd"
@@ -578,6 +615,26 @@ ethtool() { [ "$*" = '-P eth0' ] && [ -s permanent ] && cat permanent; }
                 with patch.object(sys, "argv", args + extra), self.assertRaises(p.ProfileError):
                     store.main()
                 snapshot.assert_not_called()
+
+    def test_optional_records_can_be_absent_during_common_sync(self):
+        files = self.files.copy()
+        files.pop(p.ICON_DIR + "default.png")
+        trim = files.pop(p.FSTRIM)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.tmp, check=True)
+        store.initial(self.tmp, DOMAIN, files)
+        subprocess.run(["git", "add", "common", "profiles"], cwd=self.tmp, check=True)
+        subprocess.run(["git", "-c", "user.email=test@example.org", "-c", "user.name=Test",
+                        "commit", "-qm", "seed"], cwd=self.tmp, check=True)
+        common = store.read_tree(self.tmp)
+        self.assertTrue({"icons.tar", p.FSTRIM}.isdisjoint(common))
+        records = store.read_tree(self.tmp, DOMAIN)
+        self.assertEqual(p.unseal(DOMAIN, records, self.identity, access=ACCESS), files)
+        with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", records))), \
+                patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))), \
+                patch.object(store, "read_router", side_effect=[TEST_LAN, trim]), \
+                patch.object(store, "update") as update, patch("sys.stdout", new_callable=io.StringIO):
+            store.sync(DOMAIN, "fixture", "common", p.FSTRIM)
+            update.assert_called_once_with(self.tmp, "rev", "common", p.FSTRIM, trim, self.pub)
 
     def test_real_age_private_roundtrip_and_single_file_git_sync(self):
         # Real ephemeral Ed25519 identity, in-memory age decryption and local Git.

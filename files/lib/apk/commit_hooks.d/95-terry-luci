@@ -1,6 +1,7 @@
 #!/bin/sh
 # Called inside APK's transaction. Don't start nested apk commands or restart services.
-[ "$1" = post-commit ] && [ -z "$IPKG_INSTROOT" ] || exit 0
+[ -z "$IPKG_INSTROOT" ] || exit 0
+case "$1" in pre-commit|post-commit) ;; *) exit 0 ;; esac
 [ -x /usr/bin/lua ] && [ -r /usr/libexec/terry-luci-fixes ] || exit 0
-/usr/bin/lua /usr/libexec/terry-luci-fixes 2>&1 | logger -t terry-luci
+/usr/bin/lua /usr/libexec/terry-luci-fixes "$1" "$PPID" 2>&1 | logger -t terry-luci
 exit 0

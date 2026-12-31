@@ -202,6 +202,17 @@ class RestoreFiles(unittest.TestCase):
         self.assertEqual(self.cron.read_text(), "0 1 * * 3 /usr/sbin/fstrim /\nauto_update 04:10\n")
         self.assertTrue(self.link.is_symlink())
 
+    def test_missing_trim_and_icons_preserve_existing_files(self):
+        (self.stage / "etc/crontabs/root").unlink()
+        shutil.rmtree(self.stage / ICONS)
+        (self.root / ICONS).mkdir(parents=True)
+        default = self.root / ICONS / "default.png"
+        default.write_bytes(b"factory")
+        previous = self.cron.read_text()
+        self.execute()
+        self.assertEqual(default.read_bytes(), b"factory")
+        self.assertEqual(self.cron.read_text(), previous + "auto_update 04:10\n")
+
     def test_remaining_profile_files_and_full_icon_set(self):
         for name in ("autoreboot", "ddns", "dropbear", "fwx", "irqbalance", "luci", "nlbwmon",
                      "pushbot", "system", "terry_performance", "ttyd", "upnpd", "vlmcsd", "watchcat"):

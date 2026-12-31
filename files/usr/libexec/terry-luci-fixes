@@ -2,7 +2,9 @@
 local nx = require "nixio"
 local fs = nx.fs
 local check = arg[1] == "--check"
-if (arg[1] and not check) or arg[2] then
+local hook = arg[1] == "pre-commit" or arg[1] == "post-commit"
+if hook and (not (arg[2] or ""):match("^%d+$") or arg[3])
+	or not hook and ((arg[1] and not check) or arg[2]) then
 	io.stderr:write("usage: terry-luci-fixes [--check]\n")
 	os.exit(2)
 end
@@ -15,11 +17,70 @@ local function read(path)
 	return assert(text)
 end
 
-local manifest = "/usr/share/terry-oaf/luci-fixes.json"
-local rules = assert(require("luci.jsonc").parse(read(manifest)))
 local manager = "/usr/libexec/package-manager-call"
 local dashboard = "/usr/lib/lua/luci/view/oaf/dashboard.htm"
 local dispatcher = "/usr/share/ucode/luci/dispatcher.uc"
+local hosts = "/www/luci-static/resources/tools/terryhosts.js"
+local targets = {
+	ubus = {dispatcher},
+	bark = {"/usr/share/ucode/luci/controller/pushbot.uc"},
+	oaf = {"/usr/lib/lua/luci/controller/oaf_dashboard.lua", "/usr/lib/lua/luci/controller/oaf_user.lua",
+		dashboard, "/usr/lib/lua/luci/view/oaf/user_status.htm"},
+	packages = {manager, "/usr/share/rpcd/acl.d/luci-app-package-manager.json",
+		"/www/luci-static/resources/view/package-manager.js"},
+	nlbwmon = {"/www/luci-static/resources/view/nlbw/display.js"}
+}
+
+-- APK supplies only the phase. Compare the package files around the same
+-- transaction, including inode changes on a reinstall of the same version.
+-- A missing snapshot falls back to the normal full repair. Manual checks
+-- never consult or change the snapshot.
+local selected = targets
+local snapshot_path = "/var/run/terry-luci.before"
+if hook then
+	local dependencies = {
+		nlbwmon = {hosts},
+		oaf = {"/usr/lib/lua/luci/model/oaf/rates.lua", "/usr/lib/lua/luci/model/oaf/traffic.lua",
+			"/usr/lib/lua/luci/terry_oaf_rates.lua", "/usr/lib/lua/luci/terry_oaf_traffic.lua"}
+	}
+	local function fingerprint(file)
+		local st = fs.lstat(file)
+		if not st then return "-" end
+		return table.concat({st.dev, st.ino, st.type, st.modedec, st.uid, st.gid,
+			st.size, st.mtime, st.ctime}, ":")
+	end
+	local function record(group, paths)
+		local parts = {group}
+		for _, file in ipairs(paths) do parts[#parts+1] = fingerprint(file) end
+		for _, file in ipairs(dependencies[group] or {}) do parts[#parts+1] = fingerprint(file) end
+		return table.concat(parts, " ") .. "\n"
+	end
+	local header = arg[2] .. "\n"
+	local st = fs.lstat(snapshot_path)
+	if arg[1] == "pre-commit" then
+		-- An interrupted transaction needs one normal full pass.
+		if st then fs.unlink(snapshot_path); return end
+		local snapshot = header
+		for group, paths in pairs(targets) do snapshot = snapshot .. record(group, paths) end
+		local fd = assert(nx.open(snapshot_path, nx.open_flags("creat", "excl", "wronly"), 600))
+		local count = fd:write(snapshot)
+		if not fd:close() or count ~= #snapshot then fs.unlink(snapshot_path) end
+		return
+	end
+	if st and st.type == "reg" and st.uid == 0 then
+		local ok, before = pcall(read, snapshot_path)
+		if ok and before:sub(1, #header) == header then
+			selected = {}
+			for group, paths in pairs(targets) do
+				if not before:find("\n" .. record(group, paths), 1, true) then selected[group] = true end
+			end
+			if not next(selected) then fs.unlink(snapshot_path); return end
+		end
+	end
+end
+
+local manifest = "/usr/share/terry-oaf/luci-fixes.json"
+local rules = assert(require("luci.jsonc").parse(read(manifest)))
 local lock, suffix
 if not check then
 	-- lockf is released even on SIGKILL. The plan is never modified here.
@@ -276,16 +337,13 @@ local function apply(label, paths, transform, validate)
 	end
 end
 
-apply("LuCI ubus", {dispatcher}, filtered)
-apply("PushBot Bark", {"/usr/share/ucode/luci/controller/pushbot.uc"}, bark)
-apply("OAF", {
-	"/usr/lib/lua/luci/controller/oaf_dashboard.lua",
-	"/usr/lib/lua/luci/controller/oaf_user.lua",
-	dashboard,
-	"/usr/lib/lua/luci/view/oaf/user_status.htm"
-}, exact, integrated)
--- A native or unrecognised OAF release can still have the old mobile layout.
-apply("OAF WAN axis", {dashboard}, filtered)
+if selected.ubus then apply("LuCI ubus", targets.ubus, filtered) end
+if selected.bark then apply("PushBot Bark", targets.bark, bark) end
+if selected.oaf then
+	apply("OAF", targets.oaf, exact, integrated)
+	-- A native or unrecognised OAF release can still have the old mobile layout.
+	apply("OAF WAN axis", {dashboard}, filtered)
+end
 -- A package upgrade can add the native solver while leaving URL installs
 -- unchanged. Verify the three-file contract before touching just that call.
 local native_manager
@@ -315,17 +373,16 @@ local function repair_manager(path, spec, text)
 		return exact(path, spec, text)
 	end
 end
-apply("LuCI package manager", {
-	manager,
-	"/usr/share/rpcd/acl.d/luci-app-package-manager.json",
-	"/www/luci-static/resources/view/package-manager.js"
-}, repair_manager, inspect_manager)
-local hosts = fs.lstat("/www/luci-static/resources/tools/terryhosts.js")
-if owned(hosts) and hosts.size > 0 then
-	apply("nlbwmon", {"/www/luci-static/resources/view/nlbw/display.js"}, exact)
-else
-	verified = false
-	print("nlbwmon skipped: missing or unsafe terryhosts.js")
+if selected.packages then apply("LuCI package manager", targets.packages, repair_manager, inspect_manager) end
+if selected.nlbwmon then
+	local st = fs.lstat(hosts)
+	if owned(st) and st.size > 0 then
+		apply("nlbwmon", targets.nlbwmon, exact)
+	else
+		verified = false
+		print("nlbwmon skipped: missing or unsafe terryhosts.js")
+	end
 end
 if lock then lock:close() end
+if hook then fs.unlink(snapshot_path) end
 if check and not verified then os.exit(1) end

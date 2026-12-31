@@ -1,6 +1,7 @@
 """Exercise the two independent Geo releases without network or a firmware build."""
 
 import hashlib
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
@@ -135,6 +136,25 @@ esac
         binary.chmod(0o755)
         return store
 
+    def test_excluded_table_allows_format_changes_but_not_lua_expressions(self):
+        source = """
+        --[=[ local excluded_domain = {"ignored.org"} ]=]
+        local s = [[
+        local excluded_domain = {"also-ignored.org"}
+        ]]
+          local excluded_domain -- e.g. two hosts
+            = { -- braces } and separators , in comments
+            "xn--test.example"; --[[ {"ignore.me"} ]]
+              'other.cn', -- trailing separator
+            }
+        """
+        self.assertEqual(rules.exclusions(source), {"xn--test.example", "other.cn"})
+        for invalid in (source + source, '--[[\nlocal excluded_domain = {"ignored.org"}\n]]',
+                        'local excluded_domain = {"a.b", build_list()}',
+                        'local excluded_domain = {"a.b" .. ".cn"}'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                rules.exclusions(invalid)
+
     def test_rule_failures_do_not_publish_partial_lists(self):
         geo.prepare(self.out)
         image = self.base / "root"
@@ -227,8 +247,12 @@ esac
         lua.mkdir(parents=True)
         (lua / "api.lua").write_text(r'''
 return {jsonc={parse=function(x) return x end, stringify=function(c)
-    assert(c.routing.rules[1].domain[3] == "geosite:netflix")
-    assert(c.routing.rules[1].domain[4] == "geosite:disney")
+    local tags = c.routing.rules[1].domain
+    if tags[1] == "geosite:netflix" then
+        assert(tags[2] == "geosite:disney")
+        return "samples\n"
+    end
+    assert(#tags == 2 and tags[1] == "geosite:cn" and tags[2] == "geosite:geolocation-!cn")
     assert(c.routing.rules[2].ip[2] == "geoip:private")
     return c.fakedns and "on" or "off"
 end}}
@@ -248,11 +272,15 @@ return {gen_config=function(v)
         port={inboundTag=tags, port=53, outboundTag="direct"},
         global={network="tcp", outboundTag="direct"},
         unknown={inboundTag=tags, domain={"example.invalid"}, outboundTag="proxy"},
+        range={inboundTag=tags, port="400-450", outboundTag="proxy"},
+        uncertain={inboundTag=tags, ip={"geoip:cn"}, outboundTag="direct"},
         tcp443={inboundTag=tags, port="443", network="tcp,udp", outboundTag="direct"}
     }
     local rules = {{inboundTag={"dns"},outboundTag=err == "route" and "direct" or "proxy"}}
     if overlap[err] then table.insert(rules, 1, overlap[err]) end
     if err == "later-direct" then table.insert(rules, overlap["early-direct"]) end
+    if err == "only-direct" then rules = {overlap.uncertain, overlap["early-direct"]} end
+    if err == "no-route" then rules = {} end
     return {outbounds={{protocol="vless", tag="proxy"}},
         dns={tag="dns", servers={{address=err ~= "doh" and "https://dns.example.invalid/dns-query" or "localhost"},
             fake and {address="fakedns"} or nil}},
@@ -268,6 +296,11 @@ timeout() {
     case "$2" in
         lua) shift 2; lua5.1 "$@" ;;
         /usr/bin/xray)
+            if [ "$*" = "15 /usr/bin/xray run -test -format json -c $cache/samples.json" ]; then
+                cat "$cache/samples.json"
+                [ "$fault" != samples ]
+                return
+            fi
             [ "$*" = "60 /usr/bin/xray run -test -format json -c $cache/check.json" ] || return 1
             for name in geoip.dat geosite.dat; do
                 [ -L "$XRAY_LOCATION_ASSET/$name" ] && cmp "$configured/$name" "$XRAY_LOCATION_ASSET/$name" || return 1
@@ -277,7 +310,8 @@ timeout() {
         *) return 1 ;;
     esac
 }
-''' + function.replace("/usr/share/v2ray", '"$assets"').replace("/tmp/terry-geo.", '"$testdir"/terry-geo.') + "\npasswall_geodata\n"
+''' + function.replace("/usr/share/v2ray", '"$assets"').replace("/tmp/terry-geo.", '"$testdir"/terry-geo.') + "\npasswall_geodata 3>&1\n"
+        self.assertIn("check passwall-geodata passwall_geodata 3>&1", guest)
 
         def check(ports, configured=None, status=0, fault="", slash="/"):
             env = dict(PATH=os.environ["PATH"], ports=str(ports), assets=str(self.out),
@@ -290,11 +324,18 @@ timeout() {
 
         result = check(2)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [b"off", b"on"])
+        self.assertEqual(result.stdout.splitlines(), [b"off", b"on", b"samples"])
         for fault in ("later-direct", "unrelated", "udp", "port"):
             with self.subTest(fault=fault):
                 self.assertEqual(check(2, fault=fault).returncode, 0)
-        for fault in ("doh", "route", "fake", "early-direct", "global", "unknown", "tcp443"):
+        for fault in ("unknown", "range", "uncertain", "samples"):
+            with self.subTest(fault=fault):
+                result = check(2, fault=fault)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                marker = b"passwall-geosite-samples" if fault == "samples" else b"passwall-doh"
+                self.assertEqual(result.stdout.splitlines().count(b"TERRY_WARN " + marker), 1)
+                self.assertNotEqual(check(2, status=1, fault=fault).returncode, 0)
+        for fault in ("doh", "route", "fake", "early-direct", "global", "only-direct", "tcp443", "no-route"):
             with self.subTest(fault=fault):
                 self.assertNotEqual(check(2, fault=fault).returncode, 0)
         self.assertNotEqual(check(2, status=1).returncode, 0)
@@ -303,3 +344,19 @@ timeout() {
         self.assertEqual(check(1, status=1).returncode, 0)
         (self.out / "geoip.dat").write_bytes(b"")
         self.assertNotEqual(check(4).returncode, 0)
+
+    def test_guest_only_relays_known_warning_codes(self):
+        spec = importlib.util.spec_from_file_location("first_boot", ROOT / "scripts/verify-first-boot.py")
+        guest = importlib.util.module_from_spec(spec)
+        with patch.object(sys, "path", sys.path.copy()):
+            spec.loader.exec_module(guest)
+        vm = Mock(before="private-fixture\nTERRY_WARN passwall-doh\r\nTERRY_WARN passwall-geosite-samples\r\n"
+                         "TERRY_WARN private-fixture\r\nTERRY_WARN passwall-doh private-fixture\r\n")
+        vm.expect_exact.return_value = vm.expect.return_value = 0
+        vm.match.group.return_value = "0"
+        pexpect = Mock(EOF=EOFError, TIMEOUT=TimeoutError)
+        pexpect.spawn.return_value = vm
+        with patch.dict(sys.modules, pexpect=pexpect), patch("sys.stdout", new_callable=io.StringIO) as output:
+            guest.guest_console([], "25.12.2", 2, None, "full")
+        self.assertEqual(output.getvalue().count("::warning::"), 2)
+        self.assertNotIn("private-fixture", output.getvalue())

@@ -132,10 +132,13 @@ class ProfilePreflight(unittest.TestCase):
             validate("")
         validate("dns:\n  port: 53\n", "none")
         prefix = "dns:\n  port: 5353\n"
-        for field in ("bind_hosts: [192.0.2.1]", "bind_hosts: ['::1']", "allowed_clients: [192.0.2.0/24]",
-                      "disallowed_clients: [127.0.0.1]", "disallowed_clients: [127.0.0.0/8]"):
+        for field in ("bind_hosts: [192.0.2.1]", "bind_hosts: ['::1']"):
             with self.subTest(field=field), self.assertRaisesRegex(p.ProfileError, "DNS"):
                 validate(prefix + "  " + field + "\n")
+        # The installed manager owns ACL precedence, including CIDRs and client IDs.
+        for field in ("allowed_clients: [192.0.2.0/24]", "disallowed_clients: [127.0.0.1]",
+                      "allowed_clients: [laptop]"):
+            validate(prefix + "  " + field + "\n")
         validate(prefix + "  bind_hosts: [127.0.0.1]\n  allowed_clients: [127.0.0.0/8]\n"
                  "  disallowed_clients: [127.0.0.1]\n")
         with self.assertRaisesRegex(p.ProfileError, "DNS"):

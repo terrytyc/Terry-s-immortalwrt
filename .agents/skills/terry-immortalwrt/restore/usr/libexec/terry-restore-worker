@@ -227,21 +227,38 @@ enable_service() {
 }
 
 adg_ready() {
-	probe 5 /etc/init.d/AdGuardHome isrunning && probe 35 /etc/init.d/AdGuardHome install_check &&
-		dns_ok downloads.immortalwrt.org
+	probe 5 /etc/init.d/AdGuardHome isrunning && probe 35 /etc/init.d/AdGuardHome install_check || return 1
+	# Prefer a fresh name after starting PassWall. Either answer proves
+	# local DNS works even if the other name is filtered.
+	if [ "$step" = passwall ]; then
+		dns_ok www.cloudflare.com || dns_ok downloads.immortalwrt.org
+	else
+		dns_ok downloads.immortalwrt.org || dns_ok www.cloudflare.com
+	fi
 }
 
 global_proxy() {
-	# Match PassWall's complete argv. The config validators run -test and
-	# check with the very same global.json but never serve client traffic.
-	local bin a b c extra config=/tmp/etc/passwall/acl/default/global.json
-	IFS= read -r -d '' bin && IFS= read -r -d '' a && IFS= read -r -d '' b &&
-		IFS= read -r -d '' c && ! IFS= read -r -d '' extra || return 1
+	# Check the service command and its config argument, not the order of
+	# unrelated flags. Validators can use the same global.json.
+	local bin arg running= matched= config=/tmp/etc/passwall/acl/default/global.json
+	IFS= read -r -d '' bin || return 1
 	case "${bin##*/}" in
-		xray|sing-box) [ "$a" = run ] && [ "$b" = -c ] && [ "$c" = "$config" ] ;;
-		sslocal) [ "$a" = -c ] && [ "$b" = "$config" ] && [ "$c" = -v ] ;;
+		xray|sing-box) ;;
+		sslocal) running=1 ;;
 		*) return 1 ;;
 	esac
+	while IFS= read -r -d '' arg; do
+		case "$arg" in
+			run) running=1; continue ;;
+			check|-test|--test|-test=*|--test=*|--check-config|-dump|--dump|-h|--help|--version) return 1 ;;
+			-c|-config|--config) IFS= read -r -d '' arg || return 1 ;;
+			-c=*|-config=*|--config=*) arg=${arg#*=} ;;
+			*) continue ;;
+		esac
+		[ "$arg" = "$config" ] || return 1
+		matched=1
+	done
+	[ -n "$running" ] && [ -n "$matched" ]
 }
 
 start_ticks() {
@@ -265,7 +282,7 @@ both_ready() {
 			{ state = ($1 ~ /^tcp6?$/ ? 2 : 1) }
 			$state == "LISTEN" && $(state+3) ~ (":" port "$") && index($0, ",pid=" pid ",") { ok=1 }
 			END { exit !ok }' || continue
-		adg_ready && dns_ok www.cloudflare.com && [ "$started" = "$(start_ticks "$pid")" ] || return 1
+		adg_ready && [ "$started" = "$(start_ticks "$pid")" ] || return 1
 		sample="$pid:$started:$port"
 		return 0
 	done

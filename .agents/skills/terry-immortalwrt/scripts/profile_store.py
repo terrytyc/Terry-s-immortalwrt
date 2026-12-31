@@ -190,7 +190,7 @@ def read_tree(root, directory=None):
             total += len(blob)
             check(blob.startswith(b"age-encryption.org/v1\n") and total <= 3 * profile.MAX)
             records[name] = (scope, blob)
-    required = profile.ITEMS if directory else profile.ITEMS - profile.LOCAL
+    required = profile.REQUIRED if directory else profile.REQUIRED - profile.LOCAL
     check(required <= records.keys(), "缺少完整的加密设备配置。")
     return records
 
@@ -411,7 +411,7 @@ def sync(router, label, scope, name, *, migration_port=None):
             if name == DROPBEAR:
                 checks += '[ ! -s /tmp/.uci/dropbear ] && '
             command = f'head -c 524289 "/{name}"'
-            if name == "etc/crontabs/root":
+            if name == profile.FSTRIM:
                 command = "grep ' # terry-weekly-fstrim$' /etc/crontabs/root | head -c 524289"
             data = read_dhcp(config) if name == "etc/config/dhcp" else read_router(config, checks + command)
             data = profile.normalize(name, data)

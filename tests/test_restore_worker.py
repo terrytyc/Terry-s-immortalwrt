@@ -70,6 +70,20 @@ case "$name" in
     jsonfilter) cat ;;
     drill)
         [ "$1 $3" = '@127.0.0.1 A' ]
+        case "$FAULT:$2" in
+            api_blocked:api.cloudflare.com.|service_dns:downloads.immortalwrt.org.|service_dns:www.cloudflare.com.)
+                exit 1 ;;
+            proxy_dns:*) [ ! -e "$ROOT/proxy-started" ] || exit 1 ;;
+            cloudflare_blocked:www.cloudflare.com.)
+                echo ';; ->>HEADER<<- opcode: QUERY, rcode: NXDOMAIN, id: 1' ;;
+            downloads_blocked:downloads.immortalwrt.org.)
+                echo ';; ANSWER SECTION:'
+                echo "$2 60 IN A 0.0.0.0"
+                exit 0 ;;
+            transient:downloads.immortalwrt.org.|alternating:downloads.immortalwrt.org.)
+                # Simulate losing both DNS names in one post-start sample.
+                [ ! -e "$ROOT/proxy-started" ] || exit 1 ;;
+        esac
         if [ "$FAULT" = nxdomain ]; then echo ';; ->>HEADER<<- opcode: QUERY, rcode: NXDOMAIN, id: 1'; fi
         echo ';; ANSWER SECTION:'
         case "$FAULT" in
@@ -167,6 +181,7 @@ case "$name" in
         esac ;;
     passwall)
         if [ "$1" = start ]; then
+            touch "$ROOT/proxy-started"
             case "$FAULT" in
                 slow_pw) advance 7200 ;;
                 late_pw) advance 86 ;;
@@ -350,6 +365,49 @@ class Worker(unittest.TestCase):
         events = self.execute('fake_cname')
         self.assertEqual(events.count('\nreboot '), 1)
 
+    def test_filtered_downloads_name_does_not_prevent_passwall_start(self):
+        self.certificates('')
+        events = self.execute('downloads_blocked')
+        before, after = events.split('passwall start')
+        self.assertIn('downloads.immortalwrt.org.', before)
+        self.assertIn('www.cloudflare.com.', before)
+        self.assertEqual(after.count('www.cloudflare.com.'), 2)
+        self.assertEqual(events.count('\nreboot '), 1)
+
+    def test_filtered_cloudflare_name_does_not_prevent_reboot(self):
+        self.certificates('')
+        after = self.execute('cloudflare_blocked').split('passwall start')[1]
+        self.assertEqual(after.count('www.cloudflare.com.'), 2)
+        self.assertEqual(after.count('downloads.immortalwrt.org.'), 2)
+        self.assertEqual(after.count('\nreboot '), 1)
+
+    def test_proxy_options_are_independent_of_flag_order(self):
+        script = (self.root / 'worker').read_text()
+        predicate = script[script.index('global_proxy() {'):script.index('start_ticks() {')] + 'global_proxy\n'
+        config = str(self.root / 'tmp/etc/passwall/acl/default/global.json')
+        for valid, args in (
+                (True, ['xray', 'run', '-c', config, '-format', 'json']),
+                (True, ['xray', 'run', '-format', 'json', '-config=' + config]),
+                (True, ['sing-box', '--disable-color', '-c', config, 'run']),
+                (True, ['sing-box', 'run', '--config', config]),
+                (True, ['sslocal', '-v', '--config=' + config]),
+                (True, ['sslocal', '-c', config]),
+                (False, ['xray', 'run', '-c', config, '--test=true']),
+                (False, ['xray', 'run', '-c', config, '-test']),
+                (False, ['xray', 'run', '-dump', '-config', config]),
+                (False, ['sing-box', '--config', config, 'check']),
+                (False, ['sing-box', '--config', config]),
+                (False, ['sslocal', '-c', config, '--help']),
+                (False, ['xray', 'run', '-c', config + '.other']),
+                (False, ['xray', 'run', '--log', config]),
+                (False, ['xray', 'run', '-c', config, '-c', '/tmp/other.json']),
+                (False, ['xray', 'run', '-c', config, '-c']),
+                (False, ['other', 'run', '-c', config])):
+            with self.subTest(args=args):
+                result = subprocess.run([self.busybox, 'ash', '-uc', predicate],
+                                        input=('\0'.join(args) + '\0').encode(), capture_output=True)
+                self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
+
     def check_new_proxy_sample(self, fault):
         self.certificates('')
         events = self.execute(fault)
@@ -449,6 +507,9 @@ class Worker(unittest.TestCase):
             self.assertNotIn('terry-restore-files', events)
         if step == 'network':
             self.assertIn('terry-restore-files', events)
+        if fault == 'api_blocked':
+            self.assertNotIn('downloads.immortalwrt.org.', events)
+            self.assertNotIn('www.cloudflare.com.', events)
         if step in ('boot', 'configuration', 'network'):
             self.assertNotIn('acme renew', events)
         if step in ('boot', 'configuration', 'network', 'acme'):
@@ -483,6 +544,7 @@ class Worker(unittest.TestCase):
 
 
 for failure, stage in {'defaults': 'boot', 'files': 'configuration', 'wan': 'network',
+                       'api_blocked': 'network', 'service_dns': 'adguardhome', 'proxy_dns': 'passwall',
                        'dns': 'network', 'ntp': 'network', 'timeout': 'acme', 'busy': 'acme',
                        'failed': 'acme', 'domain': 'acme', 'partial_cert': 'acme', 'linked_request': 'acme',
                        'expired': 'acme', 'untrusted': 'acme', 'key': 'acme', 'uci': 'adguardhome',

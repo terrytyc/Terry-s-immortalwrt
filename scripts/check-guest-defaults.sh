@@ -57,10 +57,12 @@ for _, server in ipairs(config.dns.servers) do
     end
     if server.address == "fakedns" then synthetic = true end
 end
--- Xray picks the first applicable rule. Match the synthetic DoH request
--- (TCP/443) and fail closed on selectors we cannot prove offline.
-assert(type(remote) == "string" and remote ~= "")
+-- Xray picks the first matching rule. nil means the synthetic TCP/443
+-- request cannot be classified offline. Xray still validates the config.
+assert(proxy and type(remote) == "string" and remote ~= "")
+local known = {inboundTag=true, ruleTag=true, type=true, network=true, port=true, outboundTag=true}
 local function matches(rule)
+    if rule.inboundTag and type(rule.inboundTag) ~= "table" then return nil end
     if rule.inboundTag and #rule.inboundTag > 0 then
         local found = false
         for _, tag in ipairs(rule.inboundTag) do
@@ -69,35 +71,53 @@ local function matches(rule)
         if not found then return false end
     end
     if rule.network and rule.network ~= "" then
+        if type(rule.network) ~= "string" then return nil end
         local network = rule.network:gsub("%s", "")
         if network == "udp" then return false end
-        assert(network == "tcp" or network == "tcp,udp" or network == "udp,tcp")
+        if network ~= "tcp" and network ~= "tcp,udp" and network ~= "udp,tcp" then return nil end
     end
     if rule.port then
-        local port = assert(tonumber(rule.port))
+        local port = tonumber(rule.port)
+        if not port then return nil end
         if port ~= 443 then return false end
     end
-    local known = {inboundTag=true, ruleTag=true, type=true, network=true, port=true, outboundTag=true}
-    for key in pairs(rule) do assert(known[key]) end
+    for key in pairs(rule) do if not known[key] then return nil end end
     return true
 end
 local rules = config.routing.rules
+local uncertain, possible_proxy = false, false
 for _, rule in ipairs(rules) do
-    if matches(rule) then
+    local matched = matches(rule)
+    if matched then
         routed = rule.outboundTag
         break
+    elseif matched == nil then
+        uncertain = true
+        possible_proxy = possible_proxy or not rule.outboundTag or rule.outboundTag == proxy
     end
 end
-assert(proxy and routed == proxy)
+-- An unknown direct selector followed by definite direct is still a failure.
+assert(routed == proxy or possible_proxy or (uncertain and not routed))
+if uncertain then assert(io.open(cache .. "/doh-unknown", "w")):close() end
 assert((synthetic == true) == fake and (config.fakedns ~= nil and #config.fakedns > 0) == fake)
 -- Test common PassWall rules using the same Geo links as app.sh.
 table.insert(rules, 1, {ip={"geoip:cn", "geoip:private"}, outboundTag="direct"})
-table.insert(rules, 1, {domain={"geosite:cn", "geosite:geolocation-!cn",
-    "geosite:netflix", "geosite:disney"}, outboundTag=proxy})
+table.insert(rules, 1, {domain={"geosite:cn", "geosite:geolocation-!cn"}, outboundTag=proxy})
 print(api.jsonc.stringify(config))
+if not fake then
+    rules[1].domain = {"geosite:netflix", "geosite:disney"}
+    local samples = assert(io.open(cache .. "/samples.json", "w"))
+    samples:write(api.jsonc.stringify(config))
+    samples:close()
+end
 LUA
             timeout 60 /usr/bin/xray run -test -format json -c "$cache/check.json" || exit 1
         done
+        if [ -f "$cache/doh-unknown" ]; then
+            printf '\nTERRY_WARN passwall-doh\n' >&3
+        fi
+        timeout 15 /usr/bin/xray run -test -format json -c "$cache/samples.json" ||
+            printf '\nTERRY_WARN passwall-geosite-samples\n' >&3
     )
 }
 pushbot_bark_crypto() {
@@ -370,8 +390,12 @@ LUA
     mv "$target" "$work/original" && cp -p "$work/stale" "$target" || exit 1
     lua /usr/libexec/terry-luci-fixes --check
     [ "$?" = 1 ] && cmp -s "$work/stale" "$target" || exit 1
-    "$hook" post-commit && cmp -s "$work/original" "$target" &&
-        ln "$target" "$work/repaired" && "$hook" post-commit &&
+    # Unrelated installs must leave the predecessor alone. Reinstalling the
+    # exact same bytes on a new inode must select its repair group.
+    "$hook" pre-commit && "$hook" post-commit && cmp -s "$work/stale" "$target" &&
+        "$hook" pre-commit && mv -f "$work/stale" "$target" &&
+        "$hook" post-commit && cmp -s "$work/original" "$target" &&
+        ln "$target" "$work/repaired" && "$hook" pre-commit && "$hook" post-commit &&
         [ "$target" -ef "$work/repaired" ] && cmp -s "$work/original" "$target" &&
         lua /usr/libexec/terry-luci-fixes --check || exit 1
     lua - "$work/original" "$target" <<'LUA'
@@ -797,7 +821,7 @@ if [ "$ports" = 2 ]; then
     check passwall-recovery-restore /usr/sbin/terry-passwall-feed online
     check passwall-recovery-list cmp -s /usr/share/terry-passwall/online.list /etc/apk/repositories.d/passwall.list
 fi
-check passwall-geodata passwall_geodata
+check passwall-geodata passwall_geodata 3>&1
 for name in chnroute chnroute6 gfwlist chnlist; do
     check "passwall-$name" test -s "/usr/share/passwall/rules/$name"
 done

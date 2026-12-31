@@ -123,7 +123,11 @@ def guest_console(args, release, ports, expected, profile):
         if vm.match.group(1) != "0":
             failed = re.findall(r"(?m)^TERRY_FAIL ([a-z0-9-]{1,48})\r*$", output)
             raise SystemExit(f"{ports}-port guest failed: " + ", ".join(failed))
-        # Only relay allowlisted skip codes. The guest console may include private data.
+        # Only relay allowlisted codes. The guest console may include private data.
+        if "TERRY_WARN passwall-doh" in output.splitlines():
+            print("::warning::离线检查无法确定 PassWall DoH 路由，请核对实际代理出口。", flush=True)
+        if "TERRY_WARN passwall-geosite-samples" in output.splitlines():
+            print("::warning::Xray 未通过 Netflix 或 Disney 示例标签检查，基础 Geo 数据已通过。", flush=True)
         for reason in ("unknown-or-ambiguous-layout", "different-upstream-margins"):
             if f"TERRY_SKIP luci-apk-post-commit {reason}" in output.splitlines():
                 print(f"SKIP {ports}-port LuCI APK post-commit check ({reason})", flush=True)
