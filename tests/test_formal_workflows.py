@@ -37,7 +37,6 @@ class FormalWorkflowTest(unittest.TestCase):
     def test_direct_cloud_preflight_only_accepts_pinned_main_and_valid_settings(self):
         workflow = (ROOT / ".github/workflows/check-fixes.yml").read_text()
         step = workflow.split("      - name: Check the pinned cloud build settings")[1].split("      - name:")[0]
-        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.expected_sha != ''", step)
         self.assertNotIn("uses: ./.github/workflows/build", workflow)
         shell = textwrap.dedent(step.split("run: |\n")[1])
         with tempfile.TemporaryDirectory() as tmp:

@@ -19,10 +19,10 @@ def gh_environment():
 
 
 def dispatch(sha, *, check=False):
-    workflow = "check-fixes.yml" if check else "build-router.yml"
+    workflow, field = ("check-fixes.yml", "preflight_sha") if check else ("build-router.yml", "expected_sha")
     endpoint = f"repos/{REPO}/actions/workflows/{workflow}/dispatches"
     env = gh_environment()
-    body = {"ref": "main", "inputs": {"expected_sha": sha}}
+    body = {"ref": "main", "inputs": {field: sha}}
     raw = subprocess.check_output(
         ["gh", "api", "--hostname", "github.com", "--method", "POST", endpoint,
          "-H", "X-GitHub-Api-Version: 2026-03-10", "--input", "-"],

@@ -6,6 +6,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.append(str(Path.home() / ".local/lib/terry-pyyaml"))  # Non-root setup-cloud.sh.
+import yaml
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / ".agents/skills/terry-immortalwrt/scripts/dispatch_firmware.py"
 SHA = "abc12345" * 5
@@ -60,7 +63,31 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         [(args, body)] = self.calls
         self.assertIn(f"repos/{REPO}/actions/workflows/check-fixes.yml/dispatches", args)
-        self.assertEqual(body, {"ref": "main", "inputs": {"expected_sha": SHA}})
+        self.assertEqual(body, {"ref": "main", "inputs": {"preflight_sha": SHA}})
+
+    def test_reused_offline_job_cannot_reenter_standalone_preflight(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+
+        def load(name):
+            return yaml.load((workflows / name).read_text(), Loader=yaml.BaseLoader)
+
+        checks = load("check-fixes.yml")
+        build = load("build-router.yml")
+        fields = set(checks["on"]["workflow_dispatch"]["inputs"])
+        self.assertEqual(fields, {"preflight_sha"})
+        self.assertTrue(fields.isdisjoint(build["on"]["workflow_dispatch"]["inputs"]))
+        for caller in (build, load("prebuild.yml")):
+            job = caller["jobs"]["check-fixes"]
+            self.assertEqual(job["uses"], "./.github/workflows/check-fixes.yml")
+            self.assertNotIn("secrets", job)
+
+        # Reusable workflows see the original dispatch event, including its inputs.
+        step, = (s for s in checks["jobs"]["offline"]["steps"] if "PACKAGE_CHECKPOINT_KEY" in s.get("env", {}))
+        self.assertEqual(step["if"], "github.event_name == 'workflow_dispatch' && github.event.inputs.preflight_sha != ''")
+        self.assertEqual(step["env"]["EXPECTED_SHA"], "${{ github.event.inputs.preflight_sha }}")
+        for args, expected in (((SHA,), ""), (("--check", SHA), SHA)):
+            self.assertEqual(self.invoke(*args).returncode, 0)
+            self.assertEqual(self.calls[0][1]["inputs"].get("preflight_sha", ""), expected)
 
     def test_unpinned_or_extra_arguments_never_reach_github(self):
         for args in ((), ("--check",), ("--check", "main"), ("--other", SHA), ("main",), (SHA[:-1],), (SHA.upper(),), (SHA, "fixture-private")):

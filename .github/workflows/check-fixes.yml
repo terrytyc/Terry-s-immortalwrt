@@ -4,7 +4,8 @@ on:
   workflow_call:
   workflow_dispatch:
     inputs:
-      expected_sha:
+      # The original dispatch inputs remain visible when a build calls this workflow.
+      preflight_sha:
         description: 云端预检时填写 main 提交，留空只运行离线自检
         type: string
         required: false
@@ -34,9 +35,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Check the pinned cloud build settings without compiling
-        if: github.event_name == 'workflow_dispatch' && inputs.expected_sha != ''
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.preflight_sha != ''
         env:
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_SHA: ${{ github.event.inputs.preflight_sha }}
           PACKAGE_CHECKPOINT_KEY: ${{ secrets.PACKAGE_CHECKPOINT_KEY }}
         run: |
           [[ "$GITHUB_REPOSITORY_ID" == 1489333502 && "$GITHUB_REF" == refs/heads/main &&
