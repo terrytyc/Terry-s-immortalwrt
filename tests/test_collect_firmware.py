@@ -44,14 +44,19 @@ class CollectFirmware(unittest.TestCase):
         verify = (ROOT / "scripts/verify-firmware.sh").read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         selected = [line.removeprefix("CONFIG_PACKAGE_").removesuffix("=y") for line in seed.read_text().splitlines()
                     if line.startswith("CONFIG_PACKAGE_") and line.endswith("=y")]
-        translations = ["luci-i18n-" + key + "-zh-cn" for key in ("base", "adguardhome-manager", "passwall", "argon-config")]
+        apps = [n.removeprefix("luci-app-") for n in selected if n.startswith("luci-app-")]
+        translations = [f"luci-i18n-{key}-zh-cn" for key in ["base", "argon-config", *apps]]
         with tempfile.TemporaryDirectory() as tmp:
             config, manifest = Path(tmp, ".config"), Path(tmp, "image.manifest")
-            for missing, omit in ((None, None), ("luci-i18n-argon-config-zh-cn", None), (None, "luci-i18n-passwall-zh-cn")):
+            ddns = "luci-i18n-ddns-zh-cn"
+            for missing, omit in ((None, None), ("luci-i18n-argon-config-zh-cn", None),
+                                  (None, "luci-i18n-passwall-zh-cn"), (ddns, ddns)):
                 config.write_text("".join(f"CONFIG_PACKAGE_{n}=y\n" for n in translations if n != omit))
                 manifest.write_text("".join(f"{n} - 1\n" for n in selected + translations if n != missing))
                 result = subprocess.run([sys.executable, "-c", verify, manifest, seed, config], capture_output=True)
                 self.assertEqual(result.returncode == 0, not missing and not omit, result.stderr)
+                if missing or omit:
+                    self.assertIn((missing or omit).encode(), result.stderr)
 
     def test_no_snapshot_or_incorrect_target_label(self):
         for prefix in ("immortalwrt-SNAPSHOT-x86-64-generic", "immortalwrt-25.12.2-x86-generic"):

@@ -561,11 +561,8 @@ def pin_projects(root):
     for name, project in THIRD.items():
         if project == "adguardhome":
             require(rows.get(name, {}).get("kind") == "third-party", "Missing signed AdGuard Home Manager APK")
-            # Restore ordinary world entries when reusing a previously tagged image.
-            pattern = rf"^{re.escape(name)}(?:[@=<>~].*)?$"
-            entries = re.findall(pattern, content, flags=re.M)
-            require(entries in ([name], [name + "@terrytyc"]), "Unexpected AdGuard Home Manager APK world entry")
-            content = re.sub(pattern, name, content, flags=re.M)
+            entries = re.findall(rf"^{re.escape(name)}(?:[@=<>~].*)?$", content, flags=re.M)
+            require(entries == [name], "Unexpected AdGuard Home Manager APK world entry")
             continue
         if project != "oaf":
             continue

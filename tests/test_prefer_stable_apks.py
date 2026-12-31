@@ -413,10 +413,7 @@ class Policy(unittest.TestCase):
             tagged = original
             for name in stable.core_releases.MANAGER:
                 tagged = tagged.replace(name + "\n", name + "@terrytyc\n")
-            world.write_text(tagged)
-            stable.pin_projects(root)
-            self.assertEqual(world.read_text(), expected)
-            for invalid in (original.replace("luci-app-adguardhome-manager\n", "luci-app-adguardhome-manager=4.0.0\n"),
+            for invalid in (tagged, original.replace("luci-app-adguardhome-manager\n", "luci-app-adguardhome-manager=4.0.0\n"),
                             original + "luci-app-adguardhome-manager@other\n",
                             original + "luci-i18n-adguardhome-manager-zh-cn@terrytyc\n"):
                 world.write_text(invalid)

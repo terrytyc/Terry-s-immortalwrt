@@ -151,6 +151,14 @@ case "$name" in
         fi
         [ "$1" != enable ] || [ "$FAULT" != pw_enable ] ;;
     uci) [ "$FAULT" != uci ] || exit 1
+        if [ "$FAULT" = delayed ]; then
+            case "$*" in
+                '-q set passwall.@global[0].enabled=1') touch "$ROOT/enable-request" ;;
+                '-q commit passwall')
+                    [ -f "$ROOT/enable-request" ] || exit 1
+                    printf "config global\n\toption enabled '1'\n" > "$ROOT/etc/config/passwall" ;;
+            esac
+        fi
         [ "$FAULT:$*" != "adg_uci:-q commit aghmanager" ] ;;
     reboot) [ "$FAULT" != reboot ] ;;
     sync|logger) : ;;
@@ -366,6 +374,7 @@ class Worker(unittest.TestCase):
             (self.root / 'etc/.terry-network-pending').touch()
         if fault == 'delayed':
             (self.root / 'var/lock/passwall_ready.lock').unlink()
+            (self.pending / 'etc/config/passwall').write_text("config global\n\toption enabled '0'\n")
         if fault == 'edited':
             (self.root / 'tmp/.uci/passwall').write_text('pending')
         if fault == 'ntp':
@@ -374,7 +383,12 @@ class Worker(unittest.TestCase):
         events = self.execute(fault, rc=0 if warning else 1)
         if warning:
             self.assertIn('Warning: PassWall', events)
-            self.assertEqual((self.root / 'etc/config/passwall').read_text(), 'profile')
+            profile = (self.root / 'etc/config/passwall').read_text()
+            if fault == 'delayed':
+                self.assertIn("option enabled '1'", profile)
+                self.assertIn('\npasswall enable\n', events)
+            else:
+                self.assertEqual(profile, 'profile')
             self.assertFalse(self.link.is_symlink())
             self.assertFalse(self.pending.exists())
             self.assertEqual(events.count('\nreboot '), 1)

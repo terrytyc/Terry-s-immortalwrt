@@ -208,10 +208,6 @@ install_config() {
 	return 1
 }
 
-enable_service() {
-	apply_change "$1" enable && apply_change "$1" start
-}
-
 stage boot
 budget 180 && wait_for boot_ready || fail
 stage configuration
@@ -228,17 +224,17 @@ stage adguardhome
 budget 60 && [ ! -e /etc/uci-defaults/40_luci-AdGuardHome ] &&
 	probe 15 /bin/sh /usr/share/luci-app-adguardhome/core-manager.sh trusted &&
 	[ ! -s /tmp/.uci/aghmanager ] && apply_change uci -q set aghmanager.config.enabled=1 &&
-	apply_change uci -q commit aghmanager && enable_service /etc/init.d/AdGuardHome ||
+	apply_change uci -q commit aghmanager &&
+	apply_change /etc/init.d/AdGuardHome enable && apply_change /etc/init.d/AdGuardHome start ||
 	logger -t terry-restore "Warning: AdGuard Home startup failed, continuing with PassWall."
 stage passwall
-# Always install the profile. If the factory startup exhausted the deadline,
-# avoid a concurrent start and let the next boot pick up the restored file.
-budget 90 || fail
+# Factory startup may use the entire wait. Give persistent enablement its
+# own deadline and skip only the concurrent start when the factory is busy.
 idle=0
-wait_for passwall_idle && idle=1
+budget 90 && wait_for passwall_idle && idle=1
 install_config passwall || fail
-[ "$idle" = 1 ] && apply_change uci -q set 'passwall.@global[0].enabled=1' && apply_change uci -q commit passwall &&
-	enable_service /etc/init.d/passwall ||
+budget 60 && apply_change uci -q set 'passwall.@global[0].enabled=1' && apply_change uci -q commit passwall &&
+	apply_change /etc/init.d/passwall enable && [ "$idle" = 1 ] && apply_change /etc/init.d/passwall start ||
 	logger -t terry-restore "Warning: PassWall startup skipped or failed, continuing with cleanup."
 stage cleanup
 link=/etc/rc.d/S99terry_restore

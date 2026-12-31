@@ -28,8 +28,12 @@ excluded = set(re.findall(r"^# CONFIG_PACKAGE_(.+) is not set$", seed, re.M))
 # LuCI selects translations through LUCI_LANG_zh_Hans. Check the resolved set,
 # including translations brought in by a theme rather than the seed.
 translations = set(re.findall(r"^CONFIG_PACKAGE_(luci-i18n-.+-zh-cn)=y$", resolved.read_text(), re.M))
-if not {"luci-i18n-base-zh-cn", "luci-i18n-passwall-zh-cn", "luci-i18n-adguardhome-manager-zh-cn"} <= translations:
-    sys.exit("Missing required LuCI translations after defconfig")
+# The seed's apps must retain their translations even if upstream stops
+# selecting one and it disappears from both .config and the manifest.
+required = {"luci-i18n-base-zh-cn"} | {
+    "luci-i18n-" + name.removeprefix("luci-app-") + "-zh-cn" for name in selected if name.startswith("luci-app-")}
+if required - translations:
+    sys.exit("Missing LuCI translations after defconfig: " + ", ".join(sorted(required - translations)))
 if not selected or (selected | translations) - installed:
     sys.exit("Missing selected packages: " + ", ".join(sorted((selected | translations) - installed)))
 if excluded & installed:
@@ -57,8 +61,6 @@ for file in /usr/bin/AdGuardHome /usr/libexec/agh-manager/AdGuardHome /etc/luci-
     }
 done
 mkdir -p "$work/usr/bin"
-sudo debugfs -R "dump -p /usr/bin/apk $work/usr/bin/apk" "$loop"
-test -x "$work/usr/bin/apk"
 # Verify the exact first-boot file even on manual builds with form values.
 # Silent comparison keeps all values out of CI logs.
 provision=/etc/uci-defaults/99-terry-pppoe-local
