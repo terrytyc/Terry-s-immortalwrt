@@ -13,7 +13,8 @@ from typing import NamedTuple, Optional
 
 
 PREBUILD = ".github/workflows/prebuild.yml"
-WORKFLOW_PREFIX = {".github/workflows/build.yml": "", ".github/workflows/build-router.yml": "build / ", PREBUILD: ""}
+FORMAL = ".github/workflows/build-router.yml"
+WORKFLOW_EVENTS = {FORMAL: "workflow_dispatch", PREBUILD: "schedule"}
 KEY = r"[0-9a-f]{64}"
 NAME = re.compile(rf"checkpoint-(toolchain|llvm|rust|packages)-([1-9][0-9]*)-([1-9][0-9]*)-({KEY})(?:-({KEY}))?")
 COMPILERS = {"toolchain": "base-ref", "rust": "rust-ref", "llvm": "llvm-ref"}
@@ -108,9 +109,7 @@ def checkout_revision():
 
 @lru_cache(maxsize=None)
 def compatible_revision(prior, current):
-    # Before this helper existed compiler artifacts used a single, different fingerprint format.
-    return (git_ok("merge-base", "--is-ancestor", prior, current)
-            and git_ok("cat-file", "-e", f"{prior}:scripts/checkpoint-inputs.py"))
+    return git_ok("merge-base", "--is-ancestor", prior, current)
 
 
 def timestamp(raw):
@@ -284,13 +283,12 @@ def catalog(repo, repo_id, backend):
 
 
 def trusted_run(run, origin, repo_id):
-    prebuild = run.get("path") == PREBUILD
+    path = run.get("path")
     return (isinstance(origin.sha, str) and re.fullmatch(r"[0-9a-f]{40}", origin.sha) is not None
             and run.get("id") == origin.run and run.get("run_attempt") == origin.attempt
-            and run.get("status") == "completed" and run.get("event") == ("schedule" if prebuild else "workflow_dispatch")
-            and (not prebuild or run.get("conclusion") == "success")
+            and run.get("status") == "completed" and path in WORKFLOW_EVENTS and run.get("event") == WORKFLOW_EVENTS[path]
+            and (path != PREBUILD or run.get("conclusion") == "success")
             and run.get("head_sha") == origin.sha and run.get("head_branch") == "main"
-            and run.get("path") in WORKFLOW_PREFIX
             and str((run.get("repository") or {}).get("id")) == repo_id
             and str((run.get("head_repository") or {}).get("id")) == repo_id)
 
@@ -305,8 +303,7 @@ PRODUCERS = {
     "packages": ("firmware / firmware", ("Compile the firmware packages from source", "Save the compiled packages checkpoint",
                                         "Validate and collect the firmware")),
 }
-REBUILT_PACKAGES = ("Rebuild changed independent packages from a verified checkpoint",
-                    "Rebuild changed LuCI packages from a verified checkpoint")
+REBUILT_PACKAGES = "Rebuild changed independent packages from a verified checkpoint"
 RETRY_MARKER = "Confirm a retryable APK or Geo download failure"
 RETRY_BASELINE = "Record the compiler tree for a download retry"
 PACK = "Pack the compiled packages before provisioning"
@@ -365,11 +362,10 @@ def retry_compilers(run, origin, repo_id, get):
         return set()
     final = history.success
     path = f"/actions/runs/{origin.run}"
-    prefix = WORKFLOW_PREFIX[run["path"]]
 
     def steps(at, stage):
         jobs = get(f"{path}/attempts/{at.attempt}/jobs", "jobs")
-        matches = [job for job in jobs if job.get("name") == prefix + PRODUCERS[stage][0]
+        matches = [job for job in jobs if job.get("name") == PRODUCERS[stage][0]
                    and completed_job(job, at)]
         if len(matches) != 1:
             return []
@@ -415,14 +411,13 @@ def package_build_step(completed, *, prebuild):
     if compile_step in completed:
         return compile_step
     if PACK in completed:
-        rebuilt = [step for step in REBUILT_PACKAGES if step in completed]
-        if len(rebuilt) == 1 and "Record the compiler tree before building packages" in completed:
-            return rebuilt[0]
+        if REBUILT_PACKAGES in completed and "Record the compiler tree before building packages" in completed:
+            return REBUILT_PACKAGES
         if not prebuild and RETRY_BASELINE in completed and "Restore the compiled packages" in completed:
             return RETRY_BASELINE
 
 
-def producers(jobs, origin, prefix, *, prebuild=False, retry=False):
+def producers(jobs, origin, *, prebuild=False, retry=False):
     stages = {}
     for job in jobs:
         if not completed_job(job, origin, "failure" if retry else "success"):
@@ -430,7 +425,7 @@ def producers(jobs, origin, prefix, *, prebuild=False, retry=False):
         name = job.get("name", "")
         completed = {step["name"]: step for step in job.get("steps", []) if step.get("conclusion") == "success"}
         for stage, (producer, required) in PRODUCERS.items():
-            if name != prefix + producer:
+            if name != producer:
                 continue
             if retry:
                 if (stage != "packages" or prebuild or PACK not in completed or
@@ -473,7 +468,7 @@ def already_applied(jobs, origin, run, stage, obj, current_sha):
             or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch"):
         return False
     prebuild = run["path"] == PREBUILD
-    job_name = WORKFLOW_PREFIX[run["path"]] + PRODUCERS["packages"][0]
+    job_name = PRODUCERS["packages"][0]
     matches = [j for j in jobs if j.get("name") == job_name and completed_job(j, origin)]
     if len(matches) != 1:
         return False
@@ -529,7 +524,7 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failu
     for origin, members in candidates:
         if not members or not compatible_revision(origin.sha, current_sha):
             for stage in members:
-                misses[stage]["提交不在当前历史中或指纹格式不兼容"] += 1
+                misses[stage]["提交不在当前历史中"] += 1
             continue
         if mode == "partial":
             if not attempts_left:
@@ -565,8 +560,7 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failu
                         misses[stage]["原固件构建未成功"] += 1
                     continue
             jobs = get(f"{attempt_url}/jobs", "jobs")
-            stages = producers(jobs, origin, WORKFLOW_PREFIX[run["path"]], prebuild=run["path"] == PREBUILD,
-                               retry=download_retry)
+            stages = producers(jobs, origin, prebuild=run["path"] == PREBUILD, retry=download_retry)
         except API_ERRORS:
             failures[f"run {origin.run}/{origin.attempt}"] = set(members)
             continue

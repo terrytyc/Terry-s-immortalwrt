@@ -14,22 +14,25 @@ from test_resolve_checkpoint import resolver
 
 class FormalWorkflowTest(unittest.TestCase):
     def test_only_router_dispatch_enters_the_formal_build(self):
-        direct = (ROOT / ".github/workflows/build.yml").read_text()
-        router = (ROOT / ".github/workflows/build-router.yml").read_text()
-        self.assertNotIn("  workflow_dispatch:", direct)
+        workflows = ROOT / ".github/workflows"
+        self.assertFalse((workflows / "build.yml").exists())
+        router = (workflows / "build-router.yml").read_text()
         self.assertIn("  workflow_dispatch:", router)
         self.assertNotIn("  workflow_call:", router)
-        self.assertIn("  workflow_call:", direct)
-        self.assertIn("uses: ./.github/workflows/build.yml", router)
-        self.assertNotIn("concurrency:", router)
-        cleanup = (ROOT / ".github/workflows/cleanup-storage.yml").read_text()
-        for workflow in (router, direct):
-            self.assertIn('"' + workflow.splitlines()[0].removeprefix("name: ") + '"', cleanup)
-        preflight = direct.split("  check-request:", 1)[1].split("  check-fixes:", 1)[0]
+        cleanup = (workflows / "cleanup-storage.yml").read_text()
+        name = router.splitlines()[0].removeprefix("name: ")
+        self.assertIn(f'workflows: ["{name}"]', cleanup)
+        preflight = router.split("  check-request:", 1)[1].split("  check-fixes:", 1)[0]
         self.assertIn("run: python3 scripts/provision-pppoe.py --check", preflight)
-        self.assertIn("needs: [check-request, check-fixes]", direct.split("  toolchain:", 1)[1].split("  rust:", 1)[0])
+        self.assertIn("needs: [check-request, check-fixes]", router.split("  toolchain:", 1)[1].split("  rust:", 1)[0])
         self.assertIn("\nconcurrency:\n  group: immortalwrt-formal-build\n  cancel-in-progress: false\n",
-                      direct.split("\njobs:")[0])
+                      router.split("\njobs:")[0])
+        self.assertIn("\npermissions:\n  contents: read\n", router.split("\njobs:")[0])
+        for stage in ("toolchain", "rust", "firmware"):
+            job = router.split(f"\n  {stage}:\n")[1].split("\n\n", 1)[0]
+            self.assertIn("permissions:\n      actions: read\n      contents: write", job)
+            self.assertIn(f"uses: ./.github/workflows/{stage}.yml", job)
+            self.assertEqual("secrets.PACKAGE_CHECKPOINT_KEY" in job, stage == "firmware")
 
     def test_direct_cloud_preflight_only_accepts_pinned_main_and_valid_settings(self):
         workflow = (ROOT / ".github/workflows/check-fixes.yml").read_text()
@@ -52,7 +55,7 @@ class FormalWorkflowTest(unittest.TestCase):
 
     def test_formal_and_scheduled_preflight_refuse_invalid_package_keys(self):
         label = "      - name: Check package checkpoint encryption is configured"
-        for file in ("build", "prebuild"):
+        for file in ("build-router", "prebuild"):
             workflow = (ROOT / f".github/workflows/{file}.yml").read_text()
             block = workflow.split(label)[1].split("\n\n", 1)[0]
             self.assertIn("secrets.PACKAGE_CHECKPOINT_KEY", block)

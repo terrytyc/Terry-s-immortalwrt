@@ -15,61 +15,76 @@ class StartBuild(unittest.TestCase):
     def test_dispatch_has_one_guard_and_no_retry(self):
         self.assertEqual(TEXT.count("--method POST"), 1)
         before = TEXT[:TEXT.index("--method POST")]
-        self.assertIn("Get-ActiveFirmwareBuild $gh $repo", before)
-        self.assertIn("if ($existing) { return [pscustomobject]@{ Url = $existing; Submitted = $false }", before)
-        self.assertIn("branch=main&event=workflow_dispatch&status=$state", before)
-        self.assertIn("'.github/workflows/build.yml', '.github/workflows/build-router.yml'", before)
+        self.assertIn("Get-ActiveFirmwareBuild $gh $endpoint", before)
+        self.assertIn("branch=main&event=workflow_dispatch&status=$state&per_page=1", before)
+        self.assertIn("repos/$repo/actions/workflows/build-router.yml", before)
+        self.assertNotIn("/build.yml", TEXT)
         self.assertIn("'requested', 'waiting', 'pending', 'queued', 'in_progress'", before)
         self.assertIn("本次输入未提交", TEXT)
         self.assertIn("pppoe_username = $Username; pppoe_password = $Password", TEXT)
 
     def test_projection_omits_dispatch_inputs(self):
         query = re.search(r"\$projection = '([^']+)'", TEXT)[1]
-        run = dict(path=".github/workflows/build.yml", status="pending", id=83)
+        run = dict(path=".github/workflows/build-router.yml", status="pending", id=83)
         raw = json.dumps(dict(total_count=1, workflow_runs=[dict(**run, inputs={"private": "hidden"})]))
         response = subprocess.check_output(["jq", "-c", query], input=raw, text=True, timeout=5)
         self.assertEqual(json.loads(response), dict(total_count=1, workflow_runs=[run]))
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is available on the hosted runner")
-    def test_busy_paths_and_unavailable_status_with_mock_cli(self):
+    def test_busy_and_unavailable_status_with_mock_cli(self):
         commands = r"""
 $ErrorActionPreference = 'Stop'
 . ./start-build.ps1
 function Invoke-OfflineCli {
     $global:LASTEXITCODE = 0
+    $endpoint = 'repos/test/repo/actions/workflows/build-router.yml'
     if ($args[2] -eq 'POST') {
+        if ($args[3] -cne "$endpoint/dispatches") { throw 'wrong dispatch endpoint' }
         $script:writes++
         if ($stateToTest -eq 'ambiguous') { return '{}' }
         return '{"workflow_run_id":84}'
     }
-    if ($args[2] -ne 'GET' -or $args[3] -notmatch '&status=(\w+)&') { throw 'expected a filtered GET' }
+    if ($args[2] -ne 'GET' -or $args[3] -notmatch "^$endpoint/runs\?branch=main&event=workflow_dispatch&status=(\w+)&per_page=1$") {
+        throw 'expected a filtered GET'
+    }
     if ($stateToTest -eq 'error') { $global:LASTEXITCODE = 1; return }
     if ($stateToTest -eq 'missing') { return '{"total_count":1,"workflow_runs":[]}' }
     if ($stateToTest -eq 'malformed') { return '{' }
-    if ($Matches[1] -ne $stateToTest) { return '{"total_count":0,"workflow_runs":[]}' }
-    $row = @{ path = ".github/workflows/$workflow"; id = 83; status = $stateToTest }
-    return ConvertTo-Json -InputObject @{ total_count = 1; workflow_runs = @($row) } -Compress
+    if ($stateToTest -eq 'array-count') { return '{"total_count":[0],"workflow_runs":[]}' }
+    $row = @{ path = '.github/workflows/build-router.yml'; id = 50000000001; status = $Matches[1] }
+    if ($stateToTest -eq 'multiple') {
+        return ConvertTo-Json -InputObject @{ total_count = 4; workflow_runs = @($row) } -Compress
+    }
+    if ($stateToTest -eq 'duplicate') {
+        return ConvertTo-Json -InputObject @{ total_count = 2; workflow_runs = @($row, $row) } -Compress
+    }
+    if ($stateToTest -like 'array-*') {
+        $field = $stateToTest.Substring(6)
+        $row[$field] = @($row[$field])
+    } elseif ($stateToTest -eq 'wrong-path') {
+        $row.path = '.github/workflows/other.yml'
+    } elseif ($Matches[1] -ne $stateToTest) {
+        return '{"total_count":0,"workflow_runs":[]}'
+    }
+    return ConvertTo-Json -InputObject @{ total_count = 1; workflow_runs = @($row) } -Depth 4 -Compress
 }
 $script:writes = 0
 $body = Get-BuildRequestJson '' ''
-foreach ($workflow in 'build.yml', 'build-router.yml') {
-    foreach ($stateToTest in 'requested','waiting','pending','queued','in_progress') {
-        $result = Submit-FirmwareBuild Invoke-OfflineCli test/repo $body
-        if ($result.Submitted -or $result.Url -ne 'https://github.com/test/repo/actions/runs/83') {
-            throw 'missed existing run'
-        }
+foreach ($stateToTest in 'requested','waiting','pending','queued','in_progress','multiple') {
+    $result = Submit-FirmwareBuild Invoke-OfflineCli test/repo $body
+    if ($result.Submitted -or $result.Url -ne 'https://github.com/test/repo/actions/runs/50000000001') {
+        throw 'missed existing run'
     }
 }
-foreach ($stateToTest in 'error','missing','malformed') {
+foreach ($stateToTest in 'error','missing','malformed','wrong-path','duplicate','array-path','array-id','array-status','array-count') {
     try { Submit-FirmwareBuild Invoke-OfflineCli test/repo $body } catch { continue }
     throw 'unknown status should stop'
 }
 if ($script:writes -ne 0) { throw 'unexpected dispatch' }
-$workflow = 'other.yml'
-$stateToTest = 'in_progress'
+$stateToTest = 'idle'
 $result = Submit-FirmwareBuild Invoke-OfflineCli test/repo $body
 if (!$result.Submitted -or $result.Url -ne 'https://github.com/test/repo/actions/runs/84' -or $script:writes -ne 1) {
-    throw 'unrelated run blocked dispatch'
+    throw 'idle workflow blocked dispatch'
 }
 $stateToTest = 'ambiguous'
 try { Submit-FirmwareBuild Invoke-OfflineCli test/repo $body } catch {

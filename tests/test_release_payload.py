@@ -29,7 +29,7 @@ class Repo:
         self.blobs, self.objects, self.calls = {}, {}, []
         self.repository = dict(id=123, full_name=self.repo, private=False)
         self.workflow = dict(id=17, run_attempt=2, head_sha=SHA, repository={"full_name": self.repo},
-                             path=".github/workflows/build.yml", event="workflow_dispatch", head_branch="main",
+                             path=".github/workflows/build-router.yml", event="workflow_dispatch", head_branch="main",
                              head_repository={"full_name": self.repo})
         self.fail_after_write = False
 
@@ -99,6 +99,13 @@ class Payloads(unittest.TestCase):
     def upload(self):
         mod.upload(self.api, TAG, self.src, "image.zip")
 
+    def test_other_dispatch_workflows_cannot_publish_firmware_or_checkpoints(self):
+        self.api.workflow.update(path=".github/workflows/build.yml", status="completed", conclusion="success")
+        for tag in (TAG, CHECKPOINT):
+            with self.subTest(tag=tag), self.assertRaises(mod.ValidationError):
+                mod.source(self.api, tag, SHA)
+        self.assertIsNone(mod.source(self.api, TAG, SHA, previous_firmware=True))
+
     def test_probe_reads_only_the_bound_manifest_and_checks_every_part(self):
         tag = CHECKPOINT.replace("-llvm-", "-toolchain-")
         with patch.object(mod, "PART_BYTES", 12):
@@ -164,7 +171,7 @@ class Payloads(unittest.TestCase):
         with patch.dict(os.environ, GITHUB_RUN_ID="18"):
             mod.download(self.api, "31", self.dest)
             self.assertEqual(self.dest.read_bytes(), self.src.read_bytes())
-            for field, value in [("event", "workflow_dispatch"), ("path", ".github/workflows/build.yml"),
+            for field, value in [("event", "workflow_dispatch"), ("path", ".github/workflows/build-router.yml"),
                                  ("path", ".github/workflows/unknown.yml"), ("conclusion", "failure"),
                                  ("conclusion", "cancelled"), ("head_branch", "other")]:
                 with self.subTest(field=field, value=value), patch.dict(self.api.workflow, {field: value}), \
@@ -354,6 +361,8 @@ class Payloads(unittest.TestCase):
             with self.subTest(target=target), self.assertRaises(mod.ValidationError):
                 redir.redirect_request(req, None, 302, "", {}, target)
         self.assertEqual(mod.tag_origin("terry-ci-checkpoint-packages-17-2-" + "a"*64 + "-" + "b"*64), (17, 2))
+        with self.assertRaises(mod.ValidationError):
+            mod.tag_origin("terry-ci-checkpoint-packages-17-2-" + "a"*64)
         with self.assertRaises(mod.ValidationError):
             mod.tag_origin("terry-ci-checkpoint-llvm-17-2-" + "a"*64 + "-" + "b"*64)
         for name in ("../state.tar.zst", "manifest.json", "MANIFEST.JSON", "injected\nfilename"):

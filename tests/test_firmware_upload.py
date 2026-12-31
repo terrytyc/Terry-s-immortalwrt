@@ -370,7 +370,6 @@ class FirmwareUploadTest(unittest.TestCase):
             connect.assert_not_called()
 
     def test_release_preferred_for_matching_run(self):
-        self.run["path"] = ".github/workflows/build.yml"
         self.api.optional.return_value = {"draft": False, "published_at": "2026-12-12"}
         meta = dict(filename=NAME.removesuffix(".img.gz") + ".zip", size=len(self.bundle),
                     sha256=self.asset["digest"][7:], parts=[{"name": "part"}])
@@ -457,6 +456,7 @@ class FirmwareUploadTest(unittest.TestCase):
     def test_no_connection_for_wrong_failed_or_corrupt_build(self):
         for source, fields in [(self.run, {"conclusion": "cancelled"}), (self.run, {"conclusion": "failure"}),
                                (self.run, {"head_sha": "b" * 40}), (self.run, {"run_attempt": 1}),
+                               (self.run, {"path": ".github/workflows/build.yml"}),
                                (self.run, {"path": ".github/workflows/check-fixes.yml"}),
                                (self.asset, {"name": NAME.removesuffix(".img.gz")}),
                                (self.asset, {"expired": True}), (self.asset, {"digest": "sha256:" + "0" * 64})]:

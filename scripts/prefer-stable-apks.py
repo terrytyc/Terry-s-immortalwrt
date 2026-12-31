@@ -423,8 +423,8 @@ def select_solvable(local, candidates, check, *, required=()):
     fixed = {name: p for name, p in candidates.items() if name in required}
     if len(fixed) == len(candidates):
         return {}
-    baseline = check(local | fixed)
     if not fixed:
+        baseline = check(local)
         require(baseline.returncode == 0, "Source-built packages do not resolve: " + baseline.stderr[-1400:])
     accepted, rejected = {}, {}
 
@@ -452,7 +452,9 @@ def select_solvable(local, candidates, check, *, required=()):
             break
         pending = [(name, candidate) for name, candidate in pending if name not in accepted]
     chosen = fixed | accepted
-    if not accepted and baseline.returncode != 0:
+    # Every accepted trial already includes the mandatory updates. Try
+    # those alone only if no combination with optional packages worked.
+    if not accepted and fixed and check(local | fixed).returncode != 0:
         for group in rescue_groups(fixed, candidates, full.stderr):
             chosen = candidates.copy()
             for name in group:

@@ -25,8 +25,7 @@ HEX = r"[0-9a-f]{64}"
 TAG = re.compile(rf"terry-ci-(?:(?:checkpoint-(source|toolchain|llvm|rust|packages))|(firmware))-"
                  rf"([1-9][0-9]*)-([1-9][0-9]*)(?:-({HEX}))?(?:-({HEX}))?")
 DAYS = {"source": 7, "toolchain": 30, "llvm": 30, "rust": 30, "packages": 30, "firmware": 7}
-BUILD_PATHS = tuple(resolver.WORKFLOW_PREFIX)
-FIRMWARE_PATHS = tuple(path for path in BUILD_PATHS if path != resolver.PREBUILD)
+utc = resolver.timestamp
 ARTIFACT_FIELDS = ("id", "name", "digest", "workflow_run", "created_at", "expired", "expires_at", "size_in_bytes")
 RELEASE_FIELDS = ("id", "tag_name", "target_commitish", "published_at", "name", "draft",
                   "prerelease", "author", "body")
@@ -81,14 +80,6 @@ def api(path="", *, method="GET", missing_ok=False, attempts=3, revalidate=None)
     return read_with_retries(send, attempts) if method == "GET" else send()
 
 
-def utc(value):
-    try:
-        t = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return t if t.tzinfo is not None else None
-    except (AttributeError, ValueError):
-        return None
-
-
 def expired(release, now, *, rotate=False):
     tag = release.get("tag_name") or ""
     match = TAG.fullmatch(tag)
@@ -96,6 +87,9 @@ def expired(release, now, *, rotate=False):
         return None
     checkpoint, firmware, run, attempt, key, partial = match.groups()
     stage = checkpoint or firmware
+    # Only drafts expire by age. Published firmware needs a verified successor.
+    if firmware and not rotate and not release.get("draft"):
+        return None
     if bool(key) != bool(checkpoint) or bool(partial) != (stage == "packages"):
         return None
     sha = release.get("target_commitish") or ""
@@ -118,9 +112,9 @@ def expired(release, now, *, rotate=False):
 
 def matches_run(run, repo_id, identity, release, *, checkpoint=False):
     path = run.get("path")
-    if path not in (BUILD_PATHS if checkpoint else FIRMWARE_PATHS):
+    if path not in resolver.WORKFLOW_EVENTS or (not checkpoint and path != resolver.FORMAL):
         return False
-    event = "schedule" if path == resolver.PREBUILD else "workflow_dispatch"
+    event = resolver.WORKFLOW_EVENTS[path]
     number, attempt, sha, deadline = identity
     started = utc(run.get("run_started_at"))
     ended = utc(run.get("updated_at"))
@@ -243,8 +237,8 @@ def failed_package_save(steps, *, prebuild, retried):
     # The Release step alone can fail on a successful fallback. Only a failed
     # mandatory downstream step in a failed job proves an unusable publication.
     if not prebuild and not retried and validation in completed:
-        downstream = {"Compare verified components with the previous firmware", "Report package reuse",
-                      "Name the verified firmware bundle", "Save a temporary Actions artifact if publication failed",
+        downstream = {"Compare verified components with the previous firmware",
+                      "Save a temporary Actions artifact if publication failed",
                       "Link the firmware bundle"}
         if any(s["name"] in downstream and s.get("conclusion") == "failure"
                for s in steps[steps.index(by_name[validation]) + 1:]):
@@ -279,16 +273,19 @@ def retry_inputs(steps):
     return refs if marked else None
 
 
-def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
-    """Only a successful build can supersede older products of the same stage."""
-    retry_origins, retry_refs, unknown_inputs = set(), set(), set()
-    legacy_sources = {}
-
+def attempt_reader():
+    """Share attempt records and complete job lists within one inventory only."""
     @lru_cache(maxsize=None)
     def get(path, collection=None):
         if collection:
             return list(pages(path, collection))
         return api(path, missing_ok=True)
+    return get
+
+
+def checkpoint_winners(releases, artifacts, repo_id, now, get, *, rotate=False):
+    """Only a successful build can supersede older products of the same stage."""
+    retry_origins, retry_refs, unknown_inputs = set(), set(), set()
 
     def defer_rotation(reason):
         # An unknown dependency may belong to a different run. Do not
@@ -298,13 +295,13 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
         unknown_inputs.update(resolver.PRODUCERS)
 
     @lru_cache(maxsize=None)
-    def failed_steps(origin, prefix):
+    def failed_steps(origin):
         """None means insufficient evidence. An empty list rules out a failed image job."""
         jobs = get(f"/actions/runs/{origin.run}/attempts/{origin.attempt}/jobs", "jobs")
-        firmware = [j for j in jobs if j.get("name") == prefix + resolver.PRODUCERS["packages"][0]]
+        firmware = [j for j in jobs if j.get("name") == resolver.PRODUCERS["packages"][0]]
         if not firmware:
             # GitHub may omit the nested image job when a prerequisite failed.
-            upstream = {prefix + resolver.PRODUCERS[s][0] for s in resolver.COMPILERS}
+            upstream = {resolver.PRODUCERS[s][0] for s in resolver.COMPILERS}
             if any(j.get("name") in upstream and resolver.completed_job(j, origin, "failure") for j in jobs):
                 return []
         if len(firmware) != 1:
@@ -327,22 +324,18 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
             return None
         if not steps:
             return None
-        # A skipped save receipt alone cannot rule out a failed download
-        # after a cache hit. Require the input marker or evidence of a save.
-        _, save, validation = resolver.PRODUCERS["packages"][1]
+        validation = resolver.PRODUCERS["packages"][1][-1]
         results = [s["conclusion"] for s in steps if s["name"] == validation]
         if len(results) != 1:
             defer_rotation("missing or ambiguous validation step.")
             return None
         if results[0] != "failure":
             return None
-        # Legacy jobs have only the save receipt. It suffices when we can
-        # prove that the job saved a new archive before validation.
+        # A cache hit can pin inputs without saving a new package archive.
         markers = [s["conclusion"] for s in steps if s["name"] == resolver.RETRY_MARKER]
         inputs = [s["conclusion"] for s in steps if s["name"].startswith("Retry inputs ")]
-        saved = any(s["name"] == save and s["conclusion"] == "success" for s in steps)
         valid = (["success"], ["skipped"])
-        if markers not in valid or (inputs not in valid and (inputs or not saved)):
+        if inputs not in valid or markers not in valid or (markers == ["success"] and inputs == ["skipped"]):
             defer_rotation("incomplete download retry evidence.")
             return None
         return retry_inputs(steps)
@@ -351,11 +344,6 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
         if refs is not None:
             retry_origins.add(origin)
             retry_refs.update(refs.values())
-            # Older failed-job retries referenced an earlier source without
-            # recording its ID. Limit this fallback to that run's prior sources.
-            if "source" not in refs:
-                key = (origin.run, origin.sha)
-                legacy_sources[key] = max(legacy_sources.get(key, 0), origin.attempt)
             # Missing usage evidence must not cause an external compiler to rotate.
             unknown_inputs.update({"toolchain", "rust"} - refs.keys())
 
@@ -369,8 +357,7 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
         if not (failed and prebuild) and not resolver.trusted_run(run, origin, str(repo_id)):
             return run, {}
         jobs = get(path + "/jobs", "jobs")
-        prefix = resolver.WORKFLOW_PREFIX[run["path"]]
-        stages = resolver.producers(jobs, origin, prefix, prebuild=prebuild)
+        stages = resolver.producers(jobs, origin, prebuild=prebuild)
         settled = False
         if rotate and not prebuild:
             history = resolver.retry_history(run, origin, str(repo_id), get)
@@ -380,14 +367,14 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
                 settled = history.success is not None
                 # An image-only retry can fail without saving any archive.
                 for later in history.failures:
-                    pin(later, pending_inputs(failed_steps(later, prefix)))
+                    pin(later, pending_inputs(failed_steps(later)))
         if not failed:
             return run, stages
         # A successful image job in a failed run is ambiguous until a later
         # attempt of the same run succeeds. Failed jobs need explicit evidence.
         if not settled:
             stages.pop("packages", None)
-        steps = failed_steps(origin, prefix)
+        steps = failed_steps(origin)
         refs = None
         if not prebuild:
             refs = retry_inputs(steps or []) if settled else pending_inputs(steps)
@@ -493,8 +480,6 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
         for origin, version in versions.items():
             if version > versions[newest] or origin in retry_origins:
                 continue
-            if stage == "source" and origin.attempt <= legacy_sources.get((origin.run, origin.sha), 0):
-                continue
             run = producer(origin)[0]
             if stage == "packages" and run.get("conclusion") == "failure":
                 # A rerun can update the old attempt's updated_at. Order retries by attempt.
@@ -512,10 +497,10 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
         yield stage, newest, backend, kept[backend], older
 
 
-def latest_checkpoints(releases, artifacts, repo_id, now):
+def latest_checkpoints(releases, artifacts, repo_id, now, get):
     """Read verified save times for the four long-lived stages only."""
     return {stage: winner.saved
-            for stage, _, backend, winner, _ in checkpoint_winners(releases, artifacts, repo_id, now)
+            for stage, _, backend, winner, _ in checkpoint_winners(releases, artifacts, repo_id, now, get)
             if unchanged_copy(backend, winner.item)}
 
 
@@ -523,7 +508,8 @@ def checkpoint_rotation(releases, artifacts, repo_id, now):
     # Carry the actual replacement with each candidate. The busy check and
     # retiring other items can take long enough for a surviving copy to change.
     superseded = {}
-    for stage, newest, backend, winner, older in checkpoint_winners(releases, artifacts, repo_id, now, rotate=True):
+    winners = checkpoint_winners(releases, artifacts, repo_id, now, attempt_reader(), rotate=True)
+    for stage, newest, backend, winner, older in winners:
         print(f"Retaining {stage}: {newest.run}/{newest.attempt} ({backend})")
         if not older:
             continue
@@ -536,6 +522,10 @@ def checkpoint_rotation(releases, artifacts, repo_id, now):
 
 def firmware_rotation(releases, repo_id, now):
     """Keep the latest verified Release. GitHub expires temporary firmware artifacts."""
+    published = [r for r in releases if not r.get("draft")
+                 and (r.get("tag_name") or "").startswith("terry-ci-firmware-")]
+    if len(published) < 2:
+        return {}
     verified, untagged, orphaned = {}, {}, {}
 
     def matches_name(name, run, stamp):
@@ -549,9 +539,7 @@ def firmware_rotation(releases, repo_id, now):
         return (utc(run["run_started_at"]).astimezone(BEIJING).date() <= date
                 <= utc(stamp).astimezone(BEIJING).date())
 
-    for r in releases:
-        if not (r.get("tag_name") or "").startswith("terry-ci-firmware-") or r.get("draft"):
-            continue
+    for r in published:
         identity = expired(r, now, rotate=True)
         if not identity:
             continue
@@ -627,9 +615,6 @@ def cleanup(releases, repo_id, now, superseded=None, *, dry_run=False, main_cach
     for listed in releases:
         untagged = ("untagged", listed.get("id")) in superseded
         rotate = untagged or ("release", listed.get("id")) in superseded
-        if ((listed.get("tag_name") or "").startswith("terry-ci-firmware-")
-                and not listed.get("draft") and not rotate):
-            continue
         identity = expired(listed, now, rotate=rotate)
         if not identity or type(listed.get("id")) is not int:
             continue
@@ -690,23 +675,17 @@ ACTIVE_STATES = ("requested", "waiting", "pending", "queued", "in_progress")
 
 
 def build_active(*, formal_only=False):
+    # One paginated repository scan per state, shared by both build paths.
     # Read in_progress last so dispatches leaving the queue remain visible.
-    # Filter on the service, including reruns of old workflows.
     for state in ACTIVE_STATES:
-        for path in FIRMWARE_PATHS if formal_only else BUILD_PATHS:
-            workflow = path.rsplit("/", 1)[-1]
-            event = "schedule" if path == resolver.PREBUILD else "workflow_dispatch"
-            url = f"/actions/workflows/{workflow}/runs?branch=main&event={event}&status={state}&per_page=1"
-            if path == resolver.PREBUILD:
-                active = api(url, missing_ok=True)
-                if active is None:  # New workflow may not yet be registered.
-                    continue
-            else:
-                active = api(url)
-            count = active.get("total_count")
-            if type(count) is not int or count < 0:
-                raise ValueError("Missing active build count.")
-            if count or active.get("workflow_runs"):
+        for run in pages(f"/actions/runs?branch=main&status={state}", "workflow_runs"):
+            path, event = run.get("path"), run.get("event")
+            if (run.get("head_branch") != "main" or run.get("status") not in ACTIVE_STATES
+                    or not isinstance(path, str) or not path or not isinstance(event, str) or not event):
+                raise ValueError("Invalid active workflow run.")
+            if formal_only and path != resolver.FORMAL:
+                continue
+            if resolver.WORKFLOW_EVENTS.get(path) == event:
                 print("Build active, deferring scheduled work.")
                 return True
     return False

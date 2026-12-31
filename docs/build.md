@@ -41,7 +41,7 @@
 | `source-versions.txt`、`apk-origins.json` | 核对源码提交、第三方组件及 APK 版本与来源 |
 | `component-changes.md`、`intel-ucode.tsv` | 查看与上次发布的差异及微码覆盖范围 |
 
-正式固件仅保留最新一份验证通过的 Release。发布失败时，保留上一份有效 Release，备用 Actions 产物由 GitHub 在 7 天后自动清理。连续发布失败时可能暂存多份备用产物。专用镜像另算 SHA-256，以交付时的校验值为准。
+正式固件仅保留最新一份验证通过的 Release。请保留对应的 Actions 运行记录。删除记录后，ZIP 仍可下载，但组件对比和自动清理都会跳过这份发布。发布失败时，保留上一份有效 Release，备用 Actions 产物由 GitHub 在 7 天后自动清理。专用镜像另算 SHA-256，以交付时的校验值为准。
 
 ## 定时任务与检查点
 

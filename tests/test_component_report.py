@@ -172,7 +172,7 @@ class Reports(unittest.TestCase):
 
     def test_llvm_report_distinguishes_an_unused_checkpoint(self):
         workflows = SCRIPTS.parent / ".github/workflows"
-        for name in ("build.yml", "prebuild.yml"):
+        for name in ("build-router.yml", "prebuild.yml"):
             self.assertIn("llvm-status: ${{ needs.rust.outputs.llvm-status }}", (workflows / name).read_text())
         self.assertIn("LLVM_STATUS: ${{ inputs.llvm-status }}", (workflows / "firmware.yml").read_text())
         for status, expected in (("built", "已重新构建"), ("reused", "命中"), ("skipped", "已复用 Rust，无需单独恢复 LLVM"),
@@ -212,12 +212,16 @@ class Reports(unittest.TestCase):
     def test_latest_successful_firmware_reads_verified_manifest_only(self):
         self.cli(self.tmp)
         api = Repo()
-        api.workflow.update(path=".github/workflows/build-router.yml", status="completed", conclusion="success")
+        api.workflow.update(status="completed", conclusion="success")
         report.payload.upload(api, TAG, self.origins, "image.zip", self.baseline)
         del api.blobs[api.objects["image.zip"]["id"]]
         baseline, note = report.previous(api)
         self.assertEqual(baseline, json.loads(self.baseline.read_bytes()))
         self.assertIn("17", note)
+        with patch.object(api, "api", side_effect=report.payload.APIError(404)):
+            self.assertIsNone(report.previous(api)[0])
+        with patch.object(api, "api", side_effect=report.payload.APIError(503)), self.assertRaises(report.payload.APIError):
+            report.previous(api)
         for change in (dict(conclusion="failure"), dict(path="other.yml"), dict(status="in_progress")):
             with patch.dict(api.workflow, change):
                 self.assertIsNone(report.previous(api)[0])
@@ -231,13 +235,13 @@ class Reports(unittest.TestCase):
             self.cli(self.tmp, "--github")
             self.assertIn("无法读取或验证", self.notes.read_text(encoding="utf-8"))
 
-    def test_legacy_release_is_a_graceful_first_baseline(self):
+    def test_missing_component_list_cannot_establish_a_previous_baseline(self):
         api = Repo()
-        api.workflow.update(path=".github/workflows/build-router.yml", status="completed", conclusion="success")
+        api.workflow.update(status="completed", conclusion="success")
         report.payload.upload(api, TAG, self.origins, "image.zip")
         with patch.object(report.payload, "GitHub", return_value=api), patch.object(report, "stage_seconds", return_value={}):
             self.cli(self.tmp, "--github")
-        self.assertIn("尚未记录", self.notes.read_text(encoding="utf-8"))
+        self.assertIn("无法读取或验证", self.notes.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

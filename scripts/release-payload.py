@@ -24,7 +24,7 @@ SHA = r"[0-9a-f]{40}"
 DIGEST = r"[0-9a-f]{64}"
 POSITIVE = r"[1-9][0-9]*"
 PREBUILD = ".github/workflows/prebuild.yml"
-BUILDS = (".github/workflows/build-router.yml", ".github/workflows/build.yml")
+BUILD = ".github/workflows/build-router.yml"
 
 
 class ValidationError(ValueError):
@@ -54,7 +54,7 @@ def tag_origin(tag):
     if m:
         return int(m[1]), int(m[2])
     m = re.fullmatch(fr"terry-ci-checkpoint-(source|toolchain|llvm|rust|packages)-({POSITIVE})-({POSITIVE})-({DIGEST})(?:-({DIGEST}))?", tag)
-    require(m and (not m[5] or m[1] == "packages"), "Invalid CI release tag.")
+    require(m and bool(m[5]) == (m[1] == "packages"), "Invalid CI release tag.")
     return int(m[2]), int(m[3])
 
 
@@ -189,7 +189,7 @@ def source(api, tag, sha, *, previous_firmware=False):
             all((data.get(k) or {}).get("full_name", "").lower() == api.repo.lower() for k in ("repository", "head_repository")),
             "Release producer does not match its repository, commit or attempt.")
     successful = data.get("status") == "completed" and data.get("conclusion") == "success"
-    formal = data.get("event") == "workflow_dispatch" and data.get("path") in BUILDS
+    formal = data.get("event") == "workflow_dispatch" and data.get("path") == BUILD
     checkpoint = tag.startswith("terry-ci-checkpoint-")
     if previous_firmware and (not formal or not successful or checkpoint):
         return None

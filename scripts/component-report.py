@@ -218,14 +218,17 @@ def previous(api):
                 and re.fullmatch(r"terry-ci-firmware-[1-9]\d*-[1-9]\d*", r.get("tag_name", ""))]
     for item in sorted(releases, key=lambda r: r["published_at"], reverse=True):
         tag = item["tag_name"]
-        src = payload.source(api, tag, item["target_commitish"], previous_firmware=True)
+        try:
+            src = payload.source(api, tag, item["target_commitish"], previous_firmware=True)
+        except payload.APIError as exc:
+            if exc.status == 404:  # A published ZIP can outlive its Actions run.
+                continue
+            raise
         if src is None:
             continue
         payload.check_release(item, src)
         payload.check_tag(api, src, True)
         data, _ = payload.sealed(api, item, src)
-        if "components" not in data:
-            return None, "上一个成功发布的固件尚未记录组件清单，本次建立基线。"
         return data["components"], f"与运行 {src['run']} 的第 {src['attempt']} 次尝试对比。"
     return None, "没有可对比的已发布固件，本次建立基线。"
 

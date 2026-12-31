@@ -15,17 +15,16 @@ NOW = datetime(2026, 12, 25, 19, 17, tzinfo=timezone.utc)
 
 class PlanTest(unittest.TestCase):
     def setUp(self):
-        self.active = set()
+        self.active = False
         self.state = "queued"
         self.stamps = {s: NOW - timedelta(days=25) + timedelta(seconds=1) for s in plan.STAGES}
-        def api(path=""):
+        def api(path="", **kwargs):
             if path == "":
                 return {"id": 1489333502, "full_name": plan.storage.REPO}
-            workflow = path.split("/")[3]
-            self.assertIn(workflow, {"build.yml", "build-router.yml"})
-            self.assertIn("branch=main&event=workflow_dispatch&status=", path)
-            status = path.split("&status=")[1].split("&")[0]
-            runs = [{"status": status}] if workflow in self.active and status == self.state else []
+            self.assertTrue(path.startswith("/actions/runs?branch=main&status="))
+            state = parse_qs(urlsplit(path).query)["status"][0]
+            runs = [dict(id=10, path=plan.storage.resolver.FORMAL, event="workflow_dispatch", head_branch="main",
+                         status=state)] if self.active and state == self.state else []
             return {"total_count": len(runs), "workflow_runs": runs}
         self.enterContext(patch.object(plan.storage, "api", side_effect=api))
         self.tip = self.enterContext(patch.object(plan.storage.resolver, "checkout_revision", return_value="b" * 40))
@@ -37,6 +36,8 @@ class PlanTest(unittest.TestCase):
             if key == "workflow_runs":
                 query = parse_qs(urlsplit(path).query)
                 self.assertEqual(query["branch"], ["main"])
+                if query["status"] != ["success"]:
+                    return self.read_pages(path, key)
                 self.assertEqual(query["status"], ["success"])
                 self.since = query["created"]
                 return self.history
@@ -56,7 +57,7 @@ class PlanTest(unittest.TestCase):
         self.history[:] = [dict(common, id=44, path=path, event="schedule" if scheduled else "workflow_dispatch",
                                 repository=repo, head_repository=repo, created_at="2026-12-24T15:55:00Z",
                                 updated_at="2026-12-24T16:05:00Z")]
-        name = plan.storage.resolver.WORKFLOW_PREFIX[path] + plan.storage.resolver.PRODUCERS[stage][0]
+        name = plan.storage.resolver.PRODUCERS[stage][0]
         step = dict(name=label, conclusion="success", completed_at="2026-12-24T16:00:00Z")
         self.jobs[:] = [dict(common, id=45, run_id=44, name=name, steps=[step])]
 
@@ -75,6 +76,19 @@ class PlanTest(unittest.TestCase):
                 text = (ROOT / f".github/workflows/{name}.yml").read_text()
                 self.assertIn("fetch-depth: 0", text)
 
+    def test_inventory_and_weekly_check_share_jobs_only_within_one_plan(self):
+        path = "/actions/runs/44/attempts/2/jobs"
+
+        def inventory(releases, artifacts, repo_id, now, get):
+            self.assertEqual(get(path, "jobs"), self.jobs)
+            return self.stamps
+
+        self.latest.side_effect = inventory
+        self.assertFalse(plan.plan(plan.DAILY, NOW)[0])
+        self.jobs.clear()
+        self.assertTrue(plan.plan(plan.DAILY, NOW)[0])
+        self.assertEqual(sum(call.args[0] == path for call in self.pages.call_args_list), 2)
+
     def test_daily_backfills_a_skipped_week_without_counting_plan_only_or_stale_jobs(self):
         self.assertFalse(plan.plan(plan.DAILY, NOW)[0])
         self.assertEqual(self.since, [">=2026-11-22T16:00:00Z"])
@@ -90,10 +104,9 @@ class PlanTest(unittest.TestCase):
                 self.assertTrue(plan.plan(plan.DAILY, NOW)[0])
         self.history.clear()
         self.assertTrue(plan.plan(plan.DAILY, NOW)[0])
-        for path in plan.storage.FIRMWARE_PATHS:
-            self.add_history(path, "toolchain", "Compute stage fingerprints")
-            self.assertFalse(plan.plan(plan.DAILY, NOW)[0])
-            self.assertTrue(plan.plan(plan.WEEKLY, NOW)[0])
+        self.add_history(plan.storage.resolver.FORMAL, "toolchain", "Compute stage fingerprints")
+        self.assertFalse(plan.plan(plan.DAILY, NOW)[0])
+        self.assertTrue(plan.plan(plan.WEEKLY, NOW)[0])
 
     def test_incomplete_run_history_never_triggers_a_catch_up_build(self):
         self.pages.side_effect = self.read_pages
@@ -107,7 +120,7 @@ class PlanTest(unittest.TestCase):
                 return {"total_count": 0, "artifacts": []}
             if path == "/actions/runs/44/attempts/2/jobs?per_page=100&page=1":
                 return {"total_count": 1, "jobs": self.jobs}
-            if path.startswith("/actions/runs?"):
+            if path.startswith("/actions/runs?") and "status=success" in path:
                 return responses.pop(0)
             return read(path)
 
@@ -151,7 +164,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(self.since, [">=2026-11-29T16:00:00Z"])
 
     def test_late_reruns_and_cross_midnight_steps_count_in_the_week_completed(self):
-        self.add_history(".github/workflows/build.yml", "toolchain", "Compute stage fingerprints")
+        self.add_history(plan.storage.resolver.FORMAL, "toolchain", "Compute stage fingerprints")
         boundary = plan.week_start(NOW)
         run, step = self.history[0], self.jobs[0]["steps"][0]
         run["updated_at"] = (boundary + timedelta(minutes=11)).isoformat()
@@ -159,12 +172,12 @@ class PlanTest(unittest.TestCase):
             run["created_at"] = (boundary - age).isoformat()
             step["completed_at"] = (boundary + timedelta(minutes=10)).isoformat()
             with self.subTest(age=age):
-                self.assertTrue(plan.completed_this_week(NOW))
+                self.assertTrue(plan.completed_this_week(NOW, plan.storage.attempt_reader()))
                 step["completed_at"] = (boundary - timedelta(seconds=1)).isoformat()
-                self.assertFalse(plan.completed_this_week(NOW))
+                self.assertFalse(plan.completed_this_week(NOW, plan.storage.attempt_reader()))
         run["updated_at"] = (boundary - timedelta(seconds=1)).isoformat()
         self.pages.reset_mock()
-        self.assertFalse(plan.completed_this_week(NOW))
+        self.assertFalse(plan.completed_this_week(NOW, plan.storage.attempt_reader()))
         self.pages.assert_called_once()
 
     def test_check_only_when_fresh_and_recheck_upstream_weekly(self):
@@ -192,36 +205,31 @@ class PlanTest(unittest.TestCase):
 
     def test_dispatch_leaving_queue_between_status_reads_is_still_detected(self):
         read = plan.storage.api.side_effect
-        for workflow in ("build.yml", "build-router.yml"):
-            self.active = {workflow}
-            self.state = "queued"
-            # The runner starts after the first status read for this workflow.
-            def move(path=""):
-                response = read(path)
-                if f"/{workflow}/" in path:
-                    self.state = "in_progress"
-                return response
-            with self.subTest(workflow=workflow), patch.object(plan.storage, "api", side_effect=move):
-                self.assertFalse(plan.plan(plan.WEEKLY, NOW)[0])
+        self.active = True
+        def move(path="", **kwargs):
+            response = read(path, **kwargs)
+            if "status=requested" in path:
+                self.state = "in_progress"
+            return response
+        with patch.object(plan.storage, "api", side_effect=move):
+            self.assertFalse(plan.plan(plan.WEEKLY, NOW)[0])
         self.latest.assert_not_called()
 
     def test_dispatch_during_inventory_prevents_refresh(self):
         def inventory(*args):
-            self.active.add("build-router.yml")
+            self.active = True
             return {}
         self.latest.side_effect = inventory
         self.assertFalse(plan.plan(plan.DAILY, NOW)[0])
         self.latest.assert_called_once()
 
     def test_active_build_or_catalog_error(self):
-        for workflow in ("build.yml", "build-router.yml"):
-            self.active = {workflow}
-            for state in ("queued", "in_progress", "pending", "waiting", "requested"):
-                self.state = state
-                for trigger in (plan.DAILY, plan.WEEKLY):
-                    self.assertFalse(plan.plan(trigger, NOW)[0])
+        self.active = True
+        for self.state in ("queued", "in_progress", "pending", "waiting", "requested"):
+            for trigger in (plan.DAILY, plan.WEEKLY):
+                self.assertFalse(plan.plan(trigger, NOW)[0])
         self.latest.assert_not_called()
-        self.active.clear()
+        self.active = False
         self.latest.side_effect = OSError
         with self.assertRaises(OSError):
             plan.plan(plan.DAILY, NOW)

@@ -15,36 +15,38 @@ function Get-BuildRequestJson([string]$Username, [string]$Password) {
     return [regex]::Replace($json, '[^\x00-\x7f]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
 }
 
-function Get-ActiveFirmwareBuild([string]$Gh, [string]$Repo) {
-    # Include retries from the former direct entry, even when queued behind newer runs.
-    $paths = @('.github/workflows/build.yml', '.github/workflows/build-router.yml')
+function Get-ActiveFirmwareBuild([string]$Gh, [string]$Endpoint) {
     $states = @('requested', 'waiting', 'pending', 'queued', 'in_progress')
     $projection = '{total_count, workflow_runs: [.workflow_runs[] | {id, path, status}]}'
+    $failure = '无法确认是否有运行中或排队的正式任务，未提交。请先核对 GitHub Actions。'
     foreach ($state in $states) {
-        $endpoint = "repos/$Repo/actions/runs?branch=main&event=workflow_dispatch&status=$state&per_page=100"
-        $raw = & $Gh api --method GET $endpoint --jq $projection 2>$null
-        $failure = '无法确认是否有运行中或排队的正式任务，未提交。请先核对 GitHub Actions。'
+        $query = "$Endpoint/runs?branch=main&event=workflow_dispatch&status=$state&per_page=1"
+        $raw = & $Gh api --method GET $query --jq $projection 2>$null
         if ($LASTEXITCODE -or !$raw) { throw $failure }
         try { $page = ConvertFrom-Json -InputObject ($raw -join ' ') -ErrorAction Stop } catch { throw $failure }
-        if ($page.workflow_runs -isnot [array] -or "$($page.total_count)" -notmatch '^\d+$' -or
-                $page.total_count -ne $page.workflow_runs.Count) { throw $failure }
-        foreach ($run in $page.workflow_runs) {
-            if (!$run.path -or $states -cnotcontains $run.status -or "$($run.id)" -notmatch '^[1-9]\d*$') { throw $failure }
-            if ($paths -ccontains $run.path) { return "https://github.com/$Repo/actions/runs/$($run.id)" }
-        }
+        if ($page.workflow_runs -isnot [array] -or ($page.total_count -isnot [int] -and $page.total_count -isnot [long]) -or
+                $page.total_count -lt 0) { throw $failure }
+        if (!$page.total_count -and !$page.workflow_runs.Count) { continue }
+        if (!$page.total_count -or $page.workflow_runs.Count -ne 1) { throw $failure }
+        $run = $page.workflow_runs[0]
+        if ($run.path -isnot [string] -or $run.path -cne '.github/workflows/build-router.yml' -or
+                $run.status -isnot [string] -or $states -cnotcontains $run.status -or
+                ($run.id -isnot [int] -and $run.id -isnot [long]) -or $run.id -le 0) { throw $failure }
+        return $run.id
     }
 }
 
 function Submit-FirmwareBuild([string]$gh, [string]$repo, [string]$body) {
-    $existing = Get-ActiveFirmwareBuild $gh $repo
-    if ($existing) { return [pscustomobject]@{ Url = $existing; Submitted = $false } }
     $endpoint = "repos/$repo/actions/workflows/build-router.yml"
+    $runs = "https://github.com/$repo/actions/runs"
+    $existing = Get-ActiveFirmwareBuild $gh $endpoint
+    if ($existing) { return [pscustomobject]@{ Url = "$runs/$existing"; Submitted = $false } }
     # This API version returns the exact run ID. Send the dispatch only once.
     $response = $body | & $gh api --method POST "$endpoint/dispatches" -H 'X-GitHub-Api-Version: 2026-03-10' --input - 2>$null
     if (!$LASTEXITCODE -and $response) {
         try { $detail = ConvertFrom-Json -InputObject ($response -join ' ') -ErrorAction Stop } catch { $detail = $null }
         if ("$($detail.workflow_run_id)" -match '^[1-9]\d*$') {
-            return [pscustomobject]@{ Url = "https://github.com/$repo/actions/runs/$($detail.workflow_run_id)"; Submitted = $true }
+            return [pscustomobject]@{ Url = "$runs/$($detail.workflow_run_id)"; Submitted = $true }
         }
     }
     throw "GitHub 未返回本次运行编号。请先到 https://github.com/$repo/actions/workflows/build-router.yml 核对是否已开始编译，再决定是否重试。"

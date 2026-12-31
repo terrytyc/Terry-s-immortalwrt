@@ -47,10 +47,12 @@ class RotationTest(unittest.TestCase):
             self.deleted.append(path)
             return
         self.assertEqual(method, "GET")
-        if path.startswith("/actions/workflows/"):
+        if path.startswith("/actions/runs?"):
             self.active_checks += 1
-            busy = self.busy_after_listing and self.active_checks > len(storage.BUILD_PATHS) * len(storage.ACTIVE_STATES)
-            return {"total_count": int(busy and "/prebuild.yml/" in path)}
+            busy = self.busy_after_listing and self.active_checks > len(storage.ACTIVE_STATES)
+            runs = [dict(id=7, head_branch="main", event="schedule", status="requested",
+                         path=storage.resolver.PREBUILD)] if busy else []
+            return {"total_count": len(runs), "workflow_runs": runs}
         endpoint = path.split("?")[0]
         if endpoint.startswith("/actions/runs/") and "/attempts/" not in endpoint and endpoint not in self.responses:
             prefix = endpoint + "/attempts/"
@@ -78,9 +80,7 @@ class RotationTest(unittest.TestCase):
         })
         jobs = self.responses.setdefault(url + "/jobs", {"jobs": []})["jobs"]
         name, *steps = STEPS[stage]
-        if not prebuild:
-            name = "build / " + name
-        elif stage == "packages":
+        if prebuild and stage == "packages":
             steps[-1] = "Validate the precompiled packages"
         job = next((j for j in jobs if j["name"] == name), None)
         if job is None:
@@ -124,7 +124,7 @@ class RotationTest(unittest.TestCase):
         return storage.checkpoint_rotation(self.releases, self.artifacts, 123, NOW)
 
     def latest(self):
-        return storage.latest_checkpoints(self.releases, self.artifacts, 123, NOW)
+        return storage.latest_checkpoints(self.releases, self.artifacts, 123, NOW, storage.attempt_reader())
 
     def fail_validation(self, number, *, retry=False, attempt=1):
         path = f"/actions/runs/{number}/attempts/{attempt}"
@@ -134,7 +134,12 @@ class RotationTest(unittest.TestCase):
         steps = job["steps"]
         steps[-1]["conclusion"] = "failure"
         steps.insert(1, dict(steps[0], name=storage.resolver.PACK))
-        steps.append(dict(steps[0], name=storage.resolver.RETRY_MARKER, conclusion="success" if retry else "skipped"))
+        if run["event"] == "workflow_dispatch":
+            source = next((r["id"] for r in self.releases
+                           if r["tag_name"].startswith(f"terry-ci-checkpoint-source-{number}-")), 99)
+            outcome = "success" if retry else "skipped"
+            steps.append(dict(steps[0], name=f"Retry inputs source release/{source} packages none", conclusion=outcome))
+            steps.append(dict(steps[0], name=storage.resolver.RETRY_MARKER, conclusion=outcome))
         return run, job
 
     def test_newer_save_from_rewritten_history_cannot_win_or_displace_a_current_copy(self):
@@ -344,8 +349,7 @@ class RotationTest(unittest.TestCase):
     def test_one_retry_does_not_pin_unrelated_failed_attempts(self):
         self.add("source", 1, 10, age=6)
         self.add("packages", 1, 11, age=6)
-        _, job = self.fail_validation(1, retry=True)
-        job["steps"].append(dict(name="Retry inputs source release/10 packages none", conclusion="success"))
+        self.fail_validation(1, retry=True)
         self.add("source", 1, 12, age=4, attempt=2)
         self.add("packages", 1, 13, age=4, attempt=2, artifact=True)
         latest, _ = self.fail_validation(1, attempt=2)
@@ -354,7 +358,7 @@ class RotationTest(unittest.TestCase):
         self.add("packages", 2, 21)
         self.assertEqual(self.rotation(), {("release", 12), ("artifact", 13)})
 
-    def test_legacy_retry_pins_earlier_source_without_pinning_its_failed_packages(self):
+    def test_download_retry_requires_a_single_unambiguous_source_marker(self):
         self.add("source", 1, 10, age=6)
         self.add("packages", 1, 11, age=6)
         self.fail_validation(1)
@@ -366,8 +370,10 @@ class RotationTest(unittest.TestCase):
         self.add("source", 2, 20)
         self.add("packages", 2, 21)
         self.assertEqual(self.rotation(), {("release", 11)})
-        job["steps"].append(dict(name="Retry inputs source release/10 packages none", conclusion="success"))
-        self.assertEqual(self.rotation(), {("release", 11)})
+        steps = job["steps"]
+        for bad in (steps[:4] + steps[5:], steps + [steps[4]], steps[:4] + [dict(steps[4], conclusion="skipped")] + steps[5:]):
+            with patch.dict(job, steps=bad):
+                self.assertFalse(self.rotation())
 
     def failed_download_without_save(self):
         self.add("toolchain", 1, 10, age=6)
@@ -380,6 +386,7 @@ class RotationTest(unittest.TestCase):
         steps = job["steps"]
         for step in steps[:3]:
             step["conclusion"] = "skipped"
+        steps.pop(4)  # Replace the generated input marker with an actual cache hit below.
         steps.insert(0, dict(name="Restore the compiled packages", conclusion="success"))
         steps.extend([dict(name="Retry inputs source release/20 packages release/12", conclusion="success"),
                       dict(name="Verified toolchain 1/1 release/10", conclusion="skipped"),
@@ -391,14 +398,14 @@ class RotationTest(unittest.TestCase):
     def test_partial_rebuild_without_a_confirmed_save_pins_its_parent(self):
         failed, job = self.failed_download_without_save()
         steps = job["steps"]
-        steps[0]["name"] = storage.resolver.REBUILT_PACKAGES[0]
+        steps[0]["name"] = storage.resolver.REBUILT_PACKAGES
         steps[2]["conclusion"] = "success"
         steps.insert(0, dict(name="Record the compiler tree before building packages", conclusion="success"))
         origin = storage.resolver.Origin(2, 1, failed["head_sha"])
         for status in ("failure", "skipped", "success"):  # Includes a missing output despite step success.
             with self.subTest(status=status), patch.dict(steps[4], conclusion=status):
                 self.assertFalse(self.rotation())
-                self.assertFalse(storage.resolver.producers([job], origin, "build / ", retry=True))
+                self.assertFalse(storage.resolver.producers([job], origin, retry=True))
         with patch.dict(steps[-3], name="Retry inputs source release/20 packages none"):
             self.assertEqual(self.rotation(), {("release", 12)})
 
@@ -471,7 +478,7 @@ class RotationTest(unittest.TestCase):
             with self.subTest(count=len(jobs)), patch.dict(self.responses, {endpoint: {"jobs": jobs}}):
                 self.assertFalse(self.rotation())
         # A proven upstream failure could never have started the image job.
-        upstream = dict(job, name="build / rust / rust", run_attempt=2)
+        upstream = dict(job, name="rust / rust", run_attempt=2)
         self.responses[endpoint] = {"jobs": [upstream]}
         self.assertEqual(len(self.rotation()), 4)
 
@@ -500,7 +507,7 @@ class RotationTest(unittest.TestCase):
         steps = job["steps"]
         self.assertFalse(self.rotation())
         origin = storage.resolver.Origin(2, 1, failed["head_sha"])
-        self.assertFalse(storage.resolver.producers([job], origin, "build / ", retry=True))
+        self.assertFalse(storage.resolver.producers([job], origin, retry=True))
         # Missing compiler IDs are not evidence that older compilers are unused.
         with patch.dict(job, steps=steps[:-2]):
             self.assertFalse(self.rotation())
@@ -533,7 +540,7 @@ class RotationTest(unittest.TestCase):
         self.add("packages", 1, 10, age=4)
         _, job = self.fail_validation(1)
         steps = job["steps"]
-        steps[-2]["conclusion"] = "success"
+        steps[3]["conclusion"] = "success"
         failed = dict(name="Save a temporary Actions artifact if publication failed", conclusion="failure")
         steps.append(failed)
         self.assertFalse(self.rotation())
@@ -630,7 +637,7 @@ class RotationTest(unittest.TestCase):
         self.add("packages", 1, 10, age=5)
         self.add("packages", 2, 20, age=3, artifact=True)
         _, job = self.fail_validation(2)
-        job["steps"][0]["name"] = storage.resolver.REBUILT_PACKAGES[0]
+        job["steps"][0]["name"] = storage.resolver.REBUILT_PACKAGES
         job["steps"].insert(0, dict(job["steps"][0], name="Record the compiler tree before building packages"))
         self.assertFalse(self.rotation())
         self.assertEqual(self.latest(), {"packages": NOW - timedelta(hours=5)})
@@ -646,7 +653,7 @@ class RotationTest(unittest.TestCase):
         self.add("packages", 2, 24, age=25 * 24)
         self.responses[url + "/attempts/1"]["conclusion"] = "failure"
         original = self.responses[url + "/attempts/1/jobs"]["jobs"]
-        rust = next(j for j in original if j["name"] == "build / rust / rust")
+        rust = next(j for j in original if j["name"] == "rust / rust")
         rust["steps"].append(dict(rust["steps"][0], name="Restore llvm 2/1 release/21"))
         self.add("packages", 2, 25, age=25 * 24 - 1, attempt=2)
         self.responses[url] = self.responses[url + "/attempts/2"]
@@ -748,8 +755,10 @@ class RotationTest(unittest.TestCase):
                 (job["steps"][2], {"conclusion": "failure"})]:
             with self.subTest(fields=fields), patch.dict(record, fields):
                 self.assertFalse(self.rotation())
-        with patch.dict(run, path=".github/workflows/build.yml"), patch.dict(job, name="firmware / firmware"):
-            self.assertEqual(self.rotation(), {("release", 10)})
+        with patch.dict(run, path=".github/workflows/build.yml"):
+            self.assertFalse(self.rotation())
+        with patch.dict(job, name="build / firmware / firmware"):
+            self.assertFalse(self.rotation())
 
     def test_tampered_release_does_not_displace_previous_checkpoint(self):
         self.add("toolchain", 1, 10, age=5)
@@ -816,10 +825,10 @@ class RotationTest(unittest.TestCase):
         self.add("rust", 1, 11, age=4, artifact=True)
         self.add("source", 2, 20)
         newest = self.add("rust", 2, 21, artifact=True)
-        first_pass = len(storage.BUILD_PATHS) * len(storage.ACTIVE_STATES)
+        first_pass = len(storage.ACTIVE_STATES)
 
         def change(path="", **kwargs):
-            if path.startswith("/actions/workflows/") and self.active_checks >= first_pass:
+            if path.startswith("/actions/runs?") and self.active_checks >= first_pass:
                 self.responses["/releases/20"] = None
                 self.responses["/actions/artifacts/21"] = dict(newest, expired=True)
             return self.api(path, **kwargs)
@@ -906,7 +915,7 @@ class RotationTest(unittest.TestCase):
             self.delete_tag.assert_not_called()
             self.active_checks, self.busy_after_listing = 0, True
             storage.main()
-            self.assertGreater(self.active_checks, len(storage.BUILD_PATHS) * len(storage.ACTIVE_STATES))
+            self.assertGreater(self.active_checks, len(storage.ACTIVE_STATES))
             self.assertFalse(self.deleted)
             self.delete_tag.assert_not_called()
             self.active_checks, self.busy_after_listing = 0, False

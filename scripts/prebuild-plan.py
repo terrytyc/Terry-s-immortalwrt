@@ -19,7 +19,7 @@ def week_start(now):
     return (local - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def completed_this_week(now):
+def completed_this_week(now, get):
     """A plan-only success provides no evidence that the upstream was checked."""
     start = week_start(now)
     # GitHub filters by the original creation time, even for a rerun up to
@@ -29,7 +29,7 @@ def completed_this_week(now):
     current = storage.resolver.checkout_revision()
     for run in storage.pages("/actions/runs?" + query, "workflow_runs"):
         path = run.get("path")
-        if path not in storage.BUILD_PATHS:
+        if path not in storage.resolver.WORKFLOW_EVENTS:
             continue
         origin = storage.resolver.Origin(run["id"], run["run_attempt"], run["head_sha"])
         created, updated = storage.utc(run.get("created_at")), storage.utc(run.get("updated_at"))
@@ -40,8 +40,8 @@ def completed_this_week(now):
                 or run.get("conclusion") != "success" or not storage.resolver.trusted_run(run, origin, "1489333502")
                 or not storage.resolver.compatible_revision(origin.sha, current)):
             continue
-        name = storage.resolver.WORKFLOW_PREFIX[path] + storage.resolver.PRODUCERS["toolchain"][0]
-        jobs = storage.pages(f"/actions/runs/{origin.run}/attempts/{origin.attempt}/jobs", "jobs")
+        name = storage.resolver.PRODUCERS["toolchain"][0]
+        jobs = get(f"/actions/runs/{origin.run}/attempts/{origin.attempt}/jobs", "jobs")
         for job in jobs:
             if job.get("name") != name or not storage.resolver.completed_job(job, origin):
                 continue
@@ -64,10 +64,11 @@ def plan(schedule, now):
         return False, busy
     if schedule == WEEKLY:
         return True, "每周重新解析稳定版上游和依赖，按阶段指纹复用或重编。"
-    latest = storage.latest_checkpoints(list(storage.pages("/releases")),
-                                        list(storage.pages("/actions/artifacts", "artifacts")), repo["id"], now)
+    get = storage.attempt_reader()
+    latest = storage.latest_checkpoints(storage.pages("/releases"), storage.pages("/actions/artifacts", "artifacts"),
+                                        repo["id"], now, get)
     due = [stage for stage in STAGES if stage not in latest or now - latest[stage] >= storage.resolver.REFRESH_AFTER]
-    if due or not completed_this_week(now):
+    if due or not completed_this_week(now, get):
         # Inventory may have taken many API calls. Recheck only if about to start.
         if storage.build_active(formal_only=True):
             return False, busy

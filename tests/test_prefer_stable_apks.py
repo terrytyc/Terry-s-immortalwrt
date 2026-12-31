@@ -565,11 +565,28 @@ class Policy(unittest.TestCase):
 
         def check(plan):
             updated = {name for name in plan if plan[name] is candidates[name]}
+            self.assertNotEqual(updated, {"sing-box"}, "a working combination makes a baseline trial redundant")
             conflict = "sing-box" in updated and ("conflict" in updated or "helper" not in updated)
             return subprocess.CompletedProcess("", int(conflict), stderr="unsatisfied dependency")
 
         chosen = stable.select_solvable(local, candidates, check, required={"sing-box"})
         self.assertEqual(set(chosen), {"sing-box", "helper"})
+
+    def test_required_only_solution_is_checked_once_and_last(self):
+        names = ("sing-box", "conflict-a", "conflict-b")
+        local = {n: stable.Package(pkg(n), Path(n), "source", "", "") for n in names}
+        candidates = {n: stable.Package(pkg(n), Path(n), "official", "", "") for n in names}
+        trials = []
+
+        def check(plan):
+            updated = {n for n in plan if plan[n] is candidates[n]}
+            trials.append(updated)
+            return subprocess.CompletedProcess("", int(updated != {"sing-box"}), stderr="conflict")
+
+        chosen = stable.select_solvable(local, candidates, check, required={"sing-box"})
+        self.assertEqual(set(chosen), {"sing-box"})
+        self.assertEqual(trials[-1], set(chosen))
+        self.assertEqual(trials.count(set(chosen)), 1)
 
     def test_required_update_needs_helpers_from_both_halves(self):
         names = ("sing-box", "helper-a", "helper-other", "helper-z", "ui")

@@ -33,7 +33,7 @@ def release(stage="firmware", days=32, draft=False):
 def origin(record):
     created = datetime.fromisoformat(record["created_at"])
     return {"id": 17, "run_attempt": 2, "head_sha": SHA, "status": "completed", "repository": {"id": 123},
-            "event": "workflow_dispatch", "head_branch": "main", "path": ".github/workflows/build.yml",
+            "event": "workflow_dispatch", "head_branch": "main", "path": ".github/workflows/build-router.yml",
             "head_repository": {"id": 123}, "run_started_at": (created - timedelta(minutes=2)).isoformat(),
             "updated_at": (created + timedelta(hours=1)).isoformat()}
 
@@ -166,7 +166,7 @@ class CleanupTest(unittest.TestCase):
                 r = release(stage, days, draft)
                 stamp = datetime.fromisoformat(r["published_at"] or r["created_at"])
                 self.assertIsNone(storage.expired(r, stamp + timedelta(days=days, seconds=-1)))
-                self.assertIsNotNone(storage.expired(r, stamp + timedelta(days=days)))
+                self.assertEqual(bool(storage.expired(r, stamp + timedelta(days=days))), draft or stage != "firmware")
 
     def test_fallback_artifact_retention(self):
         action = path.parents[1] / ".github/actions/save-state/action.yml"
@@ -184,7 +184,7 @@ class CleanupTest(unittest.TestCase):
                        {"tag_name": "terry-ci-checkpoint-packages-17-2-" + "a" * 64},
                        {"tag_name": "terry-ci-firmware-17-2-" + "b" * 64}):
             with self.subTest(update=update):
-                self.assertIsNone(storage.expired(dict(release(), **update), NOW))
+                self.assertIsNone(storage.expired(dict(release(), **update), NOW, rotate=True))
         r = release(draft=True)
         self.assertIsNone(storage.expired(dict(r, published_at=r["created_at"]), NOW))
 
@@ -255,13 +255,15 @@ class CleanupTest(unittest.TestCase):
             api.assert_not_called()
         repo = {"id": 123, "private": False, "full_name": storage.REPO}
         env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
-        idle = {"total_count": 0}
-        responses = [repo] + [idle] * len(storage.ACTIVE_STATES) * len(storage.BUILD_PATHS) + [
+        idle = {"total_count": 0, "workflow_runs": []}
+        responses = [repo] + [idle] * 5 + [
             [], {"artifacts": [], "total_count": 0}]
         with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=responses) as api:
             storage.main()
             self.assertEqual(api.call_count, len(responses))
-        with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=[repo, {"total_count": 1}]) as api:
+        active = dict(id=7, path=storage.resolver.PREBUILD, head_branch="main", status="requested", event="schedule")
+        with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=[
+                repo, {"total_count": 1, "workflow_runs": [active]}]) as api:
             storage.main()
             self.assertEqual(api.call_count, 2)
         with patch.dict(os.environ, env), patch.object(storage, "api", return_value=dict(repo, id=124)) as api:
@@ -269,25 +271,42 @@ class CleanupTest(unittest.TestCase):
                 storage.main()
             api.assert_called_once_with()
 
-    def test_prebuild_blocks_cleanup_but_an_unregistered_prebuild_is_optional(self):
-        for count in (None, 0, 1):
-            def api(path, *, missing_ok=False):
-                self.assertRegex(path, r"branch=main&event=(schedule|workflow_dispatch)&status=\w+")
-                if "/prebuild.yml/" in path:
-                    self.assertTrue(missing_ok)
-                    return None if count is None else {"total_count": count}
-                self.assertFalse(missing_ok)
-                return {"total_count": 0}
+    def test_repository_scan_ignores_other_events_and_does_not_block_itself(self):
+        def api(path, **kwargs):
+            state = path.split("status=")[1].split("&")[0]
+            runs = [dict(id=i, path=".github/workflows/" + workflow, head_branch="main", status=state, event=event)
+                    for i, (workflow, event) in enumerate([("check-fixes.yml", "push"), ("cleanup-storage.yml", "schedule"),
+                        ("build-router.yml", "pull_request"), ("build.yml", "workflow_dispatch"), ("prebuild.yml", "schedule")], 1)]
+            return {"total_count": len(runs), "workflow_runs": runs}
+        with patch.object(storage, "api", side_effect=api) as calls:
+            self.assertFalse(storage.build_active(formal_only=True))
+            self.assertEqual([call.args[0] for call in calls.call_args_list],
+                             [f"/actions/runs?branch=main&status={state}&per_page=100&page=1"
+                              for state in ("requested", "waiting", "pending", "queued", "in_progress")])
+            self.assertTrue(storage.build_active())
 
-            with self.subTest(count=count), patch.object(storage, "api", side_effect=api) as calls:
-                self.assertEqual(storage.build_active(), count == 1)
-                self.assertEqual(calls.call_count, 3 if count else 3 * len(storage.ACTIVE_STATES))
+    def test_busy_formal_build_on_second_page_and_invalid_listings(self):
+        run = dict(id=101, path=".github/workflows/build-router.yml", event="workflow_dispatch",
+                   status="requested", head_branch="main")
+        first = [dict(run, id=i, path=".github/workflows/check-fixes.yml") for i in range(1, 101)]
+        with patch.object(storage, "api", side_effect=[dict(total_count=101, workflow_runs=rows)
+                                                       for rows in (first, [run])]) as get:
+            self.assertTrue(storage.build_active(formal_only=True))
+            self.assertEqual(get.call_count, 2)
+        for rows in ([], first[:1] * 2, [dict(run, path=None)], [dict(run, status=None)], [dict(run, event="")]):
+            page = dict(total_count=len(rows) or 1, workflow_runs=rows)
+            with self.subTest(rows=rows), patch.object(storage, "api", return_value=page), \
+                    patch.object(storage.time, "sleep"), self.assertRaises(ValueError):
+                storage.build_active()
 
     def test_all_pending_builds_defer_cleanup(self):
-        for workflow in storage.BUILD_PATHS:
+        for workflow in storage.resolver.WORKFLOW_EVENTS:
             for state in ("requested", "waiting", "pending", "queued", "in_progress"):
                 def active(path, **kwargs):
-                    return {"total_count": int(workflow.split("/")[-1] in path and f"status={state}&" in path)}
+                    event = "schedule" if workflow == storage.resolver.PREBUILD else "workflow_dispatch"
+                    runs = [dict(id=7, path=workflow, head_branch="main", status=state,
+                                 event=event)] if f"status={state}&" in path else []
+                    return {"total_count": len(runs), "workflow_runs": runs}
                 with self.subTest(workflow=workflow, state=state), patch.object(storage, "api", side_effect=active):
                     self.assertTrue(storage.build_active())
 
@@ -295,7 +314,7 @@ class CleanupTest(unittest.TestCase):
         r = release("packages")
         run = dict(origin(r), path=".github/workflows/prebuild.yml", event="schedule")
         self.assertEqual(self.simulate(r, run), [(r["tag_name"], SHA), "release"])
-        for fields in ({"path": ".github/workflows/build.yml"}, {"path": ".github/workflows/other.yml"},
+        for fields in ({"path": ".github/workflows/build-router.yml"}, {"path": ".github/workflows/other.yml"},
                        {"event": "workflow_dispatch"}, {"status": "in_progress"}):
             self.assertFalse(self.simulate(r, dict(run, **fields)))
 
@@ -339,17 +358,23 @@ class CleanupTest(unittest.TestCase):
             r = release()
             self.assertFalse(self.simulate(r, dict(origin(r), path=".github/workflows/prebuild.yml", event=event)))
 
-    def test_both_formal_workflows_share_one_durable_firmware_release(self):
-        old, new, scheduled = self.firmware(1, 7), self.firmware(2, 3), self.firmware(3, 1)
-        scheduled[1].update(path=".github/workflows/prebuild.yml", event="schedule")
-        for paths in [("build", "build-router"), ("build-router", "build")]:
-            old[1]["path"], new[1]["path"] = [f".github/workflows/{name}.yml" for name in paths]
-            with self.subTest(paths=paths), self.firmware_api([old, new, scheduled]):
-                releases = [new[0], scheduled[0], old[0]]
-                self.assertEqual(storage.firmware_rotation(releases, 123, NOW).keys(), {("release", 101)})
-                self.assertFalse(storage.firmware_rotation(releases[1:], 123, NOW))
-                with patch.dict(new[1], conclusion="failure"):
+    def test_only_the_current_formal_workflow_can_replace_firmware(self):
+        old, new = self.firmware(1, 7), self.firmware(2, 3)
+        releases = [new[0], old[0]]
+        with self.firmware_api([old, new]):
+            self.assertEqual(storage.firmware_rotation(releases, 123, NOW).keys(), {("release", 101)})
+            for run in (old[1], new[1]):
+                with patch.dict(run, path=".github/workflows/build.yml"):
                     self.assertFalse(storage.firmware_rotation(releases, 123, NOW))
+            with patch.dict(new[1], conclusion="failure"):
+                self.assertFalse(storage.firmware_rotation(releases, 123, NOW))
+
+    def test_deleted_run_can_neither_replace_nor_retire_published_firmware(self):
+        builds = [self.firmware(1, 40), self.firmware(2, 1)]
+        for number in (1, 2):
+            missing = {f"/actions/runs/{number}/attempts/2": None}
+            with self.subTest(missing=number), self.firmware_api(builds, missing):
+                self.assertFalse(storage.firmware_rotation([r for r, _ in builds], 123, NOW))
 
     def test_latest_verified_release_survives_a_newer_failure_or_incomplete_zip(self):
         old, previous, new, other = builds = [self.firmware(i, days) for i, days in [(1, 6), (2, 5), (3, 2), (4, 1)]]
@@ -373,14 +398,14 @@ class CleanupTest(unittest.TestCase):
                       "workflow_run": {"id": i, "head_sha": SHA, "head_branch": "main",
                                        "repository_id": 123, "head_repository_id": 123}} for i in (2, 3)]
         env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
-        with patch.dict(os.environ, env), patch.object(storage, "build_active", return_value=False), \
+        with patch.dict(os.environ, env), patch.object(storage, "build_active", return_value=False) as busy, \
                 patch.object(storage, "pages", side_effect=[[old], artifacts]), \
                 patch.object(storage, "datetime", wraps=datetime) as clock, \
                 self.firmware_api([(old, run)], {"": {"id": 123, "full_name": storage.REPO}}) as api:
             clock.now.return_value = NOW
             storage.main()
-            self.assertEqual([call.args[0] for call in api.call_args_list if call.args],
-                             ["/actions/runs/1/attempts/2", "/git/ref/tags/" + old["tag_name"]])
+            busy.assert_called_once_with()
+            api.assert_called_once_with()
             self.assertFalse(any(call.kwargs.get("method") == "DELETE" for call in api.call_args_list))
 
     def test_resume_after_tag_deletion_and_failed_release_delete(self):

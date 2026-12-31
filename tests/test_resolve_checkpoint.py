@@ -59,7 +59,7 @@ class History:
                                   "head_repository": {"id": 10}}
         job_name, steps = STEPS[stage]
         self.jobs.setdefault(attempt_key, []).append({
-            "name": "build / " + job_name, "run_id": run_id, "run_attempt": attempt, "head_sha": SHA,
+            "name": job_name, "run_id": run_id, "run_attempt": attempt, "head_sha": SHA,
             "head_branch": "main", "status": "completed", "conclusion": "success",
             "steps": [{"name": n, "conclusion": "success", "started_at": self.time.isoformat(),
                        "completed_at": (self.time + timedelta(minutes=1)).isoformat()} for n in steps],
@@ -81,7 +81,6 @@ class History:
     def prebuild(self, run_id, attempt=1):
         self.runs[run_id, attempt].update(path=".github/workflows/prebuild.yml", event="schedule")
         for job in self.jobs[run_id, attempt]:
-            job["name"] = job["name"].removeprefix("build / ")
             for step in job["steps"]:
                 if step["name"] == "Validate and collect the firmware":
                     step["name"] = "Validate the precompiled packages"
@@ -350,7 +349,7 @@ class CheckpointTest(unittest.TestCase):
         toolchain = (workflows / "toolchain.yml").read_text()
         self.assertIn("llvm-unavailable: ${{ steps.prior.outputs.llvm-unavailable }}", toolchain)
         self.assertIn("value: ${{ jobs.toolchain.outputs.llvm-unavailable }}", toolchain)
-        for workflow in ("build.yml", "prebuild.yml"):
+        for workflow in ("build-router.yml", "prebuild.yml"):
             self.assertIn("llvm-unavailable: ${{ needs.toolchain.outputs.llvm-unavailable == 'true' }}",
                           (workflows / workflow).read_text())
         rust = (workflows / "rust.yml").read_text()
@@ -461,16 +460,6 @@ class CheckpointTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     resolver.checkout_revision()
 
-    def test_previous_format_or_non_ancestor_is_rejected(self):
-        resolver.compatible_revision.cache_clear()
-        self.addCleanup(resolver.compatible_revision.cache_clear)
-        with patch.object(resolver, "git_ok", side_effect=[True, False]) as git:
-            self.assertFalse(resolver.compatible_revision(SHA, SHA))
-            self.assertEqual(git.call_args.args, ("cat-file", "-e", f"{SHA}:scripts/checkpoint-inputs.py"))
-        with patch.object(resolver, "git_ok", return_value=False) as git:
-            self.assertFalse(resolver.compatible_revision("b" * 40, SHA))
-            git.assert_called_once_with("merge-base", "--is-ancestor", "b" * 40, SHA)
-
     def test_rejects_duplicate_expired_foreign_or_current_artifacts(self):
         h = History()
         h.add("rust", 1, 10)
@@ -496,7 +485,7 @@ class CheckpointTest(unittest.TestCase):
                                      (run, "path", ".github/workflows/unverified.yml"), (run, "head_sha", "b" * 40),
                                      (run["repository"], "id", 999), (job, "run_attempt", 1),
                                      (job, "status", "in_progress"), (job, "conclusion", "failure"),
-                                     (job, "name", "firmware / firmware")]:
+                                     (job, "name", "build / firmware / firmware")]:
             with self.subTest(field=field, value=value), patch.dict(record, {field: value}):
                 self.assertFalse(h.select("exact"))
         for step in job["steps"]:
@@ -505,8 +494,8 @@ class CheckpointTest(unittest.TestCase):
         with patch.dict(run, {"conclusion": "failure"}):
             self.assertFalse(h.select("exact"))
             self.assertFalse(h.select("partial"))
-        with patch.dict(run, {"path": ".github/workflows/build.yml"}), patch.dict(job, {"name": "firmware / firmware"}):
-            self.assertEqual(h.select("exact")["packages-id"], 10)
+        with patch.dict(run, {"path": ".github/workflows/build.yml"}):
+            self.assertFalse(h.select("exact"))
 
     def test_partial_is_an_abi_candidate_and_never_an_exact_hit(self):
         h = History()
@@ -904,7 +893,7 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(h.select("exact")["packages-id"], 40)
         self.assertEqual(h.select("partial")["packages-id"], 40)
         with patch.dict(steps[0], name="Rebuild changed LuCI packages from a verified checkpoint"):
-            self.assertEqual(h.select("exact")["packages-id"], 40)
+            self.assertFalse(h.select("exact"))
         for step in steps:
             with self.subTest(step=step["name"]), patch.dict(step, conclusion="skipped"):
                 self.assertFalse(h.select("exact"))
