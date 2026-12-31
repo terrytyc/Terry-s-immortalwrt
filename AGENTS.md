@@ -15,7 +15,9 @@
 3. **Codex Cloud 默认调度通用固件，上传前才在本地副本中加入 PPPoE。** 按[项目技能](.agents/skills/terry-immortalwrt/SKILL.md#设备与拨号)运行 `dispatch_firmware.py`，只将已核实的 `main` SHA 作为 `expected_sha` 传给 `build-router.yml`。不创建请求分支，不提前读取设备，不向 GitHub 发送路由器拨号信息。
 4. 用户明确要求不预置拨号信息时，才能改用无凭据的 `codex-cloud/request-firmware` 入口。手动从 GitHub Actions 打包只用当次表单，两项留空不预置，仅填一项停止，不读取仓库保存的旧拨号设置。
 5. 核对 `workflow_dispatch` 的运行编号、时间和 SHA，给用户正式运行链接。请求成功仅代表已调度。
-6. 跟进正式运行至结束。验收成功后，按[固件上传步骤](.agents/skills/terry-immortalwrt/references/router.md#新固件上传)核验本次 Release 或备用 Actions 产物。默认经 VPS 读取路由器当前 PPPoE。已登记设备同时使用私库加密配置、当前管理员密码哈希和设备标识。临时 IP 交付须显式指定设备代号。仅在本地准备专用镜像并上传至路由器 `/root/`。明确不预置时加 `--as-published` 原样上传。明确不上传则不连接设备、不读取拨号信息。报告公开下载链接、实际远端路径、大小，分别注明原包和上传镜像的 SHA-256。读取、注入、验证或上传失败都停止，不自动改传原包或重编。失败、取消、自检和单纯查进度均不上传。交付不刷机、不重启。只有用户自己刷入专用版且未保留配置时，设备才在首启还原成功后重启一次。
+6. 跟进正式运行至结束。验收成功后，按[固件上传步骤](.agents/skills/terry-immortalwrt/references/router.md#新固件上传)核验本次 Release 或备用 Actions 产物。默认经 VPS 读取路由器当前 PPPoE。已登记设备同时使用私库加密配置、当前管理员密码哈希和设备标识。临时 IP 交付须显式指定设备代号。仅在本地准备专用镜像并上传至路由器 `/root/`。明确不预置时加 `--as-published` 原样上传。明确不上传则不连接设备、不读取拨号信息。报告公开下载链接、实际远端路径、大小，分别注明原包和上传镜像的 SHA-256。读取、注入、验证或上传失败都停止，不自动改传原包或重编。失败、取消、自检和单纯查进度均不上传。默认上传后停止，不刷机、不重启。
+
+仅当用户明确要求刷机时，按项目技能的[刷机与自动还原验收](.agents/skills/terry-immortalwrt/references/flash.md)执行。自动还原版须不保留配置刷入，首启还原成功后设备会再重启一次。
 
 仅在用户明确要求同步配置时按[单文件同步说明](.agents/skills/terry-immortalwrt/references/router.md#同步还原配置)处理指定设备和文件。只推送私库密文，禁止自动抓取整机配置。
 

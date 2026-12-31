@@ -11,7 +11,7 @@
 | --- | --- |
 | [一键更新源码并编译](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build-router.yml) 或 [Build ImmortalWrt](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build.yml) | 选择 `main`，留空拨号和提交校验栏。两个入口共用队列 |
 | [Windows 启动脚本](../Start-Build.cmd) | 安装 GitHub CLI 并登录有写入权限的账户。脚本先查询在途任务，已有任务时返回链接 |
-| 已配置的 Codex Cloud 环境 | 「打包，不上传」只生成并核对通用固件。「打包」在验收通过后准备并上传专用副本，等待手动刷机。「查打包进度」只查询现有任务 |
+| 已配置的 Codex Cloud 环境 | 「打包，不上传」只生成并核对通用固件。「打包」在验收通过后准备并上传专用副本。只有明确要求刷机时才继续[刷入和验收](../.agents/skills/terry-immortalwrt/references/flash.md)。「查打包进度」只查询现有任务 |
 
 如需在自己的仓库运行工作流，请先配置 Actions Secret `PACKAGE_CHECKPOINT_KEY`。使用 32 个随机字节的十六进制表示，供软件包检查点加密与验证使用。密钥只保存在 Secrets 中。
 
