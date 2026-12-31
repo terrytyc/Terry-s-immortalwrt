@@ -170,8 +170,8 @@ class RotationTest(unittest.TestCase):
             self.add(stage, 4, 40 + index, age=3, prebuild=True, artifact=stage == "rust")
         self.add("packages", 5, 50, age=1, artifact=True)
         self.add("source", 5, 51, age=1)
-        self.assertEqual(self.latest(), {s: NOW - timedelta(hours=1 if s in ("packages", "source") else 3)
-                                         for s in STEPS})
+        self.assertEqual(self.latest(), {s: NOW - timedelta(hours=1 if s == "packages" else 3)
+                                         for s in STEPS if s != "source"})
         self.assertFalse(self.deleted)
         self.delete_tag.assert_not_called()
         self.assertEqual(self.rotation(), {("release", i) for i in (40, 44, 90, 91, 92, 93, 94)})
@@ -196,11 +196,15 @@ class RotationTest(unittest.TestCase):
 
     def test_source_survives_one_day_but_rotates_on_a_new_verified_snapshot(self):
         self.add("source", 1, 10, age=6 * 24, prebuild=True)
-        self.assertEqual(self.latest(), {"source": NOW - timedelta(days=6)})
+        with patch.object(storage, "api") as api:
+            self.assertEqual(self.latest(), {})
+            api.assert_not_called()
         storage.cleanup(self.releases, 123, NOW, self.plan())
         self.assertFalse(self.deleted)
         self.add("source", 2, 20, age=24, artifact=True)
-        self.assertEqual(self.latest(), {"source": NOW - timedelta(days=1)})
+        with patch.object(storage, "api") as api:
+            self.assertEqual(self.latest(), {})
+            api.assert_not_called()
         self.assertEqual(self.rotation(), {("release", 10)})
 
     def test_daily_check_rejects_expired_ambiguous_or_replaced_copies(self):
@@ -312,7 +316,7 @@ class RotationTest(unittest.TestCase):
         for i, stage in enumerate(("source", "toolchain", "rust", "packages")):
             self.add(stage, 3, 30 + i)
         self.assertFalse(self.rotation())
-        self.assertEqual(self.latest(), {s: NOW - timedelta(hours=1) for s in ("source", "toolchain", "rust", "packages")})
+        self.assertEqual(self.latest(), {s: NOW - timedelta(hours=1) for s in ("toolchain", "rust", "packages")})
 
         # A retry of this run, not the unrelated success above, releases the pins.
         self.add("packages", 2, 22, age=2, attempt=2, artifact=True)
@@ -423,7 +427,7 @@ class RotationTest(unittest.TestCase):
                        dict(first, run_attempt=2, conclusion=None)):
             with self.subTest(latest=latest), patch.dict(self.responses, {"/actions/runs/1": latest}):
                 self.assertFalse(self.rotation())
-                self.assertEqual(self.latest(), dict.fromkeys(("source", "rust"), NOW - timedelta(hours=1)))
+                self.assertEqual(self.latest(), {"rust": NOW - timedelta(hours=1)})
 
     def test_unverifiable_download_inputs_never_retire_external_copies(self):
         first, job = self.failed_download_without_save()
@@ -795,6 +799,17 @@ class RotationTest(unittest.TestCase):
             self.assertFalse(self.rotation())
         self.artifacts.append(dict(fallback, id=22))
         self.assertFalse(self.rotation())
+
+    def test_only_unchanged_checkpoint_artifacts_are_removed(self):
+        old = self.add("rust", 1, 10, age=7, artifact=True)
+        self.add("rust", 2, 20, age=5, artifact=True)
+        self.add("rust", 3, 30)
+        self.responses["/actions/artifacts/10"] = dict(old, digest="changed")
+        env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
+        with patch.dict(os.environ, env), patch.object(storage, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            storage.main()
+        self.assertEqual(self.deleted, ["/actions/artifacts/20"])
 
     def test_replacements_changed_during_last_busy_check_prevent_deletion(self):
         self.add("source", 1, 10, age=4)

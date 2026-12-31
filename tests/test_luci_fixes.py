@@ -110,54 +110,6 @@ class LuCIRepairs(unittest.TestCase):
                 self.assertIn("renderer: 'canvas'", result)
                 self.assertIn("animation: false", result)
 
-    def test_dashboard_upgrade_requires_a_verified_original_and_output(self):
-        stock, legacy, updated = "stock page", "legacy page", "updated page"
-        spec = fixes.plan("dashboard.htm", stock, legacy)
-        with patch.dict(fixes.VIEWS, {"dashboard.htm": {fixes.digest(stock): fixes.digest(updated)}}):
-            self.assertEqual(fixes.renew_dashboard_plan(spec, legacy, updated),
-                             fixes.plan("dashboard.htm", stock, updated))
-            for page, output in [(legacy * 2, updated), (legacy + " extra", updated), (legacy, "unknown")]:
-                with self.assertRaises(ValueError):
-                    fixes.renew_dashboard_plan(spec, page, output)
-
-    def test_reused_dashboard_poller_renews_original_apk_plan_once(self):
-        legacy = """    function pollDashboardReports(initial) {
-        fetchDashboardData();
-        fetchAllAppTypeStats();
-        if (!initial && !wanFlow && currentTrafficStatsType === 'today')
-            fetchHistoryTrafficData(currentTrafficStatsType);
-    }
-    function syncDashboardPolling() {}
-""" + FITTED
-        updated = oaf.tune_dashboard(legacy)
-        self.assertIn("fetchHistoryTrafficData('days30')", updated)
-        self.assertEqual(oaf.tune_dashboard(updated), updated)
-        self.assertEqual(oaf.tune_dashboard("function syncDashboardPolling() {}"),
-                         "function syncDashboardPolling() {}")
-        stock = 'unmodified APK\n' + WAN
-        known = {fixes.digest(stock): fixes.digest(updated)}
-        with tempfile.TemporaryDirectory() as directory, patch.dict(fixes.VIEWS, {"dashboard.htm": known}):
-            root = Path(directory)
-            view = root / oaf.VIEWS / "dashboard.htm"
-            files = PatchSet(root)
-            for path, text in ((view, legacy), (root / fixes.DISPATCHER, STOCK),
-                               (root / fixes.PUSHBOT, "unrelated")):
-                files.write(path, text)
-            files.commit()
-            files = PatchSet(root)
-            fixes.prepare(files, root, {view: stock}, {view: legacy})
-            files.commit()
-            with self.assertRaisesRegex(ValueError, "Unverified OAF"):
-                fixes.prepare(PatchSet(root), root, {}, {view: updated + "extra"}, reuse=True)
-            for _ in range(2):
-                files = PatchSet(root)
-                fixes.prepare(files, root, {}, {view: updated}, reuse=True)
-                files.write(view, updated)
-                files.commit()
-                spec = json.loads((root / fixes.RULES).read_text())[view.name]
-                self.assertEqual(spec, fixes.plan(view.name, stock, updated))
-                self.assertEqual(fixes.undo_edits(spec, updated), stock)
-
     def test_appending_web_plans_preserves_original_contexts_across_assemblies(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -238,7 +190,7 @@ class LuCIRepairs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             patched = {
-                root / oaf.VIEWS / "dashboard.htm": 'function fetchActiveUsers() id="traffic-source"' + WAN,
+                root / oaf.VIEWS / "dashboard.htm": 'function fetchActiveUsers() id="traffic-source"' + FITTED,
                 root / oaf.VIEWS / "user_status.htm": "toFixed(2) + ' KB/s'",
                 root / oaf.CONTROLLERS / "oaf_dashboard.lua": oaf.MARK * 3 + oaf.TRAFFIC * 2,
                 root / oaf.CONTROLLERS / "oaf_user.lua": oaf.MARK * 2,
@@ -262,12 +214,14 @@ class LuCIRepairs(unittest.TestCase):
             bot.write_text(original)
             oaf.patch(root, install_hook=True)
             view = root / oaf.VIEWS / "dashboard.htm"
-            self.assertEqual(view.read_text(), patched[view].replace(WAN, FITTED))
-            expected = json.loads(plan)
-            expected[view.name]["axis_output"] = fixes.digest(view.read_text())
-            self.assertEqual(json.loads((root / fixes.RULES).read_bytes()), expected)
+            self.assertEqual(view.read_text(), patched[view])
+            self.assertEqual((root / fixes.RULES).read_bytes(), plan)
             oaf.patch(root, install_hook=True)
-            self.assertEqual(json.loads((root / fixes.RULES).read_bytes()), expected)
+            self.assertEqual((root / fixes.RULES).read_bytes(), plan)
+            view.write_text(patched[view] + "unknown change")
+            with self.assertRaisesRegex(ValueError, "original repair plan"):
+                oaf.patch(root, install_hook=True)
+            self.assertEqual((root / fixes.RULES).read_bytes(), plan)
             self.assertIn(fixes.GOOD, bot.read_text())
             self.assertTrue((root / fixes.HELPER).is_file())
 

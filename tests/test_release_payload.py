@@ -184,14 +184,16 @@ class Payloads(unittest.TestCase):
         with patch.dict(self.api.workflow, event="workflow_dispatch"), self.assertRaises(mod.ValidationError):
             self.upload()
 
-    def test_public_repository_cli_and_legacy_download(self):
+    def test_public_repository_cli_requires_current_release_marker(self):
         env = dict(GITHUB_REPOSITORY=self.api.repo, GITHUB_REPOSITORY_ID="123", GH_TOKEN="fixture")
         with patch.dict(os.environ, env), patch.object(mod, "GitHub", return_value=self.api):
             with patch("sys.argv", ["release", "upload", TAG, str(self.src), "--filename", "image.zip"]):
                 mod.main()
             self.assertTrue(self.api.release["body"].startswith("terry-ci-payload-v1 "))
-            self.api.release["body"] = self.api.release["body"].replace("terry-ci-payload-v1", "terry-ci-private-payload-v1")
+            legacy = self.api.release["body"].replace("terry-ci-payload-v1", "terry-ci-private-payload-v1")
             with patch("sys.argv", ["release", "download", "31", str(self.dest)]):
+                with patch.dict(self.api.release, body=legacy), self.assertRaisesRegex(mod.ValidationError, "provenance"):
+                    mod.main()
                 mod.main()
                 self.assertEqual(self.dest.read_bytes(), self.src.read_bytes())
                 for change in ({"id": 321}, {"full_name": "someone/fork"}):

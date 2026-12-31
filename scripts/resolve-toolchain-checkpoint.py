@@ -16,7 +16,7 @@ PREBUILD = ".github/workflows/prebuild.yml"
 WORKFLOW_PREFIX = {".github/workflows/build.yml": "", ".github/workflows/build-router.yml": "build / ", PREBUILD: ""}
 KEY = r"[0-9a-f]{64}"
 NAME = re.compile(rf"checkpoint-(toolchain|llvm|rust|packages)-([1-9][0-9]*)-([1-9][0-9]*)-({KEY})(?:-({KEY}))?")
-COMPILERS = ("toolchain", "rust", "llvm")
+COMPILERS = {"toolchain": "base-ref", "rust": "rust-ref", "llvm": "llvm-ref"}
 PARTIAL_QUERY_LIMIT = 12  # Run attempts examined, not downloaded archives.
 RELEASE_LIFETIME = timedelta(days=30)
 REFRESH_AFTER = timedelta(days=25)
@@ -177,7 +177,7 @@ def release_sha(item, tag, repo, run_id, attempt, published, now):
     if (item.get("name") == tag and is_bot(item.get("author"))
             and item.get("draft") is False and item.get("prerelease") is True
             and published and now - RELEASE_LIFETIME < published <= now
-            and item.get("body") in (f"terry-ci-payload-v1 {origin}", f"terry-ci-private-payload-v1 {origin}")
+            and item.get("body") == f"terry-ci-payload-v1 {origin}"
             and sealed_assets(item.get("assets"))):
         return sha
 
@@ -622,17 +622,14 @@ def select_checkpoint(repo, repo_id, current_run, current_sha, keys, mode, failu
     ordered.extend(sorted(fallback, key=priority, reverse=True))
     for origin, members in ordered:
         for stage, artifact in members.items():
-            field = "base-id" if stage == "toolchain" else stage + "-id"
+            field = COMPILERS[stage]
             if field in selected:
                 continue
-            prefix = "" if stage == "toolchain" else stage + "-"
-            selected.update({field: artifact.id, prefix + "run-id": origin.run, prefix + "attempt": origin.attempt,
-                             prefix + "sha": origin.sha})
             ref = {"id": str(artifact.id), "run": str(origin.run), "sha": origin.sha,
                    "attempt": str(origin.attempt), "key": artifact.key, "stage": stage, "backend": artifact.backend}
             if artifact.manifest:
                 ref["manifest"] = artifact.manifest
-            selected[field.removesuffix("-id") + "-ref"] = json.dumps(ref, separators=(",", ":"))
+            selected[field] = json.dumps(ref, separators=(",", ":"))
     return selected
 
 
@@ -642,7 +639,7 @@ def lookup(keys, mode, read_catalog):
     values = select_checkpoint(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REPOSITORY_ID"],
                                os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"], keys, mode,
                                failures, misses, read_catalog=read_catalog)
-    hits = {stage for stage in keys if values.get("base-id" if stage == "toolchain" else stage + "-id")}
+    hits = {stage for stage in keys if values.get(COMPILERS.get(stage, "packages-id"))}
     missing = set(keys) - hits
     unavailable = missing & set().union(*failures.values())
     # A formal build can defer the LLVM decision until the Rust probe. A
@@ -682,30 +679,24 @@ def lookup(keys, mode, read_catalog):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--packages", action="store_const", dest="mode", const="exact", help="select an exact package build")
-    modes.add_argument("--partial-packages", action="store_const", dest="mode", const="partial",
-                       help="select a candidate requiring offline package dependency verification")
-    modes.add_argument("--package-candidate", action="store_const", dest="mode", const="auto",
-                       help="prefer an exact package build, then look for a partial candidate in the same listings")
-    mode = parser.parse_args().mode or "compilers"
-    if mode == "compilers":
-        keys = {s: os.getenv(k, "") for s, k in zip(COMPILERS, ("CACHE_KEY", "RUST_KEY", "LLVM_KEY"))}
-        values = {"base-id": "", "run-id": "", "attempt": "", "sha": "", "base-ref": "",
-                  "rust-id": "", "rust-run-id": "", "rust-attempt": "", "rust-sha": "", "rust-ref": "",
-                  "llvm-id": "", "llvm-run-id": "", "llvm-attempt": "", "llvm-sha": "", "llvm-ref": "",
-                  "llvm-unavailable": "false"}
-    else:
-        keys = {"packages": os.getenv("PACKAGES_KEY" if mode == "auto" else "CACHE_KEY", "")}
+    parser.add_argument("--package-candidate", action="store_true",
+                        help="prefer an exact package build, then look for a partial candidate in the same listings")
+    packages = parser.parse_args().package_candidate
+    if packages:
+        keys = {"packages": os.getenv("PACKAGES_KEY", "")}
         values = {"run-id": "", "attempt": "", "sha": "", "packages-id": "", "candidate-key": "", "backend": ""}
+    else:
+        keys = {s: os.getenv(k, "") for s, k in zip(COMPILERS, ("CACHE_KEY", "RUST_KEY", "LLVM_KEY"))}
+        values = dict.fromkeys(COMPILERS.values(), "")
+        values["llvm-unavailable"] = "false"
     if (os.environ["GITHUB_REF"] != "refs/heads/main" or not all(re.fullmatch(KEY, key) for key in keys.values())
-            or mode == "auto" and not re.fullmatch(KEY, os.getenv("PARTIAL_KEY", ""))):
+            or packages and not re.fullmatch(KEY, os.getenv("PARTIAL_KEY", ""))):
         raise SystemExit("Invalid checkpoint keys or branch.")
 
-    # Never reuse listings across invocations. An incomplete exact query must
-    # stop here, before considering a partial candidate or a source build.
-    read_catalog = lru_cache(maxsize=2)(catalog)
-    if mode == "auto":
+    if packages:
+        # Share listings only within this query. An incomplete exact query
+        # must stop before considering a partial candidate or a source build.
+        read_catalog = lru_cache(maxsize=2)(catalog)
         mode = "exact"
         result = lookup(keys, mode, read_catalog)
         if not result:
@@ -714,7 +705,7 @@ def main():
         values["mode"] = mode if result else ""
         values.update(result)
     else:
-        values.update(lookup(keys, mode, read_catalog))
+        values.update(lookup(keys, "compilers", catalog))
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         for field, value in values.items():
             print(f"{field}={value}", file=output)

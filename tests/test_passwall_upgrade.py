@@ -89,6 +89,20 @@ class PassWallUpgrade(unittest.TestCase):
         self.assertEqual((self.root / ZH).read_text(), f"{zh_repo} {zh}")
         self.assertEqual((self.root / "extra").read_text(), extra)
 
+    def test_versions_alone_do_not_select_the_intended_release_pair(self):
+        # Both sources have the same main version, but their bytes differ.
+        # Isolate fresh installs from the tagged world created in setUp.
+        dist = (self.repos / "dist/packages.adb").as_uri()
+        for tagged in (False, True):
+            self.root = Path(tempfile.mkdtemp(dir=self.work))
+            tag = "@passwall" if tagged else ""
+            feed = ("@passwall " if tagged else "") + self.feed.as_uri()
+            self.apk("add", "--no-cache", "--initdb", "--no-scripts", "--usermode",
+                     "--repositories-file", "/dev/null", "--repository", dist, "--repository", feed,
+                     MAIN + tag + "=" + NEW + "-r1", ZH + tag + "=" + NEW)
+            selected = [(self.root / name).read_text().split()[0] for name in (MAIN, ZH)]
+            self.assertEqual(selected, ["passwall_luci" if tagged else "dist", "passwall_luci"])
+
     def test_install_tags_keep_native_upgrades_from_downgrading_or_taking_calendar_translation(self):
         self.index("passwall_luci", [(MAIN, "26.12.13-r1"), (ZH, "26.12.13", MAIN)])
         plan = self.apk("--simulate", "upgrade", "--no-self-upgrade")

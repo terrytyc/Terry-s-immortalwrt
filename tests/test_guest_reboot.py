@@ -1,4 +1,4 @@
-"""Exercise weekly second-boot orchestration without launching a VM."""
+"""Exercise PPPoE second-boot orchestration without launching a VM."""
 import importlib.util
 import os
 from pathlib import Path
@@ -16,38 +16,49 @@ checks = (scripts / "check-guest-defaults.sh").read_text()
 
 
 class GuestReboot(unittest.TestCase):
+    def test_only_four_port_release_boot_has_an_expanded_disk(self):
+        with tempfile.TemporaryDirectory() as name, patch.object(guest.shutil, "copyfile"), \
+                patch.object(guest.subprocess, "run") as create, patch.object(guest, "guest_console") as console:
+            disk = Path(name) / "guest.raw"
+            disk.write_bytes(b"fixture")
+            guest.check_boots(disk, "25.12.2", None)
+            self.assertEqual([c.args[2] for c in console.call_args_list], [1, 2, 4])
+            for call in console.call_args_list:
+                args, _, ports, _, mode = call.args
+                self.assertEqual(mode, "full")
+                self.assertEqual(args.count("-netdev"), ports)
+                self.assertEqual(any("format=qcow2," in arg for arg in args), ports == 4)
+            create.assert_called_once()
+            self.assertEqual(int(create.call_args.args[0][-1]), disk.stat().st_size + 128 * 1024**2)
+
     def test_only_synthetic_guest_reuses_one_disposable_overlay_and_nvram(self):
         with tempfile.TemporaryDirectory() as name, patch.object(guest.shutil, "copyfile") as nvram, \
                 patch.object(guest.subprocess, "run") as create, patch.object(guest, "guest_console") as console:
             temp = Path(name)
             disk = temp / "fixture.raw"
             disk.write_bytes(b"untouched")
-            with patch.dict(os.environ, TERRY_REBOOT_TEST="1"):
-                guest.boot(disk, "25.12.2", 2, temp, "a" * 64, injected=False)
-                self.assertEqual(console.call_args.args[-1], "full")
-                self.assertIn(f"if=virtio,format=raw,snapshot=on,file={disk}", console.call_args.args[0])
-                with patch.dict(os.environ, TERRY_REBOOT_TEST="0"):
-                    guest.boot(disk, "25.12.2", 2, temp, "a" * 64, injected=True)
-                    self.assertEqual(console.call_args.args[-1], "injected")
-                create.assert_not_called()
-                console.reset_mock()
-                nvram.reset_mock()
+            guest.boot(disk, "25.12.2", 2, temp, "a" * 64, injected=False)
+            self.assertEqual(console.call_args.args[-1], "full")
+            self.assertIn(f"if=virtio,format=raw,snapshot=on,file={disk}", console.call_args.args[0])
+            create.assert_not_called()
+            console.reset_mock()
+            nvram.reset_mock()
+            guest.boot(disk, "25.12.2", 2, temp, "a" * 64, injected=True)
+            nvram.assert_called_once()
+            create.assert_called_once()
+            self.assertEqual(create.call_args.args[0][-3:], [disk, temp / "disk-2.qcow2", "9"])
+            first, second = (entry.args for entry in console.call_args_list)
+            self.assertEqual(first[-1], "injected seed")
+            self.assertEqual(second[-1], "injected verify")
+            self.assertEqual(first[:-1], second[:-1])
+            self.assertIn(f"if=virtio,format=qcow2,file={temp}/disk-2.qcow2", first[0])
+            self.assertIn("-no-reboot", first[0])
+            console.reset_mock()
+            console.side_effect = SystemExit("shutdown failed")
+            with self.assertRaisesRegex(SystemExit, "shutdown failed"):
                 guest.boot(disk, "25.12.2", 2, temp, "a" * 64, injected=True)
-                nvram.assert_called_once()
-                create.assert_called_once()
-                self.assertEqual(create.call_args.args[0][-3:], [disk, temp / "disk-2.qcow2", "9"])
-                first, second = (entry.args for entry in console.call_args_list)
-                self.assertEqual(first[-1], "injected seed")
-                self.assertEqual(second[-1], "injected verify")
-                self.assertEqual(first[:-1], second[:-1])
-                self.assertIn(f"if=virtio,format=qcow2,file={temp}/disk-2.qcow2", first[0])
-                self.assertIn("-no-reboot", first[0])
-                console.reset_mock()
-                console.side_effect = SystemExit("shutdown failed")
-                with self.assertRaisesRegex(SystemExit, "shutdown failed"):
-                    guest.boot(disk, "25.12.2", 2, temp, "a" * 64, injected=True)
-                console.assert_called_once()
-                self.assertEqual(disk.read_bytes(), b"untouched")
+            console.assert_called_once()
+            self.assertEqual(disk.read_bytes(), b"untouched")
 
     def test_guest_must_acknowledge_profile_and_exit_cleanly(self):
         for mode, marker, status in (("seed", True, 0), ("seed", True, 1), ("verify", True, 0),
@@ -89,7 +100,7 @@ uci() {
     esac
 }
 """
-        script += checks[checks.index('if [ "$4" = injected ]'):checks.index("check stable-apk-feeds ")]
+        script += checks[checks.index('if [ "$4" = injected ]'):checks.index("# Package, application")]
         script = script.replace("/proc/sys/kernel/random/boot_id", "boot").replace("/etc/.terry-boot-probe", "last")
         script = script.replace("/proc/sys/net/ipv4/tcp_congestion_control", "live").replace("/usr/share/v2ray/", "")
         with tempfile.TemporaryDirectory() as name:
@@ -108,6 +119,7 @@ uci() {
                 if fault:
                     self.assertIn("TERRY_FAIL persistence-" + fault, result.stdout.splitlines())
 
+            run("", "profile")
             run("seed")
             self.assertEqual((temp / "commits").read_text().splitlines(),
                              ["network", "dhcp", "firewall", "terry_performance"])

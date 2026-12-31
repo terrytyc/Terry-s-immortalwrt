@@ -129,7 +129,6 @@ end
 
 local function exact(path, spec, text)
 	local old = hash(path)
-	if path == dashboard and spec.axis_output == old then return nil, old end
 	for _, fixed in pairs(spec.hashes) do
 		if fixed == old then return nil, old end
 	end

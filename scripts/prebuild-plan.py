@@ -1,10 +1,8 @@
 """Choose when to re-resolve stable sources without provisioning a firmware image."""
 from datetime import datetime, timedelta, timezone
-import http.client
 import importlib.util
 import os
 from pathlib import Path
-import sys
 from urllib.parse import urlencode
 
 spec = importlib.util.spec_from_file_location("storage", Path(__file__).with_name("cleanup-release-storage.py"))
@@ -13,30 +11,25 @@ spec.loader.exec_module(storage)
 STAGES = ("toolchain", "llvm", "rust", "packages")
 WEEKLY = "17 19 * * 4"
 DAILY = "17 19 * * 0-3,5-6"
-WEEKLY_BOOT = "Verified weekly second boot"
 
 
-def week_start(now, *, boot=False):
+def week_start(now):
     local = now.astimezone(storage.BEIJING)
-    # Formal second-boot tests use calendar weeks. Upstream checks start on Friday.
-    first_day = 0 if boot else 4
-    days = (local.weekday() - first_day) % 7
+    days = (local.weekday() - 4) % 7
     return (local - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def completed_this_week(now, *, boot=False):
+def completed_this_week(now):
     """A plan-only success provides no evidence that the upstream was checked."""
-    start = week_start(now, boot=boot)
+    start = week_start(now)
     # GitHub filters by the original creation time, even for a rerun up to
     # 30 days later. Allow two more days for a build crossing the boundary.
     since = (start - timedelta(days=32)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     query = urlencode({"branch": "main", "status": "success", "created": ">=" + since})
-    stage = "packages" if boot else "toolchain"
-    label = WEEKLY_BOOT if boot else "Compute stage fingerprints"
     current = storage.resolver.checkout_revision()
     for run in storage.pages("/actions/runs?" + query, "workflow_runs"):
         path = run.get("path")
-        if path not in (storage.FIRMWARE_PATHS if boot else storage.BUILD_PATHS):
+        if path not in storage.BUILD_PATHS:
             continue
         origin = storage.resolver.Origin(run["id"], run["run_attempt"], run["head_sha"])
         created, updated = storage.utc(run.get("created_at")), storage.utc(run.get("updated_at"))
@@ -47,25 +40,17 @@ def completed_this_week(now, *, boot=False):
                 or run.get("conclusion") != "success" or not storage.resolver.trusted_run(run, origin, "1489333502")
                 or not storage.resolver.compatible_revision(origin.sha, current)):
             continue
-        name = storage.resolver.WORKFLOW_PREFIX[path] + storage.resolver.PRODUCERS[stage][0]
+        name = storage.resolver.WORKFLOW_PREFIX[path] + storage.resolver.PRODUCERS["toolchain"][0]
         jobs = storage.pages(f"/actions/runs/{origin.run}/attempts/{origin.attempt}/jobs", "jobs")
         for job in jobs:
             if job.get("name") != name or not storage.resolver.completed_job(job, origin):
                 continue
             for step in job.get("steps") or []:
-                if step.get("name") == label and step.get("conclusion") == "success":
+                if step.get("name") == "Compute stage fingerprints" and step.get("conclusion") == "success":
                     finished = storage.utc(step.get("completed_at"))
                     if finished and max(start, created) <= finished <= updated:
                         return True
     return False
-
-
-def reboot_due(now):
-    try:
-        return not completed_this_week(now, boot=True)
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
-        print("::warning::Weekly boot history unavailable. Running the extra boot check.")
-        return True
 
 
 def plan(schedule, now):
@@ -92,13 +77,7 @@ def plan(schedule, now):
     return False, "四个长期检查点均未满 25 天，今天无需编译。"
 
 
-if __name__ == "__main__" and sys.argv[1:] == ["--reboot"]:
-    if (os.environ["GITHUB_REPOSITORY"] != storage.REPO or os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"
-            or os.environ["GITHUB_REF"] != "refs/heads/main"):
-        raise SystemExit("Expected trusted formal build.")
-    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
-        print("TERRY_REBOOT_TEST=" + str(int(reboot_due(datetime.now(timezone.utc)))), file=out)
-elif __name__ == "__main__":
+if __name__ == "__main__":
     if (os.environ["GITHUB_REPOSITORY"] != storage.REPO or os.environ["GITHUB_EVENT_NAME"] != "schedule"
             or os.environ["GITHUB_REF"] != "refs/heads/main"):
         raise SystemExit("Expected trusted main schedule.")

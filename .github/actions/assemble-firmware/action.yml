@@ -88,7 +88,6 @@ runs:
         make -C "$SOURCE_DIR" -j"$(nproc)" target/install V=s
 
     - name: Validate and collect the firmware
-      id: delivery
       env:
         PPPOE_EXPECTED_FILE: ${{ github.event.inputs.pppoe_username != '' && format('{0}/.terry-pppoe-checksum', runner.temp) || '' }}
       shell: bash
@@ -102,14 +101,17 @@ runs:
           exit 1
         fi
         image=${images[0]}
-        python3 "$GITHUB_WORKSPACE/scripts/normalize-image-gpt.py" "$image"
         release=$(sed -n 's/^CONFIG_VERSION_NUMBER="\([0-9.]*\)"$/\1/p' "$SOURCE_DIR/.config")
         bash "$GITHUB_WORKSPACE/scripts/verify-firmware.sh" "$image" "${manifests[0]}" "$release" \
           "$RUNNER_TEMP/intel-ucode" "$RUNNER_TEMP/passwall-geo"
         artifact="$RUNNER_TEMP/firmware-artifact"
         build_date=$(TZ=Asia/Shanghai date +%F)
-        bash "$GITHUB_WORKSPACE/scripts/collect-firmware.sh" "$image" "${manifests[0]}" \
-          "$SOURCE_DIR/.terry-source-versions" "$artifact" "$build_date"
+        name=$(bash "$GITHUB_WORKSPACE/scripts/collect-firmware.sh" "$image" "${manifests[0]}" \
+          "$SOURCE_DIR/.terry-source-versions" "$artifact" "$build_date")
+        echo "FIRMWARE_NAME=$name" >> "$GITHUB_ENV"
+        # Releases use attempt-specific tags. Actions artifacts share a run.
+        if (( GITHUB_RUN_ATTEMPT > 1 )); then name="$name-attempt-$GITHUB_RUN_ATTEMPT"; fi
+        echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
         cat "$RUNNER_TEMP"/{intel-ucode,passwall-geo}/version.txt >> "$artifact/source-versions.txt"
         cp "$RUNNER_TEMP/intel-ucode"/intel-ucode.{license,tsv} "$artifact/"
         python3 "$GITHUB_WORKSPACE/scripts/verify-apk-origins.py" \

@@ -46,8 +46,6 @@ def check_archive(ok, message):
 def checkpoint_cipher():
     # The archive contains OpenWrt signing keys. Never pass the wrapping key to build tools.
     key = os.environ.pop("PACKAGE_CHECKPOINT_KEY", "")
-    if not key and os.environ["GITHUB_REPOSITORY_VISIBILITY"] == "private":
-        return None
     require(re.fullmatch(r"[0-9a-fA-F]{64}", key), "Missing or invalid package checkpoint secret.")
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     return AESGCM(bytes.fromhex(key))
@@ -58,10 +56,6 @@ def open_archive(archive):
     cipher = checkpoint_cipher()
     length = archive.stat().st_size
     with archive.open("rb") as stream:
-        if cipher is None:
-            check_archive(0 < length <= MAX_ARCHIVE, "Invalid package archive size.")
-            yield stream
-            return
         from cryptography.exceptions import InvalidTag
         check_archive(0 < length - NONCE_SIZE - TAG_SIZE <= MAX_ARCHIVE, "Invalid sealed package archive size.")
         nonce = stream.read(NONCE_SIZE)
@@ -197,11 +191,13 @@ def source_receipt(tree):
     if not path.exists():
         return None
     receipt = json.loads(path.read_bytes())
-    require(receipt["schema"] == 1 and HEX_KEY.fullmatch(receipt["partial_key"]), "Invalid package input receipt.")
+    require(receipt.keys() <= {"schema", "partial_key", "leaves", "standalone"} and receipt["schema"] == 1
+            and HEX_KEY.fullmatch(receipt["partial_key"]), "Invalid package input receipt.")
     require(os.environ.get("PARTIAL_KEY", receipt["partial_key"]) == receipt["partial_key"], "Wrong partial key.")
     selected = set((tree.root / ".config").read_text().splitlines())
     seen = set()
     for target, leaf in receipt["leaves"].items():
+        require(leaf.keys() <= {"assets", "packages", "version"}, "Unexpected independent package inputs.")
         require(HEX_KEY.fullmatch(leaf["assets"]), "Invalid package asset digest.")
         names = leaf["packages"]
         if target == XRAY:
@@ -222,12 +218,6 @@ def source_receipt(tree):
             require((name == app or re.fullmatch("luci-i18n-" + re.escape(app.removeprefix("luci-app-")) + r"-[a-z0-9-]+", name))
                     and any("CONFIG_PACKAGE_" + name + "=" + value in selected for value in ("y", "m")),
                     "Unknown or unselected LuCI output.")
-        if "git_versions" in leaf:
-            versions = leaf["git_versions"]
-            require(target.startswith("package/feeds/luci/") and "version" not in leaf
-                    and isinstance(versions, dict) and versions.keys() == set(names) and all(re.fullmatch(
-                        r"(?:0|[0-9]{2}\.[0-9]{3}\.[0-9]{5}~[0-9a-f]{7,40})", v) for v in versions.values()),
-                    "Invalid generated LuCI package versions.")
         seen.update(names)
     return receipt
 
@@ -300,26 +290,15 @@ def produced_by(tree, target, packages, inventory, *, check=require):
     return owned
 
 
-def exact_inputs(receipt):
-    # Older producers used this same partition of all selected inputs for
-    # both keys. Reconstruct their exact receipt, never a partial match.
-    if "exact_inputs" not in receipt:
-        return receipt
-    prior = receipt["exact_inputs"]
-    require(set(prior) == {"partial_key", "leaves"} and HEX_KEY.fullmatch(prior["partial_key"])
-            and isinstance(prior["leaves"], dict), "Invalid exact package inputs.")
-    return {k: v for k, v in receipt.items() if k != "exact_inputs"} | prior
-
-
 def changed_leaves(old, fresh):
-    check_archive(fresh and old["schema"] == fresh["schema"] and old["partial_key"] == fresh["partial_key"]
+    check_archive(fresh and old.keys() == fresh.keys() and old["schema"] == fresh["schema"]
+                  and old["partial_key"] == fresh["partial_key"]
                   and old["leaves"].keys() == fresh["leaves"].keys(), "Incompatible package inputs or leaf set.")
     changed = {}
     for target, leaf in fresh["leaves"].items():
         previous = old["leaves"][target]
         check_archive(previous["packages"] == leaf["packages"], "Independent package selection changed.")
-        check_archive(("version" in previous) == ("version" in leaf), "Package version policy changed.")
-        check_archive(("git_versions" in previous) == ("git_versions" in leaf), "LuCI revision policy changed.")
+        check_archive(previous.keys() == leaf.keys(), "Package version policy changed.")
         if previous != leaf:
             changed[target] = leaf["packages"]
     check_archive(changed, "No changed package inputs account for this partial candidate.")
@@ -345,7 +324,6 @@ def rebuild_leaves(tree, changed, inventory, leaves):
             # Only the main APK uses PKG_VERSION/PKG_RELEASE. Translation
             # versions remain tied to the unchanged LuCI build rules.
             expected_versions[app] = leaves[target]["version"]
-        expected_versions.update(leaves[target].get("git_versions", {}))
         metadata = [app + ".default.install", app + ".default.install.flags"]
         metadata.extend(name + suffix for name in packages for suffix in (".provides", ".version"))
         for name in metadata:
@@ -412,8 +390,7 @@ def save(tree, archive, baseline, *, refresh=False):
         # Never replace a usable signed parent with a partial build whose
         # inputs or signing inventory cannot be verified.
         require(tree.signed and receipt and receipt["leaves"], "Missing signed package inputs for checkpoint refresh.")
-        exact = exact_inputs(receipt)
-        material = json.dumps([exact["partial_key"], exact["leaves"]], sort_keys=True, separators=(",", ":"))
+        material = json.dumps([receipt["partial_key"], receipt["leaves"]], sort_keys=True, separators=(",", ":"))
         require(hashlib.sha256(material.encode()).hexdigest() == before["key"],
                 "Rebuilt package inputs disagree with the current full package key.")
         require(before.get("receipt_sha256") == file_digest(tree.root / ".terry-package-inputs.json"),
@@ -461,12 +438,11 @@ def save(tree, archive, baseline, *, refresh=False):
             require(proc.wait() == 0, "Package compression failed.")
         length = Path(tmp).stat().st_size
         require(length <= MAX_ARCHIVE, "Compressed package checkpoint exceeds 768 MiB.")
-        if cipher is not None:
-            nonce = os.urandom(NONCE_SIZE)
-            sealed = cipher.encrypt(nonce, Path(tmp).read_bytes(), ARCHIVE_CONTEXT)
-            with Path(tmp).open("wb") as out:
-                out.write(nonce)
-                out.write(sealed)
+        nonce = os.urandom(NONCE_SIZE)
+        sealed = cipher.encrypt(nonce, Path(tmp).read_bytes(), ARCHIVE_CONTEXT)
+        with Path(tmp).open("wb") as out:
+            out.write(nonce)
+            out.write(sealed)
         os.replace(tmp, archive)
         print(f"Saved package checkpoint ({length // MIB} MiB compressed).")
     finally:
@@ -497,8 +473,7 @@ def restore(tree, archive, partial=False):
                                   "Partial restore requires a different full key and an APK inventory.")
                     changed = changed_leaves(header["package_inputs"], fresh)
                 if "package_inputs" in header:
-                    check_archive(fresh and (partial or fresh == header["package_inputs"] or
-                                             exact_inputs(fresh) == header["package_inputs"]),
+                    check_archive(fresh and (partial or fresh == header["package_inputs"]),
                                   "Package input receipt changed.")
                     check_archive(header["effective_config"] == effective_config(tree.root),
                                   "Incompatible effective package configuration.")
@@ -553,9 +528,6 @@ def restore(tree, archive, partial=False):
         for target, packages in changed.items():
             owned = produced_by(tree, target, packages, inventory, check=check_archive)
             prior = header["package_inputs"]["leaves"][target]
-            if "git_versions" in prior:
-                check_archive(all(a["version"] == prior["git_versions"].get(a["name"]) for a in owned.values()),
-                              "Prior LuCI package version does not match the signed inputs.")
             if "version" in prior:
                 app = PurePosixPath(target).name
                 check_archive(all(a["version"] == prior["version"] for a in owned.values() if a["name"] == app),
@@ -602,7 +574,6 @@ def try_restore(tree, archive, *, partial):
 
 
 def main():
-    require(os.environ.get("GITHUB_REPOSITORY_VISIBILITY") in {"public", "private"}, "Unknown repository visibility.")
     require(re.fullmatch(r"[0-9a-f]{64}", os.environ.get("PACKAGES_KEY", "")), "Invalid package key.")
     tree = Tree()
     action, *args = sys.argv[1:]

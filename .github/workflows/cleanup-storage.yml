@@ -11,6 +11,7 @@ on:
         default: false
   # Daily cleanup also rotates scheduled checkpoints. A no-op prebuild should not trigger another cleanup.
   workflow_run:
+    # Earlier direct builds can still be retried under their original name.
     workflows: ["一键更新源码并编译", "Build ImmortalWrt"]
     types: [completed]
     branches: [main]

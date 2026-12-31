@@ -60,15 +60,12 @@ class PlanTest(unittest.TestCase):
         step = dict(name=label, conclusion="success", completed_at="2026-12-24T16:00:00Z")
         self.jobs[:] = [dict(common, id=45, run_id=44, name=name, steps=[step])]
 
-    def test_history_rewrite_invalidates_both_weekly_markers(self):
+    def test_history_rewrite_invalidates_weekly_check(self):
         self.compatible.return_value = False
         self.assertTrue(plan.plan(plan.DAILY, NOW)[0])
         self.compatible.assert_called_once_with("a" * 40, "b" * 40)
-        self.add_history(".github/workflows/build-router.yml", "packages", plan.WEEKLY_BOOT)
-        self.assertTrue(plan.reboot_due(NOW))
         self.assertFalse(any("/jobs" in call.args[0] for call in self.pages.call_args_list))
         self.tip.side_effect = ValueError("history unavailable")
-        self.assertTrue(plan.reboot_due(NOW))
         with self.assertRaises(ValueError):
             plan.plan(plan.DAILY, NOW)
 
@@ -123,10 +120,6 @@ class PlanTest(unittest.TestCase):
                 with self.subTest(total=invalid["total_count"]), self.assertRaises(ValueError):
                     plan.plan(plan.DAILY, NOW)
                 self.assertFalse(responses)
-            # The second-boot check remains conservative on unavailable history.
-            responses[:] = [missing] * 3
-            self.assertTrue(plan.reboot_due(NOW))
-            self.assertFalse(responses)
             responses[:] = [missing, {"total_count": 1, "workflow_runs": self.history}]
             self.assertFalse(plan.plan(plan.DAILY, NOW)[0])
             self.assertFalse(responses)
@@ -147,7 +140,7 @@ class PlanTest(unittest.TestCase):
             next(self.read_pages("/actions/runs?branch=main", "workflow_runs"))
         self.assertEqual(get.call_count, 6)
 
-    def test_monday_resets_only_boot_and_friday_resets_upstream_even_across_years(self):
+    def test_friday_resets_upstream_even_across_years(self):
         monday = datetime(2026, 12, 27, 16, tzinfo=timezone.utc)
         friday = datetime(2026, 12, 31, 16, tzinfo=timezone.utc)
         self.stamps.update({s: NOW for s in plan.STAGES})
@@ -156,48 +149,23 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(self.since, [">=2026-11-22T16:00:00Z"])
         self.assertTrue(plan.plan(plan.DAILY, friday + timedelta(days=1))[0])
         self.assertEqual(self.since, [">=2026-11-29T16:00:00Z"])
-        self.add_history(".github/workflows/build-router.yml", "packages", plan.WEEKLY_BOOT)
-        self.assertFalse(plan.reboot_due(monday - timedelta(seconds=1)))
-        self.assertTrue(plan.reboot_due(monday))
-        self.history[0]["updated_at"] = (monday + timedelta(minutes=11)).isoformat()
-        self.jobs[0]["steps"][0]["completed_at"] = monday.isoformat()
-        self.assertFalse(plan.reboot_due(friday))
-        self.assertEqual(self.since, [">=2026-11-25T16:00:00Z"])
 
     def test_late_reruns_and_cross_midnight_steps_count_in_the_week_completed(self):
-        for boot, stage, label in ((False, "toolchain", "Compute stage fingerprints"),
-                                   (True, "packages", plan.WEEKLY_BOOT)):
-            self.add_history(".github/workflows/build.yml", stage, label)
-            boundary = plan.week_start(NOW, boot=boot)
-            run, step = self.history[0], self.jobs[0]["steps"][0]
-            run["updated_at"] = (boundary + timedelta(minutes=11)).isoformat()
-            for age in (timedelta(minutes=5), timedelta(days=29)):
-                run["created_at"] = (boundary - age).isoformat()
-                step["completed_at"] = (boundary + timedelta(minutes=10)).isoformat()
-                with self.subTest(boot=boot, age=age):
-                    self.assertTrue(plan.completed_this_week(NOW, boot=boot))
-                    step["completed_at"] = (boundary - timedelta(seconds=1)).isoformat()
-                    self.assertFalse(plan.completed_this_week(NOW, boot=boot))
-            run["updated_at"] = (boundary - timedelta(seconds=1)).isoformat()
-            self.pages.reset_mock()
-            self.assertFalse(plan.completed_this_week(NOW, boot=boot))
-            self.pages.assert_called_once()
-
-    def test_weekly_boot_requires_a_successful_formal_marker(self):
-        self.assertTrue(plan.reboot_due(NOW))
-        self.assertEqual(self.since, [">=2026-11-18T16:00:00Z"])
-        for path in plan.storage.FIRMWARE_PATHS:
-            self.add_history(path, "packages", plan.WEEKLY_BOOT)
-            self.assertFalse(plan.reboot_due(NOW))
-            self.jobs[0]["steps"][0]["conclusion"] = "skipped"
-            self.assertTrue(plan.reboot_due(NOW))
-        self.pages.side_effect = OSError
-        self.assertTrue(plan.reboot_due(NOW))
-        with self.assertRaises(OSError):
-            plan.plan(plan.DAILY, NOW)
-        workflow = (ROOT / ".github/workflows/firmware.yml").read_text()
-        self.assertIn("name: " + plan.WEEKLY_BOOT, workflow)
-        self.assertIn("env.TERRY_REBOOT_TEST == '1'", workflow)
+        self.add_history(".github/workflows/build.yml", "toolchain", "Compute stage fingerprints")
+        boundary = plan.week_start(NOW)
+        run, step = self.history[0], self.jobs[0]["steps"][0]
+        run["updated_at"] = (boundary + timedelta(minutes=11)).isoformat()
+        for age in (timedelta(minutes=5), timedelta(days=29)):
+            run["created_at"] = (boundary - age).isoformat()
+            step["completed_at"] = (boundary + timedelta(minutes=10)).isoformat()
+            with self.subTest(age=age):
+                self.assertTrue(plan.completed_this_week(NOW))
+                step["completed_at"] = (boundary - timedelta(seconds=1)).isoformat()
+                self.assertFalse(plan.completed_this_week(NOW))
+        run["updated_at"] = (boundary - timedelta(seconds=1)).isoformat()
+        self.pages.reset_mock()
+        self.assertFalse(plan.completed_this_week(NOW))
+        self.pages.assert_called_once()
 
     def test_check_only_when_fresh_and_recheck_upstream_weekly(self):
         self.assertFalse(plan.plan(plan.DAILY, NOW)[0])

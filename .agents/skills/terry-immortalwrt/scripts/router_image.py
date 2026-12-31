@@ -24,10 +24,6 @@ gpt = project_script("normalize-image-gpt")
 provision = project_script("provision-pppoe")
 restore_slot = project_script("restore-slot")
 SCRIPT = "/etc/uci-defaults/99-terry-pppoe-local"
-# The last generic release before the UCI read checks used this 4096-byte
-# blank script. Allow only its exact digest and inject the current script.
-LEGACY_BLANK_SHA256 = "9c914430a5862daa63e2676fa16f7d7dabcd5d1f7aa052a2d210291ae1cc8141"
-ZERO = bytes(gpt.CHUNK)
 
 
 class ImageError(ValueError):
@@ -37,13 +33,6 @@ class ImageError(ValueError):
 def require(condition, message):
     if not condition:
         raise ImageError(message)
-
-
-def sparse_write(file, chunk):
-    if chunk == ZERO[:len(chunk)]:
-        file.seek(len(chunk), os.SEEK_CUR)
-    else:
-        file.write(chunk)
 
 
 class Partitions:
@@ -58,7 +47,7 @@ class Partitions:
         for end, file in ((gpt.ROOT_START * gpt.SECTOR, self.boot), (gpt.PREFIX_BYTES, self.root)):
             if self.offset < end:
                 chunk = block[:end - self.offset]
-                sparse_write(file, chunk)
+                gpt.sparse_write(file, chunk)
                 self.offset += len(chunk)
                 block = block[len(chunk):]
                 if not block:
@@ -68,7 +57,7 @@ class Partitions:
     def extract(self, source):
         source.seek(0)
         try:
-            _, valid = gpt.inspect(source, self)
+            _, valid = gpt.inspect(source, self.write)
         except (ValueError, zlib.error):
             raise ImageError("通用镜像的 GPT 或压缩数据损坏。") from None
         require(valid, "未找到已经验收的完整备用 GPT。")
@@ -148,8 +137,7 @@ def script_blocks(root):
             and re.search(rb"\bSize:\s+" + str(size).encode() + rb"\b", info)
             and re.search(rb"Links:\s+1\b", info), "首启脚本类型、权限或长度不符。")
     empty = ext4(root, "debugfs", "-R", "cat " + SCRIPT)
-    require(len(empty) == size and (empty == provision.image_script({"username": "", "password": ""})
-                                    or hashlib.sha256(empty).hexdigest() == LEGACY_BLANK_SHA256),
+    require(empty == provision.image_script({"username": "", "password": ""}),
             "仅支持本项目未预置拨号信息的通用固件。")
 
     # ext4 s_log_block_size is at superblock offset 24. Use the actual map,
@@ -261,5 +249,5 @@ def test_disk(source, target, fields, *, synthetic_restore=None):
     read_restore = None if synthetic_restore is None else lambda: synthetic_restore
     with provisioned(source, lambda: fields, read_restore=read_restore) as parts, target.open("xb") as out:
         for chunk in parts.blocks():
-            sparse_write(out, chunk)
+            gpt.sparse_write(out, chunk)
         out.write(parts.backup)

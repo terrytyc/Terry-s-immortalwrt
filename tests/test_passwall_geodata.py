@@ -265,10 +265,6 @@ esac
         (lua / "api.lua").write_text(r'''
 return {jsonc={parse=function(x) return x end, stringify=function(c)
     local tags = c.routing.rules[1].domain
-    if tags[1] == "geosite:netflix" then
-        assert(tags[2] == "geosite:disney")
-        return "samples\n"
-    end
     assert(#tags == 2 and tags[1] == "geosite:cn" and tags[2] == "geosite:geolocation-!cn")
     assert(c.routing.rules[2].ip[2] == "geoip:private")
     return c.fakedns and "on" or "off"
@@ -281,43 +277,10 @@ return {gen_config=function(v)
     assert(v.remote_dns_doh == "https://dns.example.invalid/dns-query,192.0.2.2")
     local err = os.getenv("fault")
     local fake = v.remote_dns_fake == "1" and err ~= "fake"
-    local tags = {"other", "dns"}
-    local overlap = {
-        ["early-direct"]={inboundTag=tags, outboundTag="direct"},
-        unrelated={inboundTag={"other"}, outboundTag="direct"},
-        udp={inboundTag=tags, network="udp", outboundTag="direct"},
-        port={inboundTag=tags, port=53, outboundTag="direct"},
-        global={network="tcp", outboundTag="direct"},
-        unknown={inboundTag=tags, domain={"example.invalid"}, outboundTag="proxy"},
-        range={inboundTag=tags, port="400-450", outboundTag="proxy"},
-        list={inboundTag=tags, port="80,443", outboundTag="direct"},
-        ["direct-range"]={inboundTag=tags, port="400-450", outboundTag="direct"},
-        ["array-network"]={inboundTag=tags, port="443-450", network={"tcp","udp"}, outboundTag="direct"},
-        ["dynamic-port"]={inboundTag=tags, port="env:PORT", outboundTag="direct"},
-        mixed={inboundTag=tags, port="80, 440-443,8080", outboundTag="direct"},
-        exclude={inboundTag=tags, port="80,401-442,444-450", outboundTag="direct"},
-        udp443={inboundTag=tags, port="443-450", network="udp", outboundTag="direct"},
-        uncertain={inboundTag=tags, ip={"geoip:cn"}, outboundTag="direct"},
-        balancer={inboundTag=tags, balancerTag="pool"},
-        tcp443={inboundTag=tags, port="443", network="tcp,udp", outboundTag="direct"}
-    }
-    local rules = {{inboundTag={"dns"},outboundTag=err == "route" and "direct" or "proxy"}}
     local outbounds = {{protocol="vless", tag="proxy"}, {protocol="freedom", tag="direct"}}
-    if overlap[err] then table.insert(rules, 1, overlap[err]) end
-    if err == "later-direct" then table.insert(rules, overlap["early-direct"]) end
-    if err == "only-direct" then rules = {overlap.uncertain, overlap["early-direct"]} end
-    if err == "proxy-first" then rules = {overlap.range, overlap["early-direct"]} end
-    if err == "maybe-proxy" then rules = {overlap.unknown, overlap["early-direct"]} end
-    if err == "default-proxy" then rules = {} end
+    local rules = {{inboundTag={"dns"}, outboundTag="direct", network="tcp", port=443}}
     if err == "no-rules" then rules = nil end
-    if err == "default-with-direct" then rules = {overlap.uncertain} end
-    if err == "default-with-proxy" then rules = {overlap.unknown} end
-    if err == "default-direct" or err == "default-both-direct" or err == "default-mixed" then
-        outbounds[1], outbounds[2] = outbounds[2], outbounds[1]
-        rules = {}
-        if err == "default-both-direct" then rules = {overlap.uncertain} end
-        if err == "default-mixed" then rules = {overlap.unknown} end
-    end
+    if err == "proxy" then outbounds[1] = outbounds[2] end
     return {outbounds=outbounds,
         dns={tag="dns", servers={{address=err ~= "doh" and "https://dns.example.invalid/dns-query" or "localhost"},
             fake and {address="fakedns"} or nil}},
@@ -333,11 +296,6 @@ timeout() {
     case "$2" in
         lua) shift 2; lua5.1 "$@" ;;
         /usr/bin/xray)
-            if [ "$*" = "15 /usr/bin/xray run -test -format json -c $cache/samples.json" ]; then
-                cat "$cache/samples.json"
-                [ "$fault" != samples ]
-                return
-            fi
             [ "$*" = "60 /usr/bin/xray run -test -format json -c $cache/check.json" ] || return 1
             for name in geoip.dat geosite.dat; do
                 [ -L "$XRAY_LOCATION_ASSET/$name" ] && cmp "$configured/$name" "$XRAY_LOCATION_ASSET/$name" || return 1
@@ -347,11 +305,11 @@ timeout() {
         *) return 1 ;;
     esac
 }
-''' + function.replace("/usr/share/v2ray", '"$assets"').replace("/tmp/terry-geo.", '"$testdir"/terry-geo.') + "\npasswall_geodata 3>&1\n"
-        self.assertIn("check passwall-geodata passwall_geodata 3>&1", guest)
+''' + function.replace("/usr/share/v2ray", '"$assets"').replace("/tmp/terry-geo.", '"$testdir"/terry-geo.') + "\npasswall_geodata\n"
+        self.assertIn("check passwall-geodata passwall_geodata", guest)
 
-        def check(ports, configured=None, status=0, fault="", slash="/"):
-            env = dict(PATH=os.environ["PATH"], ports=str(ports), assets=str(self.out),
+        def check(configured=None, status=0, fault="", slash="/"):
+            env = dict(PATH=os.environ["PATH"], assets=str(self.out),
                        configured=str(configured or self.out) + slash, status=str(status), fault=fault,
                        testdir=str(self.base), LUA_PATH=str(self.base / "?.lua"))
             result = subprocess.run([os.environ.get("BUSYBOX", "busybox"), "ash", "-c", script],
@@ -359,46 +317,32 @@ timeout() {
             self.assertFalse(list(self.base.glob("terry-geo.*")))
             return result
 
-        result = check(2)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [b"off", b"on", b"samples"])
-        for fault in ("later-direct", "unrelated", "udp", "port", "unknown", "range", "exclude", "udp443",
-                      "proxy-first", "default-proxy", "default-with-proxy", "no-rules"):
+        # Routing choices belong to Xray. Both FakeDNS modes must parse with the real asset paths.
+        for fault in ("", "no-rules"):
             with self.subTest(fault=fault):
-                result = check(2, fault=fault)
+                result = check(fault=fault)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertNotIn(b"TERRY_WARN", result.stdout)
-        for fault in ("uncertain", "maybe-proxy", "default-with-direct", "default-mixed",
-                      "dynamic-port", "balancer", "samples"):
+                self.assertEqual(result.stdout.splitlines(), [b"off", b"on"])
+        for fault in ("doh", "proxy", "fake"):
             with self.subTest(fault=fault):
-                result = check(2, fault=fault)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                marker = b"passwall-geosite-samples" if fault == "samples" else b"passwall-doh"
-                self.assertEqual(result.stdout.splitlines().count(b"TERRY_WARN " + marker), 1)
-                self.assertNotEqual(check(2, status=1, fault=fault).returncode, 0)
-        for fault in ("doh", "route", "fake", "early-direct", "global", "only-direct", "tcp443", "list",
-                      "mixed", "direct-range", "array-network", "default-direct", "default-both-direct"):
-            with self.subTest(fault=fault):
-                self.assertNotEqual(check(2, fault=fault).returncode, 0)
-        self.assertNotEqual(check(2, status=1).returncode, 0)
-        self.assertNotEqual(check(2, configured=self.base).returncode, 0)
-        self.assertNotEqual(check(2, slash="").returncode, 0)
-        self.assertEqual(check(1, status=1).returncode, 0)
+                self.assertNotEqual(check(fault=fault).returncode, 0)
+        self.assertNotEqual(check(status=1).returncode, 0)
+        self.assertNotEqual(check(configured=self.base).returncode, 0)
+        self.assertNotEqual(check(slash="").returncode, 0)
         (self.out / "geoip.dat").write_bytes(b"")
-        self.assertNotEqual(check(4).returncode, 0)
+        self.assertNotEqual(check().returncode, 0)
 
-    def test_guest_only_relays_known_warning_codes(self):
+    def test_guest_does_not_relay_arbitrary_console_output(self):
         spec = importlib.util.spec_from_file_location("first_boot", ROOT / "scripts/verify-first-boot.py")
         guest = importlib.util.module_from_spec(spec)
         with patch.object(sys, "path", sys.path.copy()):
             spec.loader.exec_module(guest)
-        vm = Mock(before="private-fixture\nTERRY_WARN passwall-doh\r\nTERRY_WARN passwall-geosite-samples\r\n"
-                         "TERRY_WARN private-fixture\r\nTERRY_WARN passwall-doh private-fixture\r\n")
+        vm = Mock(before="private-fixture\nTERRY_WARN private-fixture\r\n")
         vm.expect_exact.return_value = vm.expect.return_value = 0
         vm.match.group.return_value = "0"
         pexpect = Mock(EOF=EOFError, TIMEOUT=TimeoutError)
         pexpect.spawn.return_value = vm
         with patch.dict(sys.modules, pexpect=pexpect), patch("sys.stdout", new_callable=io.StringIO) as output:
             guest.guest_console([], "25.12.2", 2, None, "full")
-        self.assertEqual(output.getvalue().count("::warning::"), 2)
+        self.assertNotIn("::warning::", output.getvalue())
         self.assertNotIn("private-fixture", output.getvalue())

@@ -9,7 +9,7 @@
 
 | 入口 | 操作 |
 | --- | --- |
-| [一键更新源码并编译](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build-router.yml) 或 [Build ImmortalWrt](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build.yml) | 选择 `main`，留空拨号和提交校验栏。两个入口共用队列 |
+| [一键更新源码并编译](https://github.com/terrytyc/Terry-s-immortalwrt/actions/workflows/build-router.yml) | 选择 `main`，留空拨号和提交校验栏 |
 | [Windows 启动脚本](../Start-Build.cmd) | 安装 GitHub CLI 并登录有写入权限的账户。脚本先查询在途任务，已有任务时返回链接 |
 | 已配置的 Codex Cloud 环境 | 「打包，不上传」只生成并核对通用固件。「打包」在验收通过后准备并上传专用副本。只有明确要求刷机时才继续[刷入和验收](../.agents/skills/terry-immortalwrt/references/flash.md)。「查打包进度」只查询现有任务 |
 
@@ -26,9 +26,9 @@
 | Rust | 构建编译器、Cargo 和 musl 标准库 |
 | 软件包与固件 | 恢复或编译软件包，校验 APK 来源和依赖，更新 Geo 文件及 Intel 微码，组装镜像 |
 
-内核模块与内核一起构建。LuCI 运行时使用同一稳定 feed 提交。其他软件包优先选用版本、架构、签名和依赖均符合要求的稳定版 APK。独立应用、翻译或静态资源变更时，可以只重编受影响的软件包。**版本号相同仍须核对源码、配方、构建选项、依赖和 ABI。**
+内核模块与内核一起构建。LuCI 运行时使用同一稳定 feed 提交。中文包由上游根据语言选项自动选择，验收时按实际配置核对固件清单。其他软件包优先选用版本、架构、签名和依赖均符合要求的稳定版 APK。独立应用、翻译或静态资源变更时，可以只重编受影响的软件包。**版本号相同仍须核对源码、配方、构建选项、依赖和 ABI。**
 
-发布前检查 GPT、EFI 和 ext4，并在单口、双口、四口 UEFI 虚拟机中验证启动、网络、LuCI、软件源和 DNS。通用镜像另用两份隔离副本分别验证模拟拨号和首启还原。每周首次还会验证重启后配置是否保留。验收失败会停止发布。
+发布前检查 GPT、EFI 和 ext4。单口、双口、四口 UEFI 虚拟机都验证启动和网络。双口额外检查 LuCI、软件源、翻译和应用，四口测试大盘 GPT 迁移。每次通用镜像验收还会使用两份隔离副本，一份验证模拟拨号和重启后的配置保留，另一份验证首启还原。验收失败会停止发布。
 
 ## 下载与核对
 
@@ -41,7 +41,7 @@
 | `source-versions.txt`、`apk-origins.json` | 核对源码提交、第三方组件及 APK 版本与来源 |
 | `component-changes.md`、`intel-ucode.tsv` | 查看与上次发布的差异及微码覆盖范围 |
 
-两个正式入口合计保留一份最新验证通过的固件 Release。发布失败时，备用 Actions 产物最多保留 7 天，上一份有效 Release 继续保留。专用镜像另算 SHA-256，以交付时的校验值为准。
+正式固件仅保留最新一份验证通过的 Release。发布失败时，保留上一份有效 Release，备用 Actions 产物由 GitHub 在 7 天后自动清理。连续发布失败时可能暂存多份备用产物。专用镜像另算 SHA-256，以交付时的校验值为准。
 
 ## 定时任务与检查点
 

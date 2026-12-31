@@ -185,7 +185,11 @@ sleep() {
         self.execute(NETWORK)
         self.assertEqual(path.read_text(), edited)
         self.assertEqual(self.written.read_text().count("set network.globals.packet_steering="), 1)
-        self.assertIn("set dhcp.lan.start=100", self.written.read_text())
+        self.assertIn("set dhcp.lan.limit=100", self.written.read_text())
+        self.assertIn("set dhcp.lan.leasetime=24h", self.written.read_text())
+        for field in ("lan.start", *(f"@dnsmasq[0].{key}" for key in (
+                "authoritative", "localservice", "domain", "local", "expandhosts"))):
+            self.assertNotIn("set dhcp." + field + "=", self.written.read_text())
         self.assertFalse(self.marker.exists())
 
     def test_uncommitted_intent_retries_unchanged_config(self):

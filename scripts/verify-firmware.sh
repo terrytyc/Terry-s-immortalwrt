@@ -16,53 +16,27 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-set +e
-gzip -dcq -- "$image" | dd of="$work/disk.img" bs=1M iflag=fullblock conv=sparse status=none
-status=("${PIPESTATUS[@]}")
-set -e
-# OpenWrt may append metadata after the validated gzip stream (gzip status 2).
-(( (status[0] == 0 || status[0] == 2) && status[1] == 0 ))
-python3 - "$work/disk.img" "$manifest" "$project/configs/x86-64.config" > "$work/root-partition" <<'PY'
-import os, re, struct, sys, zlib
+python3 - "$manifest" "$project/configs/x86-64.config" "${SOURCE_DIR:?}/.config" <<'PY'
+import re, sys
 from pathlib import Path
 
-disk, manifest, config = map(Path, sys.argv[1:])
+manifest, config, resolved = map(Path, sys.argv[1:])
 installed = {line.split(" - ", 1)[0] for line in manifest.read_text().splitlines() if " - " in line}
 seed = config.read_text()
 selected = set(re.findall(r"^CONFIG_PACKAGE_(.+)=y$", seed, re.M))
 excluded = set(re.findall(r"^# CONFIG_PACKAGE_(.+) is not set$", seed, re.M))
-if not selected or selected - installed:
-    sys.exit("Missing selected packages: " + ", ".join(sorted(selected - installed)))
+# LuCI selects translations through LUCI_LANG_zh_Hans. Check the resolved set,
+# including translations brought in by a theme rather than the seed.
+translations = set(re.findall(r"^CONFIG_PACKAGE_(luci-i18n-.+-zh-cn)=y$", resolved.read_text(), re.M))
+if not {"luci-i18n-base-zh-cn", "luci-i18n-passwall-zh-cn", "luci-i18n-adguardhome-manager-zh-cn"} <= translations:
+    sys.exit("Missing required LuCI translations after defconfig")
+if not selected or (selected | translations) - installed:
+    sys.exit("Missing selected packages: " + ", ".join(sorted((selected | translations) - installed)))
 if excluded & installed:
     sys.exit("Excluded packages found in the image: " + ", ".join(sorted(excluded & installed)))
-with disk.open("rb") as f:
-    f.seek(512)
-    header = bytearray(f.read(512))
-    if header[:8] != b"EFI PART":
-        sys.exit("Missing primary GPT")
-    length, crc = struct.unpack_from("<II", header, 12)
-    header[16:20] = bytes(4)
-    if not 92 <= length <= 512 or zlib.crc32(header[:length]) != crc:
-        sys.exit("Invalid primary GPT checksum")
-    lba, count, width, crc = struct.unpack_from("<QIII", header, 72)
-    if not (2 <= count <= 1024 and 128 <= width <= 4096):
-        sys.exit("Invalid GPT entry table")
-    f.seek(lba * 512)
-    table = f.read(count * width)
-    if len(table) != count * width or zlib.crc32(table) != crc:
-        sys.exit("Invalid GPT partition table checksum")
-    size = os.fstat(f.fileno()).st_size
-    previous = lba * 512 + len(table)
-    for index, mib in enumerate((500, 8192)):
-        first, last = struct.unpack_from("<QQ", table, index * width + 32)
-        offset, length = first * 512, (last - first + 1) * 512
-        if offset < previous or length != mib * 1024**2 or offset + length > size:
-            sys.exit(f"Unexpected bounds for partition {index+1}")
-        previous = offset + length
-        if index == 0:
-            boot_offset = offset
-    print(boot_offset, offset, length)
 PY
+# Validate the delivery stream and retain that same sparse disk for ext4 and UEFI checks.
+python3 "$project/scripts/normalize-image-gpt.py" "$image" --extract "$work/disk.img" > "$work/root-partition"
 read -r boot_offset offset length < "$work/root-partition"
 mcopy -i "$work/disk.img@@$boot_offset" ::/boot/grub/grub.cfg ::/boot/intel-ucode.img ::/boot/intel-ucode.license "$work/"
 python3 "$project/scripts/intel-microcode.py" verify "$microcode" "$work"

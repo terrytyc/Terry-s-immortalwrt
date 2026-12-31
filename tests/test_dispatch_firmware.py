@@ -55,8 +55,15 @@ class DispatchTest(unittest.TestCase):
             {"ref": "main", "inputs": {"expected_sha": SHA}},
         ]])
 
+    def test_cloud_preflight_runs_only_the_offline_workflow(self):
+        result = self.invoke("--check", SHA)
+        self.assertEqual(result.returncode, 0)
+        [(args, body)] = self.calls
+        self.assertIn(f"repos/{REPO}/actions/workflows/check-fixes.yml/dispatches", args)
+        self.assertEqual(body, {"ref": "main", "inputs": {"expected_sha": SHA}})
+
     def test_unpinned_or_extra_arguments_never_reach_github(self):
-        for args in ((), ("main",), (SHA[:-1],), (SHA.upper(),), (SHA, "fixture-private")):
+        for args in ((), ("--check",), ("--check", "main"), ("--other", SHA), ("main",), (SHA[:-1],), (SHA.upper(),), (SHA, "fixture-private")):
             result = self.invoke(*args)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(self.calls, [])

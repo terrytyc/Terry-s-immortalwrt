@@ -26,10 +26,9 @@ class PackageCheckpointTest(unittest.TestCase):
         self.target = "staging_dir/target-x86_64_musl/"
         self.kernel = "build_dir/target-x86_64_musl/linux-x86_64/linux-6.12.103/"
         self.env = dict(os.environ, SOURCE_DIR=str(self.root), RUNNER_TEMP=str(self.temp),
-                        GITHUB_REPOSITORY_VISIBILITY="private", PACKAGES_KEY="a" * 64,
+                        PACKAGE_CHECKPOINT_KEY="a1" * 32, PACKAGES_KEY="a" * 64,
                         GITHUB_SHA="b" * 40, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
                         PRIOR_SHA="b" * 40, PRIOR_RUN_ID="123", PRIOR_ATTEMPT="1")
-        self.env.pop("PACKAGE_CHECKPOINT_KEY", None)
         self.env.pop("PARTIAL_KEY", None)
         self.env["GITHUB_STEP_SUMMARY"] = str(self.temp / "fixture-summary")
         self.env["GITHUB_OUTPUT"] = str(self.temp / "fixture-output")
@@ -91,14 +90,11 @@ class PackageCheckpointTest(unittest.TestCase):
         for name in ("id_rsa", "dl/secret", "staging_dir/host/bin/removed", "bin/targets/x86/64/packages/extra-1.apk"):
             self.assertFalse((self.root / name).exists(), name)
 
-    def test_public_archive_authenticates_before_restoring_signing_material(self):
-        self.env["GITHUB_REPOSITORY_VISIBILITY"] = "public"
-        self.run_step("baseline")
+    def test_archive_authenticates_before_restoring_signing_material(self):
         self.compile()
         self.write("key-build", "usign secret")
         self.write("key-build.pub", "usign public")
         self.write("key-build.ucert", "usign cert")
-        self.env["PACKAGE_CHECKPOINT_KEY"] = "a1" * 32
         self.run_step("save", self.archive)
         sealed = self.archive.read_bytes()
         self.assertNotEqual(sealed[:4], b"\x28\xb5\x2f\xfd")
@@ -124,9 +120,9 @@ class PackageCheckpointTest(unittest.TestCase):
         (self.root / grub).unlink()
         self.run_step("save", self.archive, success=False)
         self.write(grub, "efi")
-        self.env["GITHUB_REPOSITORY_VISIBILITY"] = "public"
-        self.run_step("save", self.archive, success=False)
-        self.env["GITHUB_REPOSITORY_VISIBILITY"] = "private"
+        with patch.dict(self.env, GITHUB_REPOSITORY_VISIBILITY="private"):
+            del self.env["PACKAGE_CHECKPOINT_KEY"]
+            self.assertIn("checkpoint secret", self.run_step("save", self.archive, success=False))
         self.write("files/etc/uci-defaults/99-terry-pppoe-local", "test data")
         self.run_step("save", self.archive, success=False)
         self.assertFalse(self.archive.exists())
@@ -147,8 +143,9 @@ class PackageCheckpointTest(unittest.TestCase):
         for mode in ("try-restore", "try-restore-partial"):
             with self.subTest(mode=mode):
                 self.run_step(mode, self.temp / "not-downloaded", success=False)
-                with patch.dict(self.env, GITHUB_REPOSITORY_VISIBILITY="public"):
-                    self.run_step(mode, self.archive, success=False)
+                with patch.dict(self.env, GITHUB_REPOSITORY_VISIBILITY="private"):
+                    del self.env["PACKAGE_CHECKPOINT_KEY"]
+                    self.assertIn("checkpoint secret", self.run_step(mode, self.archive, success=False))
                 self.assertFalse(result.exists())
                 self.assertEqual((self.root / "staging_dir/host/bin/apk").read_text(), "clean tool")
         self.run_step("try-restore", self.archive)
@@ -180,6 +177,7 @@ class PackageCheckpointTest(unittest.TestCase):
                 disk.return_value.free = 0
                 with self.assertRaisesRegex(ValueError, "Insufficient space"):
                     checkpoint.try_restore(tree, self.archive, partial=False)
+            os.environ["PACKAGE_CHECKPOINT_KEY"] = self.env["PACKAGE_CHECKPOINT_KEY"]
             with patch.object(checkpoint.os, "replace", side_effect=OSError("failed to merge")):
                 with self.assertRaisesRegex(OSError, "failed to merge"):
                     checkpoint.try_restore(tree, self.archive, partial=False)

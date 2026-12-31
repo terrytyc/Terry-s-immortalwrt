@@ -16,3 +16,4 @@ cp -- "$image" "$artifact/$dated_name"
 cp -- "$manifest" "$artifact/"
 cp -- "$versions" "$artifact/source-versions.txt"
 (cd "$artifact" && sha256sum -- "$dated_name" > SHA256SUMS)
+printf '%s\n' "${dated_name%.img.gz}"

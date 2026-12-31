@@ -16,8 +16,7 @@ function Get-BuildRequestJson([string]$Username, [string]$Password) {
 }
 
 function Get-ActiveFirmwareBuild([string]$Gh, [string]$Repo) {
-    # Both dispatch workflows share the same concurrency group. Filter by state
-    # on the server so old queued runs cannot be hidden behind completed runs.
+    # Include retries from the former direct entry, even when queued behind newer runs.
     $paths = @('.github/workflows/build.yml', '.github/workflows/build-router.yml')
     $states = @('requested', 'waiting', 'pending', 'queued', 'in_progress')
     $projection = '{total_count, workflow_runs: [.workflow_runs[] | {id, path, status}]}'

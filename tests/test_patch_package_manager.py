@@ -127,8 +127,8 @@ class PackageManager(unittest.TestCase):
                 self.assertEqual(status, "patched")
                 self.assertEqual(changed, text.replace(manager.RUN_PACKAGE.expandtabs(4), manager.RUN_WITH_URL))
                 self.assertEqual(manager.inspect_helper(changed, VIEW), (changed, True, "patched"))
-        legacy = manager.patch_helper(HELPER.expandtabs(4))
-        self.assertEqual(manager.patch_helper(legacy), legacy)
+        legacy = manager.inspect_helper(HELPER.expandtabs(4), "")[0]
+        self.assertEqual(manager.inspect_helper(legacy, "")[0], legacy)
 
     def test_plans_cover_helper_acl_and_frontend_as_one_package(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -151,17 +151,17 @@ class PackageManager(unittest.TestCase):
                 self.assertEqual(rules[Path(rel).name]["hashes"], {fixes.digest(text): fixes.digest(output)})
 
     def test_helper_is_idempotent_and_rejects_existing_implementation(self):
-        patched = manager.patch_helper(HELPER)
-        self.assertEqual(manager.patch_helper(patched), patched)
+        patched = manager.inspect_helper(HELPER, "")[0]
+        self.assertEqual(manager.inspect_helper(patched, "")[0], patched)
         self.assertEqual(patched.count(manager.PLAN), 1)
         self.assertEqual(patched.count(manager.RUN_WITH_URL), 1)
         for text in (HELPER + HELPER, "  list-upgradable )\n" + HELPER, patched + "list-upgradable)\n",
                      HELPER.replace(manager.RUN_PACKAGE, ""), patched + manager.RUN_PACKAGE):
             with self.assertRaises(ValueError):
-                manager.patch_helper(text)
+                manager.inspect_helper(text, "")[0]
 
     def test_upstream_contract_on_stable_and_native_helpers(self):
-        for helper in (manager.patch_helper(HELPER), NATIVE):
+        for helper in (manager.inspect_helper(HELPER, "")[0], NATIVE):
             self.assertIn("LC_ALL=C apk --no-progress --simulate upgrade --no-self-upgrade", helper)
             self.assertIn("list-available-versions)", helper)
             self.assertIn("--available --all-matches", helper)
@@ -171,34 +171,19 @@ class PackageManager(unittest.TestCase):
             with self.subTest(part=part), self.assertRaises(ValueError):
                 manager.inspect_helper(NATIVE.replace(part, ""), VIEW)
 
-    def test_reused_plan_replays_both_fixes_on_stock_apk(self):
-        new = manager.patch_helper(HELPER)
-        legacy = new.replace(manager.RUN_WITH_URL, manager.RUN_PACKAGE)
-        spec = fixes.plan("package-manager-call", HELPER, legacy)
+    def test_web_edits_require_a_clean_package_for_a_changed_plan(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             helper, rules = root / manager.HELPER, root / fixes.RULES
             for path in (helper, rules):
                 path.parent.mkdir(parents=True, exist_ok=True)
-            helper.write_bytes(legacy.encode())
-            for valid in (True, False):
-                if not valid:
-                    spec["hashes"] = {"0" * 64: fixes.digest(legacy)}
-                rules.write_text(json.dumps({helper.name: spec}))
-                files = fixes.PatchSet(root)
-                if not valid:
-                    with self.assertRaisesRegex(ValueError, "Unverified original"):
-                        fixes.add_web_repairs(files, root, {helper: new})
-                    continue
-                fixes.add_web_repairs(files, root, {helper: new})
-                files.commit()
-                rebuilt = json.loads(rules.read_bytes())[helper.name]
-                self.assertEqual(rebuilt, fixes.plan(helper.name, HELPER, new))
-                output = HELPER
-                for old, replacement in rebuilt["edits"]:
-                    self.assertEqual(output.count(old), 1)
-                    output = output.replace(old, replacement)
-                self.assertEqual(output, new)
+            fixed = manager.inspect_helper(HELPER, "")[0]
+            helper.write_bytes(fixed.encode())
+            spec = fixes.plan(helper.name, HELPER, fixed)
+            rules.write_text(json.dumps({helper.name: spec}))
+            with self.assertRaisesRegex(ValueError, "Reinstall"):
+                fixes.add_web_repairs(fixes.PatchSet(root), root, {helper: fixed + "extra"})
+            self.assertEqual(json.loads(rules.read_bytes())[helper.name], spec)
 
     def test_read_acl_is_unique_and_preserves_equivalent_formats(self):
         patched = manager.patch_acl(ACL)
@@ -225,7 +210,6 @@ class PackageManager(unittest.TestCase):
                 self.assertEqual(json.loads(updated), json.loads(manager.patch_acl(ACL)))
                 self.assertEqual(manager.patch_acl(updated), updated)
                 spec = fixes.plan(Path(manager.ACL).name, stock, updated)
-                self.assertEqual(fixes.undo_edits(spec, updated), stock)
                 for old, new in spec["edits"]:
                     self.assertEqual(stock.count(old), 1)
                     stock = stock.replace(old, new)
@@ -335,7 +319,7 @@ json_add_string() { echo "$1:$2"; }
 json_dump() { :; }
 case "$1" in
 """
-        for body in (manager.patch_helper(HELPER), manager.inspect_helper(NATIVE, VIEW)[0]):
+        for body in (manager.inspect_helper(HELPER, "")[0], manager.inspect_helper(NATIVE, VIEW)[0]):
             code = stub + body[body.index("\tlist-available-versions)"):body.index("\tinstall|update")] + "esac\n"
             for action, expected in (
                 ("list-available-versions", '[{"name":"extra","version":"2"}]\n'),

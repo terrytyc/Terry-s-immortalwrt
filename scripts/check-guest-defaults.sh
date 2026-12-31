@@ -18,7 +18,6 @@ passwall_geodata() {
     local dir
     dir=$(uci -q get 'passwall.@global_rules[0].v2ray_location_asset') || return 1
     [ "$dir" = /usr/share/v2ray/ ] && [ -s "${dir}geoip.dat" ] && [ -s "${dir}geosite.dat" ] || return 1
-    [ "$ports" = 2 ] || return 0
     # Exercise the installed generator inside this disposable guest. Use
     # only synthetic settings and Xray's config test, never start a proxy.
     (
@@ -52,102 +51,22 @@ for _, out in ipairs(config.outbounds) do
 end
 for _, server in ipairs(config.dns.servers) do
     if server.address == doh then
-        assert(not remote and (not server.port or tonumber(server.port) == 443))
-        remote = server.tag or config.dns.tag
+        remote = true
     end
     if server.address == "fakedns" then synthetic = true end
 end
--- Xray picks the first matching rule. nil means the synthetic TCP/443
--- request cannot be classified offline. Xray still validates the config.
-assert(type(proxy) == "string" and proxy ~= "" and type(remote) == "string" and remote ~= "")
-local function includes443(ports)
-    if type(ports) == "number" then return ports == 443 end
-    if type(ports) ~= "string" then return nil end
-    local result = false
-    for item in ports:gmatch("[^,]+") do
-        local first, last = item:match("^%s*(%d+)%s*%-%s*(%d+)%s*$")
-        first = tonumber(first or item:match("^%s*(%d+)%s*$"))
-        last = tonumber(last) or first
-        if not first or last < first or last > 65535 then
-            result = nil -- e.g. an env: reference; another item can still match
-        elseif first <= 443 and 443 <= last then
-            return true
-        end
-    end
-    return result
-end
-local known = {inboundTag=true, ruleTag=true, type=true, network=true, port=true, outboundTag=true}
-local function matches(rule)
-    if rule.inboundTag and type(rule.inboundTag) ~= "table" then return nil end
-    if rule.inboundTag and #rule.inboundTag > 0 then
-        local found = false
-        for _, tag in ipairs(rule.inboundTag) do
-            if tag == remote then found = true end
-        end
-        if not found then return false end
-    end
-    if rule.network and rule.network ~= "" then
-        local network = rule.network
-        if type(network) == "table" then network = table.concat(network, ",") end
-        if type(network) ~= "string" then return nil end
-        network = network:gsub("%s", "")
-        if network == "udp" then return false end
-        if network ~= "tcp" and network ~= "tcp,udp" and network ~= "udp,tcp" then return nil end
-    end
-    if rule.port then
-        local match = includes443(rule.port)
-        if not match then return match end
-    end
-    for key in pairs(rule) do if not known[key] then return nil end end
-    return true
-end
--- An earlier conditional rule and the first guaranteed match are all
--- possible destinations. Without a guaranteed match Xray uses outbound 1.
-if config.routing == nil then config.routing = {} end
-if config.routing.rules == nil then config.routing.rules = {} end
-local rules = config.routing.rules
-local fallback = config.outbounds[1].tag or ""
-local possible_proxy, possible_other = false, false
-local function consider(tag)
-    if not tag then -- e.g. a balancer with a runtime choice of outbounds
-        possible_proxy, possible_other = true, true
-    elseif tag == proxy then
-        possible_proxy = true
-    else
-        possible_other = true
-    end
-end
-for _, rule in ipairs(rules) do
-    local matched = matches(rule)
-    if matched then
-        fallback = rule.outboundTag
-        break
-    elseif matched == nil then
-        consider(rule.outboundTag)
-    end
-end
-consider(fallback)
-assert(possible_proxy)
-if possible_other then assert(io.open(cache .. "/doh-unknown", "w")):close() end
+assert(proxy and remote)
 assert((synthetic == true) == fake and (config.fakedns ~= nil and #config.fakedns > 0) == fake)
--- Test common PassWall rules using the same Geo links as app.sh.
+-- Let Xray validate the generated configuration and its actual Geo data.
+config.routing = config.routing or {}
+local rules = config.routing.rules or {}
+config.routing.rules = rules
 table.insert(rules, 1, {ip={"geoip:cn", "geoip:private"}, outboundTag="direct"})
 table.insert(rules, 1, {domain={"geosite:cn", "geosite:geolocation-!cn"}, outboundTag=proxy})
 print(api.jsonc.stringify(config))
-if not fake then
-    rules[1].domain = {"geosite:netflix", "geosite:disney"}
-    local samples = assert(io.open(cache .. "/samples.json", "w"))
-    samples:write(api.jsonc.stringify(config))
-    samples:close()
-end
 LUA
             timeout 60 /usr/bin/xray run -test -format json -c "$cache/check.json" || exit 1
         done
-        if [ -f "$cache/doh-unknown" ]; then
-            printf '\nTERRY_WARN passwall-doh\n' >&3
-        fi
-        timeout 15 /usr/bin/xray run -test -format json -c "$cache/samples.json" ||
-            printf '\nTERRY_WARN passwall-geosite-samples\n' >&3
     )
 }
 pushbot_bark_crypto() {
@@ -810,8 +729,7 @@ fi
 check service-startup wait_for_services
 check uefi test -d /sys/firmware/efi
 check signature grep -Fx "PRETTY_NAME=\"ImmortalWrt $release by Terry\"" /etc/os-release
-# The injection and optional persistence checks run only on a disposable disk.
-# The three guests booting the release always exercise the entire suite.
+# Both boots use the same disposable PPPoE disk.
 if [ "$4" = injected ]; then
     check injection-profile sh -c '[ "$1" = 2 ] && [ "$2" = 1 ]' sh "$ports" "$3"
     check_wan "$3"
@@ -835,85 +753,79 @@ if [ "$4" = injected ]; then
             check persistence-dnsmasq dnsmasq_dhcp
             check persistence-dns dnsmasq_dns
             ;;
-        '') ;;
         *) check persistence-profile false ;;
     esac
     printf '\nTERRY_DONE %s\n' "$failed"
     exit "$failed"
 fi
-check stable-apk-feeds stable_feeds
-check passwall-recovery-online sh -c '[ "$(/usr/sbin/terry-passwall-feed status)" = online ]'
-check passwall-recovery-signature apk --no-network verify /usr/share/terry-passwall/packages.adb
+# Package, application and hardware checks need only one boot of the published image.
 if [ "$ports" = 2 ]; then
+    check stable-apk-feeds stable_feeds
+    check passwall-recovery-online sh -c '[ "$(/usr/sbin/terry-passwall-feed status)" = online ]'
+    check passwall-recovery-signature apk --no-network verify /usr/share/terry-passwall/packages.adb
     # This guest uses a disposable snapshot without an uplink. Restore online
     # even if a previous check failed, before exercising the other services.
     check passwall-recovery-switch /usr/sbin/terry-passwall-feed offline
     check passwall-recovery-offline sh -c '[ "$(/usr/sbin/terry-passwall-feed status)" = offline ]'
     check passwall-recovery-restore /usr/sbin/terry-passwall-feed online
     check passwall-recovery-list cmp -s /usr/share/terry-passwall/online.list /etc/apk/repositories.d/passwall.list
-fi
-check passwall-geodata passwall_geodata 3>&1
-for name in chnroute chnroute6 gfwlist chnlist; do
-    check "passwall-$name" test -s "/usr/share/passwall/rules/$name"
-done
-check adguardhome-manager adguardhome_manager
-check project-version-locks project_pins
-check luci-apk-repairs luci_repairs
-check pushbot-bark-crypto pushbot_bark_crypto
-if [ "$ports" = 2 ]; then
+    check passwall-geodata passwall_geodata
+    for name in chnroute chnroute6 gfwlist chnlist; do
+        check "passwall-$name" test -s "/usr/share/passwall/rules/$name"
+    done
+    check adguardhome-manager adguardhome_manager
+    check project-version-locks project_pins
+    check luci-apk-repairs luci_repairs
+    check pushbot-bark-crypto pushbot_bark_crypto
     check luci-apk-post-commit luci_apk_post_commit /usr/lib/lua/luci/view/oaf/dashboard.htm 3>&1
     check luci-dispatcher-post-commit luci_apk_post_commit /usr/share/ucode/luci/dispatcher.uc 3>&1
+    check oaf-live-rates oaf_rates
+    check oaf-wan-accounting oaf_traffic
+    check oaf-device-names oaf_names
+    check onliner-view test -s /www/luci-static/resources/view/status/terry-onliner.js
+    check onliner-reservations test -s /www/luci-static/resources/tools/terryhosts.js
+    check onliner-acl test -s /usr/share/rpcd/acl.d/terry-onliner.json
+    check onliner-no-legacy-controller test ! -e /usr/lib/lua/luci/controller/onliner.lua
+    check nlbwmon-aliases grep -Fq 'terryhosts.reservations()' /www/luci-static/resources/view/nlbw/display.js
+    check nlbwmon-startup nlbwmon_ready
+    check package-manager-call test -x /usr/libexec/package-manager-call
+    check package-manager-plan grep -Eq '^[[:blank:]]*list-upgradable[[:blank:]]*\)' /usr/libexec/package-manager-call
+    check package-manager-plan-status apk_plan_probe
+    check uloop-task-callback-release uloop_task_probe
+    check package-manager-url grep -Fq 'apk:add:*://*)' /usr/libexec/package-manager-call
+    check package-manager-shell sh -n /usr/libexec/package-manager-call
+    check package-manager-curl command -v curl
+    for tool in ethtool ss tcpdump drill htop fstrim sslocal; do
+        check "tool-$tool" command -v "$tool"
+    done
+    check restore-time-event grep -q '/var/state/dnsmasqsec' /etc/hotplug.d/ntp/25-dnsmasqsec
+    for tool in openssl jsonfilter timeout sha256sum tar; do
+        check "restore-$tool" command -v "$tool"
+    done
+    for script in /etc/init.d/acme /etc/init.d/passwall; do
+        check "restore-${script##*/}" test -x "$script"
+    done
+    check wireguard-idle wireguard_idle
+    check i915-guc-firmware test -s /lib/firmware/i915/tgl_guc_70.bin
+    check i915-huc-firmware test -s /lib/firmware/i915/tgl_huc.bin
+    check i801-early-load grep -qx i2c-i801 /etc/modules-boot.d/49-i2c-i801
+    check itco-early-load grep -qx iTCO_wdt /etc/modules-boot.d/50-itco-wdt
+    check bbr-available grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control
+    check tcp-default-cubic grep -qx cubic /proc/sys/net/ipv4/tcp_congestion_control
+    check default-qdisc grep -qx fq_codel /proc/sys/net/core/default_qdisc
+    check performance-defaults performance_defaults
+    check performance-buffers performance_buffers
+    check performance-queues performance_queues
+    check performance-cleanup performance_defaults
 fi
-check oaf-live-rates oaf_rates
-check oaf-wan-accounting oaf_traffic
-check oaf-device-names oaf_names
-check onliner-view test -s /www/luci-static/resources/view/status/terry-onliner.js
-check onliner-reservations test -s /www/luci-static/resources/tools/terryhosts.js
-check onliner-acl test -s /usr/share/rpcd/acl.d/terry-onliner.json
-check onliner-no-legacy-controller test ! -e /usr/lib/lua/luci/controller/onliner.lua
-check nlbwmon-aliases grep -Fq 'terryhosts.reservations()' /www/luci-static/resources/view/nlbw/display.js
-check nlbwmon-startup nlbwmon_ready
-check package-manager-call test -x /usr/libexec/package-manager-call
-check package-manager-plan grep -Eq '^[[:blank:]]*list-upgradable[[:blank:]]*\)' /usr/libexec/package-manager-call
-check package-manager-plan-status apk_plan_probe
-check uloop-task-callback-release uloop_task_probe
-check package-manager-url grep -Fq 'apk:add:*://*)' /usr/libexec/package-manager-call
-check package-manager-shell sh -n /usr/libexec/package-manager-call
-check package-manager-curl command -v curl
-for tool in ethtool ss tcpdump drill htop fstrim sslocal; do
-    check "tool-$tool" command -v "$tool"
-done
-check ethtool-driver ethtool -i eth0
-check restore-time-event grep -q '/var/state/dnsmasqsec' /etc/hotplug.d/ntp/25-dnsmasqsec
-check restore-adg-probe grep -q install_check /etc/init.d/AdGuardHome
-check restore-passwall-ready grep -q '_ready.lock' /etc/init.d/passwall
-check restore-passwall-config grep -Fq '/global.json' /usr/share/passwall/app.sh
-for tool in openssl jsonfilter timeout sha256sum tar; do
-    check "restore-$tool" command -v "$tool"
-done
-for script in /etc/init.d/acme /etc/init.d/passwall; do
-    check "restore-${script##*/}" test -x "$script"
-done
+# All three topologies exercise the actual network, including an empty LAN bridge.
 check gpt-once test ! -e /etc/uci-defaults/98-terry-gpt
 if [ "$ports" = 4 ]; then
     check gpt-expanded test -e /root/gpt-before-first-boot/verified
 else
     check gpt-unchanged test ! -e /root/gpt-before-first-boot
 fi
-check wireguard-idle wireguard_idle
-check i915-guc-firmware test -s /lib/firmware/i915/tgl_guc_70.bin
-check i915-huc-firmware test -s /lib/firmware/i915/tgl_huc.bin
-check i801-early-load grep -qx i2c-i801 /etc/modules-boot.d/49-i2c-i801
-check itco-early-load grep -qx iTCO_wdt /etc/modules-boot.d/50-itco-wdt
-check bbr-available grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control
-check tcp-default-cubic grep -qx cubic /proc/sys/net/ipv4/tcp_congestion_control
-check default-qdisc grep -qx fq_codel /proc/sys/net/core/default_qdisc
-check performance-defaults performance_defaults
-if [ "$ports" = 2 ]; then
-    check performance-buffers performance_buffers
-    check performance-queues performance_queues
-    check performance-cleanup performance_defaults
-fi
+check ethtool-driver ethtool -i eth0
 lan_bridge=$(lan_bridge_section)
 check lan-bridge test -n "$lan_bridge"
 check lan-device eq network.lan.device br-lan
@@ -941,6 +853,7 @@ check dhcp-sequential eq 'dhcp.@dnsmasq[0].sequential_ip' 1
 check lan-dns eq 'dhcp.@dnsmasq[0].interface' lan
 check dns-local-service eq 'dhcp.@dnsmasq[0].localservice' 1
 check dns-domain eq 'dhcp.@dnsmasq[0].domain' lan
+check dns-expand-hosts eq 'dhcp.@dnsmasq[0].expandhosts' 1
 check dns-local eq 'dhcp.@dnsmasq[0].local' /lan/
 check dns-rebind eq 'dhcp.@dnsmasq[0].rebind_protection' 0
 check dns-cache grep -hsx 'cache-size=0' /var/etc/dnsmasq.conf.*
@@ -951,16 +864,18 @@ check software-offload eq 'firewall.@defaults[0].flow_offloading' 0
 check hardware-offload eq 'firewall.@defaults[0].flow_offloading_hw' 0
 check firewall nft list table inet fw4
 check luci pidof uhttpd
-check luci-ucode-handler luci_handler
-check root-password-empty awk -F: '$1=="root" {found++; empty=($2=="")} END {exit !(found==1 && empty)}' /etc/shadow
-umask 077
-printf '\nTERRY_CHECK luci-empty-login\n'
-if ! luci_empty_login >/dev/null 2>&1; then
-    sleep 2
-    check luci-empty-login luci_empty_login
+if [ "$ports" = 2 ]; then
+    check luci-ucode-handler luci_handler
+    check root-password-empty awk -F: '$1=="root" {found++; empty=($2=="")} END {exit !(found==1 && empty)}' /etc/shadow
+    umask 077
+    printf '\nTERRY_CHECK luci-empty-login\n'
+    if ! luci_empty_login >/dev/null 2>&1; then
+        sleep 2
+        check luci-empty-login luci_empty_login
+    fi
+    rm -f /tmp/terry-luci-cookies /tmp/terry-onliner-view /tmp/terry-oaf-view
+    check tmpfs awk '$2=="/tmp" && $3=="tmpfs" {found=1} END {exit !found}' /proc/mounts
 fi
-rm -f /tmp/terry-luci-cookies /tmp/terry-onliner-view /tmp/terry-oaf-view
-check tmpfs awk '$2=="/tmp" && $3=="tmpfs" {found=1} END {exit !found}' /proc/mounts
 # A surviving configuration file does not prove the daemon is still running.
 check dnsmasq-running pidof dnsmasq
 check dnsmasq-dhcp-listener dnsmasq_dhcp

@@ -47,7 +47,7 @@ class PrebuildPackagesTest(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.compile()
         env = dict(fixture.env, GITHUB_EVENT_NAME="schedule", SAVE_MODE="save",
-                   GITHUB_REPOSITORY_VISIBILITY="public", PACKAGE_CHECKPOINT_KEY="a1" * 32,
+                   PACKAGE_CHECKPOINT_KEY="a1" * 32,
                    GITHUB_RUN_ID="456", GITHUB_RUN_ATTEMPT="2")
         result = run_step(PACK, ROOT, env)
         self.assertEqual(result.returncode, 0, result.stderr)

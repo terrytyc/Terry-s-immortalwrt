@@ -63,24 +63,10 @@ apply_change() {
 }
 
 wait_for() {
-	local passes=0 target="${2:-1}" sample previous=
-	while :; do
-		sample=
-		if "$1"; then
-			# A probe may identify the observed service instance. A new
-			# instance needs its own full run of consecutive successes.
-			[ "$sample" = "$previous" ] || passes=0
-			previous=$sample
-			passes=$((passes + 1))
-			if [ "$passes" -ge "$target" ]; then
-				budget
-				return $?
-			fi
-		else
-			passes=0
-		fi
+	until "$1"; do
 		pause 5 || return 1
 	done
+	budget
 }
 
 boot_ready() {
@@ -223,77 +209,7 @@ install_config() {
 }
 
 enable_service() {
-	apply_change "$1" enable && probe 5 "$1" enabled && apply_change "$1" start
-}
-
-adg_healthy() {
-	probe 5 /etc/init.d/AdGuardHome isrunning && probe 35 /etc/init.d/AdGuardHome install_check
-}
-
-warn_adg() {
-	adg_failed=1
-	logger -t terry-restore "Warning: AdGuard Home not ready, continuing with PassWall."
-}
-
-global_proxy() {
-	# Check the service command and its config argument, not the order of
-	# unrelated flags. Validators can use the same global.json.
-	local bin arg running= matched= config=/tmp/etc/passwall/acl/default/global.json
-	IFS= read -r -d '' bin || return 1
-	case "${bin##*/}" in
-		xray|sing-box) ;;
-		sslocal) running=1 ;;
-		*) return 1 ;;
-	esac
-	while IFS= read -r -d '' arg; do
-		case "$arg" in
-			run) running=1; continue ;;
-			check|-test|--test|-test=*|--test=*|--check-config|-dump|--dump|-h|--help|--version) return 1 ;;
-			-c|-config|--config) IFS= read -r -d '' arg || return 1 ;;
-			-c=*|-config=*|--config=*) arg=${arg#*=} ;;
-			*) continue ;;
-		esac
-		[ "$arg" = "$config" ] || return 1
-		matched=1
-	done
-	[ -n "$running" ] && [ -n "$matched" ]
-}
-
-start_ticks() {
-	# Field 22 of /proc/PID/stat. The parenthesized name can contain
-	# whitespace and closing parentheses, so strip it before splitting.
-	awk -v pid="$1" '$1 == pid && sub(/^.*\) /, "") && $20 ~ /^[0-9]+$/ { print $20 }' "/proc/$1/stat"
-}
-
-passwall_ready() {
-	local port sockets pid started
-	# A busy lock can make PassWall start return success without a proxy.
-	# Read only the data field written by set_cache_var, never source the cache.
-	port=$(probe 5 awk -F"'" '$1 == "ACL_GLOBAL_redir_port=" && NF == 3 && $3 == "" &&
-		$2 ~ /^[1-9][0-9]*$/ { print $2 }' /tmp/etc/passwall/var) || return 1
-	[ "$port" -gt 0 ] && [ "$port" -le 65535 ] || return 1
-	sockets=$(probe 5 ss -lntp) || return 1
-	for pid in $(probe 5 pidof xray sing-box sslocal); do
-		started=$(start_ticks "$pid") && [ -n "$started" ] || continue
-		global_proxy < "/proc/$pid/cmdline" || continue
-		printf '%s\n' "$sockets" | awk -v pid="$pid" -v port="$port" '
-			{ state = ($1 ~ /^tcp6?$/ ? 2 : 1) }
-			$state == "LISTEN" && $(state+3) ~ (":" port "$") && index($0, ",pid=" pid ",") { ok=1 }
-			END { exit !ok }' || continue
-		# If ADG is unavailable, local DNS may be down too. Still require
-		# the actual PassWall process and listening socket in both samples.
-		if ! dns_ok www.cloudflare.com && ! dns_ok www.kernel.org; then
-			if [ "$adg_failed" = 0 ]; then
-				adg_healthy && return 1
-				warn_adg
-			fi
-			logger -t terry-restore "Warning: local DNS unavailable with AdGuard Home down."
-		fi
-		[ "$started" = "$(start_ticks "$pid")" ] || return 1
-		sample="$pid:$started:$port"
-		return 0
-	done
-	return 1
+	apply_change "$1" enable && apply_change "$1" start
 }
 
 stage boot
@@ -309,15 +225,11 @@ budget 300 && wait_for acme_ready || fail
 stage acme
 issue && install_config uhttpd || fail
 stage adguardhome
-adg_failed=0
 budget 60 && [ ! -e /etc/uci-defaults/40_luci-AdGuardHome ] &&
 	probe 15 /bin/sh /usr/share/luci-app-adguardhome/core-manager.sh trusted &&
 	[ ! -s /tmp/.uci/aghmanager ] && apply_change uci -q set aghmanager.config.enabled=1 &&
-	apply_change uci -q commit aghmanager && enable_service /etc/init.d/AdGuardHome && wait_for adg_healthy || warn_adg
-# A filtered name must not disable the final DNS check or prime its cache.
-if [ "$adg_failed" = 0 ] && ! dns_ok downloads.immortalwrt.org && ! dns_ok openwrt.org; then
-	logger -t terry-restore "Warning: local DNS not ready before PassWall."
-fi
+	apply_change uci -q commit aghmanager && enable_service /etc/init.d/AdGuardHome ||
+	logger -t terry-restore "Warning: AdGuard Home startup failed, continuing with PassWall."
 stage passwall
 # Always install the profile. If the factory startup exhausted the deadline,
 # avoid a concurrent start and let the next boot pick up the restored file.
@@ -326,8 +238,8 @@ idle=0
 wait_for passwall_idle && idle=1
 install_config passwall || fail
 [ "$idle" = 1 ] && apply_change uci -q set 'passwall.@global[0].enabled=1' && apply_change uci -q commit passwall &&
-	enable_service /etc/init.d/passwall && wait_for passwall_ready 2 ||
-	logger -t terry-restore "Warning: PassWall or local DNS not ready, continuing with cleanup."
+	enable_service /etc/init.d/passwall ||
+	logger -t terry-restore "Warning: PassWall startup skipped or failed, continuing with cleanup."
 stage cleanup
 link=/etc/rc.d/S99terry_restore
 if [ -L "$link" ] && [ "$(readlink "$link")" = '../init.d/terry_restore' ]; then

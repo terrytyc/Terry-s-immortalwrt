@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import stat
 import struct
 import tempfile
@@ -24,6 +25,7 @@ LINUX = UUID("0fc63daf-8483-4772-8e79-3d69d8477de4").bytes_le
 BIOS = UUID("21686148-6449-6e6f-744e-656564454649").bytes_le
 HEADER = struct.Struct("<8sIIIIQQQQ16sQIII")
 CHUNK = 1024 * 1024
+ZERO = bytes(CHUNK)
 
 
 def require(ok, reason):
@@ -71,7 +73,14 @@ def decompress(stream):
     require(not decoder.unused_data and not stream.read(1), "Trailing data or metadata after gzip stream")
 
 
-def inspect(stream, output=None):
+def sparse_write(file, chunk):
+    if chunk == ZERO[:len(chunk)]:
+        file.seek(len(chunk), os.SEEK_CUR)
+    else:
+        file.write(chunk)
+
+
+def inspect(stream, write=None):
     """Check the complete stream, optionally writing a normalized uncompressed payload."""
     primary, tail = bytearray(), bytearray()
     prefix_hash = hashlib.sha256()
@@ -84,33 +93,35 @@ def inspect(stream, output=None):
         data = block[:remaining]
         remaining -= len(data)
         prefix_hash.update(data)
-        if output is not None:
-            output.write(data)
+        if write:
+            write(data)
         tail.extend(block[len(data):])
         require(len(tail) <= 63 * SECTOR, "Unexpected data beyond the image")
     require(not remaining and len(tail) >= 33 * SECTOR and len(tail) % SECTOR == 0,
             "Truncated or unaligned image")
     require(not any(tail) or (tail[:len(backup)] == backup and not any(tail[len(backup):])),
             "Nonblank or corrupt backup GPT or padding")
-    if output is not None:
-        output.write(backup)
+    if write:
+        write(backup)
     return prefix_hash.digest(), tail == backup
 
 
-def normalize(path: Path) -> bool:
+def normalize(path: Path, disk: Path | None = None) -> bool:
+    """Use the sparse acceptance disk for both GPT verification and any recompression."""
     original = path.lstat()
     require(stat.S_ISREG(original.st_mode), "Expected a regular image file")
     temporary = None
     try:
-        with path.open("rb") as source:
-            fingerprint, valid = inspect(source)
+        with (disk.open("x+b") if disk is not None else tempfile.TemporaryFile()) as raw:
+            with path.open("rb") as source:
+                fingerprint, valid = inspect(source, lambda chunk: sparse_write(raw, chunk))
             if valid:
                 return False
-            source.seek(0)
+            raw.seek(0)
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".gpt-", delete=False) as tmp:
                 temporary = Path(tmp.name)
                 with gzip.GzipFile(filename="", fileobj=tmp, mode="wb", compresslevel=6, mtime=0) as out:
-                    inspect(source, out)
+                    shutil.copyfileobj(raw, out, CHUNK)
                 tmp.flush()
                 os.chmod(temporary, stat.S_IMODE(original.st_mode))
                 os.fsync(tmp.fileno())
@@ -134,11 +145,17 @@ def normalize(path: Path) -> bool:
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
+    parser.add_argument("--extract", type=Path,
+                        help="Write a new sparse disk and print boot offset, root offset and root length in bytes")
     args = parser.parse_args()
     try:
-        changed = normalize(args.image)
+        changed = normalize(args.image, args.extract)
     except (OSError, ValueError, zlib.error) as error:
         parser.error(str(error))
-    print("Completed and verified image GPT." if changed else "Image GPT already verified.")
+    if args.extract:
+        print(BOOT_START * SECTOR, ROOT_START * SECTOR, (TABLE_START - ROOT_START) * SECTOR)
+    else:
+        print("Completed and verified image GPT." if changed else "Image GPT already verified.")

@@ -20,7 +20,6 @@ BUFFER = 2**20
 MANIFEST = "manifest.json"
 BOT = "github-actions[bot]"
 MARKER = "terry-ci-payload-v1"
-LEGACY_MARKER = "terry-ci-private-payload-v1"
 SHA = r"[0-9a-f]{40}"
 DIGEST = r"[0-9a-f]{64}"
 POSITIVE = r"[1-9][0-9]*"
@@ -204,14 +203,14 @@ def source(api, tag, sha, *, previous_firmware=False):
     return dict(schema=1, repo=api.repo, tag=tag, run=run, attempt=attempt, sha=sha)
 
 
-def notes(src, marker=MARKER):
-    return "{marker} repo={repo} run={run} attempt={attempt} sha={sha} tag={tag}".format(marker=marker, **src)
+def notes(src):
+    return "{marker} repo={repo} run={run} attempt={attempt} sha={sha} tag={tag}".format(marker=MARKER, **src)
 
 
 def check_release(release, src):
     require(release.get("author", {}).get("login") == BOT and release.get("prerelease") is True
             and release.get("tag_name") == release.get("name") == src["tag"]
-            and release.get("target_commitish") == src["sha"] and release.get("body") in (notes(src), notes(src, LEGACY_MARKER))
+            and release.get("target_commitish") == src["sha"] and release.get("body") == notes(src)
             and type(release.get("id")) is int and release["id"] > 0 and type(release.get("draft")) is bool,
             "Release provenance or ownership mismatch.")
 

@@ -34,7 +34,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      GITHUB_REPOSITORY_VISIBILITY: ${{ github.event.repository.private && 'private' || 'public' }}
       PACKAGES_KEY: ${{ inputs.packages-key }}
       PARTIAL_KEY: ${{ inputs.partial-key }}
     defaults:
@@ -224,20 +223,10 @@ jobs:
             echo '复用整套软件包检查点，原到期时间不变。' >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Plan weekly second boot on the generic image
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.pppoe_username == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/prebuild-plan.py --reboot
-
       - name: Validate and collect the firmware
         if: github.event_name == 'workflow_dispatch'
         id: delivery
         uses: ./.github/actions/assemble-firmware
-
-      - name: Verified weekly second boot
-        if: github.event_name == 'workflow_dispatch' && steps.delivery.outcome == 'success' && env.TERRY_REBOOT_TEST == '1'
-        run: echo '本周已通过同一虚拟磁盘的二次启动验收。' >> "$GITHUB_STEP_SUMMARY"
 
       # Pin the actual inputs even on a full cache hit, when no new package was saved.
       # Only the separate save confirmation below can authorize reuse of a failed build.
@@ -276,30 +265,10 @@ jobs:
           LLVM_STATUS: ${{ inputs.llvm-status }}
           RUST_REUSED: ${{ fromJSON(inputs.rust-ref).run != github.run_id || fromJSON(inputs.rust-ref).attempt != github.run_attempt }}
           RUST_SOURCE_ATTEMPT: ${{ fromJSON(inputs.rust-ref).run == github.run_id && fromJSON(inputs.rust-ref).attempt != github.run_attempt && fromJSON(inputs.rust-ref).attempt || '' }}
+          PACKAGE_RUN: ${{ steps.packages.outputs.run-id }}
           PACKAGE_EXACT: ${{ steps.download-release.outputs.rejected == 'true' && steps.packages.outputs.mode == 'exact' && 'false' || steps.exact.outputs.restored }}
           PACKAGE_PARTIAL: ${{ steps.download-release.outputs.rejected == 'true' && steps.packages.outputs.mode == 'partial' && 'false' || steps.rebuilt.outputs.restored }}
         run: python3 scripts/component-report.py "$RUNNER_TEMP/firmware-artifact" --github
-
-      - name: Report package reuse
-        if: github.event_name == 'workflow_dispatch' && (steps.exact.outputs.restored == 'true' || steps.rebuilt.outputs.restored == 'true')
-        env:
-          SOURCE_RUN: ${{ steps.packages.outputs.run-id }}
-          REUSE: ${{ steps.packages.outputs.mode == 'exact' && '整套软件包已复用' || '已复用经校验的软件包，并重建发生变更的独立包' }}
-        run: echo "$REUSE。来源运行 $SOURCE_RUN，本次镜像已通过单口、双口和四口验收。" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Name the verified firmware bundle
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          shopt -s nullglob
-          images=("$RUNNER_TEMP/firmware-artifact/"*.img.gz)
-          (( ${#images[@]} == 1 ))
-          name=${images[0]##*/}
-          name=${name%.img.gz}
-          [[ $name =~ ^terry-immortalwrt-[0-9]+\.[0-9]+\.[0-9]+-x86_64_ext4_efi-[0-9]{8}$ ]]
-          echo "FIRMWARE_NAME=$name" >> "$GITHUB_ENV"
-          # Releases are isolated by attempt tag. Actions retries share the same run.
-          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then name="$name-attempt-$GITHUB_RUN_ATTEMPT"; fi
-          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
 
       - name: Publish the verified firmware to GitHub Releases
         if: github.event_name == 'workflow_dispatch'

@@ -22,7 +22,7 @@ checks = (scripts / "check-guest-defaults.sh").read_text()
 class GuestRestore(unittest.TestCase):
     def test_restoration_is_an_isolated_one_shot_with_the_expected_mac(self):
         with patch.object(guest.shutil, "copyfile"), patch.object(guest.subprocess, "run") as create, \
-                patch.dict(os.environ, TERRY_REBOOT_TEST="1"), patch.object(guest, "guest_console") as console:
+                patch.object(guest, "guest_console") as console:
             guest.boot(Path("fixture.raw"), "25.12.2", 2, Path("."), "a" * 64, injected=True, restore=True)
             create.assert_not_called()
             console.assert_called_once()

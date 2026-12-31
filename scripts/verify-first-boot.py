@@ -50,7 +50,7 @@ def boot(disk, release, ports, temp, expected, *, injected, restore=False):
     shutil.copyfile(ovmf / "OVMF_VARS_4M.fd", nvram)
     accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
     drive = f"format=raw,snapshot=on,file={disk}"
-    repeat = injected and not restore and os.getenv("TERRY_REBOOT_TEST") == "1"
+    repeat = injected and not restore
     if ports == 4 or repeat:
         # Exercise a larger disk on four ports. The extra two-port boot
         # reopens exactly the same disposable overlay and UEFI variables.
@@ -80,7 +80,7 @@ def boot(disk, release, ports, temp, expected, *, injected, restore=False):
         guest_console(args, release, ports, expected, "injected seed")
         guest_console(args, release, ports, expected, "injected verify")
     else:
-        guest_console(args, release, ports, expected, "injected" if injected else "full")
+        guest_console(args, release, ports, expected, "full")
 
 
 def guest_console(args, release, ports, expected, profile):
@@ -124,10 +124,6 @@ def guest_console(args, release, ports, expected, profile):
             failed = re.findall(r"(?m)^TERRY_FAIL ([a-z0-9-]{1,48})\r*$", output)
             raise SystemExit(f"{ports}-port guest failed: " + ", ".join(failed))
         # Only relay allowlisted codes. The guest console may include private data.
-        if "TERRY_WARN passwall-doh" in output.splitlines():
-            print("::warning::离线检查无法确定 PassWall DoH 路由，请核对实际代理出口。", flush=True)
-        if "TERRY_WARN passwall-geosite-samples" in output.splitlines():
-            print("::warning::Xray 未通过 Netflix 或 Disney 示例标签检查，基础 Geo 数据已通过。", flush=True)
         for reason in ("unknown-or-ambiguous-layout", "different-upstream-margins"):
             if f"TERRY_SKIP luci-apk-post-commit {reason}" in output.splitlines():
                 print(f"SKIP {ports}-port LuCI APK post-commit check ({reason})", flush=True)

@@ -133,8 +133,8 @@ esac
             (tmp / "feed").chmod(0o700)
             (tmp / "original").write_text("online\n")
             wan = GUEST[GUEST.index("check_wan() {"):GUEST.index("wait_for_services() {")]
-            checks = GUEST[GUEST.index('if [ "$4" = injected ]'):GUEST.index("check passwall-geodata ")]
-            script = "failed=0\nports=$1\nstable_feeds() { :; }\napk() { :; }\n"
+            checks = GUEST[GUEST.index('if [ "$4" = injected ]'):GUEST.index("check passwall-geodata ")] + "fi\n"
+            script = "failed=0\nports=$1\nstable_feeds() { :; }\napk() { :; }\npersistence_seed() { :; }\n"
             script += GUEST[GUEST.index("check() {"):GUEST.index("passwall_geodata() {")] + wan + checks
             script = script.replace("/usr/sbin/terry-passwall-feed", "./feed").replace("/etc/.terry-", "./.terry-")
             script = script.replace("/usr/share/terry-passwall/online.list", "original")
@@ -148,7 +148,7 @@ esac
                     (tmp / "probe").write_text(script + (digest if fault != "digest" else "0" * 64) + "\n")
                     (tmp / "calls").write_text("")
                     (tmp / "current").write_text("online\n")
-                    result = subprocess.run([*SHELL, "probe", str(ports), "25.12.2", "1", profile],
+                    result = subprocess.run([*SHELL, "probe", str(ports), "25.12.2", "1", profile, "seed"],
                                             env=dict(PATH=f"{tmp}:" + os.environ["PATH"], fault=fault),
                                             cwd=tmp, text=True, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, int(bool(fault)), result.stderr)
@@ -158,8 +158,32 @@ esac
                         self.assertIn("TERRY_CHECK wan-credential-bytes", result.stdout)
                         self.assertIn("TERRY_CHECK initial-network-committed", result.stdout)
                     else:
-                        self.assertEqual(calls, ["status", "offline", "status", "online"] if ports == 2 else ["status"])
+                        self.assertEqual(calls, ["status", "offline", "status", "online"] if ports == 2 else [])
                         self.assertEqual((tmp / "current").read_text(), "offline\n" if fault == "restore" else "online\n")
+
+    def test_all_topologies_exercise_network_and_only_two_ports_exercise_applications(self):
+        # Execute the guest's actual branch selection with the checks stubbed out.
+        script = """
+ports=$1
+failed=0
+check() { echo "$1"; }
+check_wan() { echo wan; }
+lan_bridge_section() { echo bridge; }
+luci_empty_login() { :; }
+rm() { :; }
+""" + GUEST[GUEST.index("check service-startup "):]
+        for ports in (1, 2, 4):
+            with self.subTest(ports=ports):
+                run = subprocess.run([*SHELL, "-c", script, "probe", str(ports), "25.12.2", "0", "full"],
+                                     text=True, capture_output=True, check=True, timeout=5)
+                markers = run.stdout.splitlines()
+                for name in ("uefi", "wan", "lan-members", "dhcp-start", "dns-expand-hosts", "firewall", "dnsmasq-dhcp-listener",
+                             "dnsmasq-local-dns", "gpt-expanded" if ports == 4 else "gpt-unchanged"):
+                    self.assertIn(name, markers)
+                for name in ("passwall-geodata", "project-version-locks", "luci-apk-post-commit", "oaf-live-rates",
+                             "package-manager-plan-status", "luci-ucode-handler", "TERRY_CHECK luci-empty-login"):
+                    self.assertEqual(name in markers, ports == 2, name)
+                self.assertEqual("gpt-expanded" in markers, ports == 4)
 
     def test_services_reach_readiness_and_stay_up(self):
         self.probe()

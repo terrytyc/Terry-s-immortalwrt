@@ -105,6 +105,10 @@ class CoreReleases(unittest.TestCase):
     def test_no_adguard_download_even_on_xray_fallback(self):
         with patch.object(cores.github, "get_json", return_value=dict(release(), assets=[])) as query, \
                 patch.object(cores, "fetch") as fetch, redirect_stdout(io.StringIO()):
+            with self.assertRaises(FileNotFoundError):
+                cores.prepare(self.root)
+            query.assert_not_called()
+            cores.resolve(self.root)
             cores.prepare(self.root)
         query.assert_called_once_with("XTLS/Xray-core", "releases/latest")
         fetch.assert_not_called()

@@ -73,7 +73,7 @@ jobs:
       - name: Compute stage fingerprints
         id: configure
         run: |
-          bash scripts/checkpoint-key.sh "$SOURCE_DIR" >> "$GITHUB_OUTPUT"
+          python3 scripts/checkpoint-inputs.py "$SOURCE_DIR" >> "$GITHUB_OUTPUT"
           jq -r '"待校验的独立工具 APK（\(.standalone | length) 个）　\(.standalone | keys | join("、"))"' \
             "$SOURCE_DIR/.terry-package-inputs.json" >> "$GITHUB_STEP_SUMMARY"
           jq -r '"可单独重编的软件包（\(.leaves|length) 个）　\(.leaves|keys|map(split("/")[-1])|join("、"))。"' \

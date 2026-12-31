@@ -13,9 +13,14 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
+from test_third_party_releases import receipt as release_lock
+
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import apk_catalog
+import compile_packages as compiler
+
 SPEC = importlib.util.spec_from_file_location("stable_apks", SCRIPTS / "prefer-stable-apks.py")
 stable = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(stable)
@@ -145,24 +150,49 @@ class Transfers(unittest.TestCase):
                     self.assertEqual(dest.read_bytes(), b"old")
                     self.assertEqual(list(dest.parent.iterdir()), [dest])
 
+    def test_third_party_candidates_share_one_verified_lock_and_download_only_listed_assets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.3"\nCONFIG_TARGET_x86_64=y\n')
+            lock = release_lock()
+            (root / stable.github.RECEIPT).write_text(json.dumps(lock))
+            names = ("luci-app-pushbot", "luci-i18n-pushbot-zh-cn", "luci-app-oaf", "kmod-oaf")
+            local = {name: stable.Package(pkg(name), root / name, "source", "", "") for name in names}
+            with (patch.object(stable, "world", return_value=(list(names), set(names))),
+                  patch.object(stable, "local_packages", return_value=local),
+                  patch.object(stable, "official_catalog", return_value={}),
+                  patch.object(stable.github, "validate", wraps=stable.github.validate) as validate,
+                  patch.object(stable.github, "download", side_effect=lambda asset, dest: dest.touch()) as fetch,
+                  patch.object(stable, "info", side_effect=lambda _, p: pkg(p.parent.name.removeprefix("third-"))),
+                  patch.object(stable, "digest", side_effect=AssertionError("redundant file hash")),
+                  patch.object(stable, "apply") as apply):
+                stable.prefer(root)
+                validate.assert_called_once_with(lock)
+                self.assertEqual(fetch.call_count, 2)
+                chosen = apply.call_args.args[4]
+                self.assertEqual(set(chosen), {"luci-app-pushbot", "luci-app-oaf"})
+                for name, package in chosen.items():
+                    asset = lock["sources"][stable.THIRD[name]]["assets"][name]
+                    self.assertEqual((package.source, package.sha256), (asset["url"], asset["sha256"]))
+
     def test_github_download_status_only_propagates_temporary_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
             name = "luci-app-pushbot"
-            sources = {project: {} for project in stable.THIRD.values()}
-            sources["pushbot"]["assets"] = {name: {"sha256": "a" * 64}}
-            (root / ".terry-third-party-releases.json").write_text(json.dumps({"schema": 1, "sources": sources}))
+            lock = release_lock()
+            (root / stable.github.RECEIPT).write_text(json.dumps(lock))
             local = {name: stable.Package(pkg(name), Path("local.apk"), "source", "", "")}
             with patch.object(stable, "world", return_value=([name], {name})), \
                  patch.object(stable, "local_packages", return_value=local), \
                  patch.object(stable, "official_catalog", return_value={}), \
                  patch.object(stable, "passwall_candidates", return_value={}), \
-                 patch.object(subprocess, "run") as run, redirect_stderr(io.StringIO()):
-                run.side_effect = subprocess.CalledProcessError(75, "third-party-releases")
+                 patch.object(stable.github, "download") as fetch, redirect_stderr(io.StringIO()):
+                fetch.side_effect = stable.github.NetworkError("temporary outage")
                 self.assertEqual(stable.main([directory]), 75)
-                run.side_effect = subprocess.CalledProcessError(1, "third-party-releases")
-                with self.assertRaises(subprocess.CalledProcessError):
+                self.assertEqual(fetch.call_args.args[0], lock["sources"]["pushbot"]["assets"][name])
+                fetch.side_effect = ValueError("digest mismatch")
+                with self.assertRaisesRegex(ValueError, "digest mismatch"):
                     stable.main([directory])
             self.assertEqual(list(root.glob(".terry-apks-*")), [])
 
@@ -203,8 +233,7 @@ class Policy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
-            (root / ".terry-third-party-releases.json").write_text(json.dumps(
-                dict(schema=1, sources=dict.fromkeys(stable.THIRD.values(), {}))))
+            (root / stable.github.RECEIPT).write_text(json.dumps(release_lock()))
             meta = pkg(name, "26.12.22-r1", origin="feeds/packages/feeds/packages/net/" + name)
             local = {name: stable.Package(meta, root / "bin/packages/x86_64/packages/x.apk", "source", "", "")}
             record = dict(version=meta["version"], url="https://github.com/XTLS/Xray-core/releases/asset",
@@ -239,11 +268,11 @@ class Policy(unittest.TestCase):
             path = root / stable.filename(meta)
             path.write_bytes(b"apk")
             item = stable.Package(meta, path, "official", "url", "", stable.digest(path), "b" * 64)
-            with (patch.object(stable, "official_catalog", return_value={("packages/x86_64", "packages", name): item}),
-                  patch.object(stable, "download"), patch.object(stable, "run", return_value=json.dumps(archive))):
-                selected = stable.preselect(root, "apk", root, plan)
+            with (patch.object(compiler, "official_catalog", return_value={("packages/x86_64", "packages", name): item}),
+                  patch.object(compiler, "download"), patch.object(compiler, "run", return_value=json.dumps(archive))):
+                selected = compiler.preselect(root, "apk", root, plan)
                 self.assertEqual(selected, {name: item})
-                self.assertEqual(stable.preselect(root, "apk", root, {name: "9"}), {})
+                self.assertEqual(compiler.preselect(root, "apk", root, {name: "9"}), {})
             self.assertEqual(leaf.install(root, pkginfo, selected), [name])
             self.assertEqual((pkginfo / "tcping.default.install").read_text().strip(), name)
             dest = root / "bin/packages/x86_64/packages" / path.name
@@ -268,17 +297,17 @@ class Policy(unittest.TestCase):
             root = Path(directory)
             (root / "staging_dir/target-x86").mkdir(parents=True)
             (root / ".terry-package-inputs.json").write_text('{"standalone":{"tcping":"1"}}')
-            with (patch.object(stable, "preselect", side_effect=stable.DownloadError("outage")),
-                  patch.object(stable, "run", return_value="2"),
+            with (patch.object(compiler, "preselect", side_effect=stable.DownloadError("outage")),
+                  patch.object(compiler, "run", return_value="2"),
                   patch.object(subprocess, "run") as make):
-                stable.compile_packages(root)
+                compiler.compile_packages(root)
                 args = make.call_args.args[0]
                 self.assertIn("-j2", args)
                 self.assertNotIn("builddirs-compile", str(args))
                 self.assertIn(".package_compile", str(args))
-            with (patch.object(stable, "preselect", side_effect=ValueError("bad signature")),
+            with (patch.object(compiler, "preselect", side_effect=ValueError("bad signature")),
                   patch.object(subprocess, "run") as make, self.assertRaisesRegex(ValueError, "signature")):
-                stable.compile_packages(root)
+                compiler.compile_packages(root)
             make.assert_not_called()
 
     def test_pushbot_crypto_requires_a_matching_native_release(self):
@@ -296,8 +325,7 @@ class Policy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
-            sources = dict.fromkeys(stable.THIRD.values(), {})
-            (root / ".terry-third-party-releases.json").write_text(json.dumps(dict(schema=1, sources=sources)))
+            (root / stable.github.RECEIPT).write_text(json.dumps(release_lock()))
             marker = root / "staging_dir/target-x86_64_musl/pkginfo" / fix.MARKER
             marker.parent.mkdir(parents=True)
             local, catalog = {}, {}
@@ -327,8 +355,7 @@ class Policy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
-            sources = dict.fromkeys(stable.THIRD.values(), {})
-            (root / ".terry-third-party-releases.json").write_text(json.dumps(dict(schema=1, sources=sources)))
+            (root / stable.github.RECEIPT).write_text(json.dumps(release_lock()))
             local, catalog = {}, {}
             for name, version in versions.items():
                 feed = "luci" if name in theme.PACKAGES else "packages"
@@ -422,8 +449,7 @@ class Policy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".config").write_text('CONFIG_VERSION_NUMBER="25.12.2"\nCONFIG_TARGET_x86_64=y\n')
-            sources = dict.fromkeys(stable.THIRD.values(), {})
-            (root / ".terry-third-party-releases.json").write_text(json.dumps(dict(schema=1, sources=sources)))
+            (root / stable.github.RECEIPT).write_text(json.dumps(release_lock()))
             local, catalog = {}, {}
             for name in ("luci-app-ddns", "tcping", "luci-app-new", "unused"):
                 feed = "luci" if name.startswith("luci-") else "packages"
@@ -489,7 +515,7 @@ class Policy(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"tampered")
             path.write_text(("0" * 64 + " *luci/app.apk\n") * 2)
             with self.assertRaisesRegex(ValueError, "Ambiguous"):
-                stable.checksum_list(path)
+                apk_catalog.checksum_list(path)
 
     def test_later_dependency_makes_an_earlier_published_ui_installable(self):
         local = {n: stable.Package(pkg(n), Path(n), "source", "", "") for n in ("bad", "pushbot", "ucode", "zz")}
@@ -913,8 +939,8 @@ class PassWall(unittest.TestCase):
         self.assertEqual(self.select_luci(HTTPError("", 404, "", {}, None)).identity, "a" * 64)
         with self.assertRaisesRegex(ValueError, "Missing PassWall package"):
             self.select_luci(dict(release, assets=[]), feed=None)
-        with self.assertRaises(stable.DownloadError):
-            self.select_luci(stable.core_releases.github.NetworkError("timed out"))
+        with self.assertRaises(stable.github.NetworkError):
+            self.select_luci(stable.github.NetworkError("timed out"))
 
     def test_damaged_api_body_returns_75_without_switching_to_older_passwall_feed(self):
         gh = stable.core_releases.github

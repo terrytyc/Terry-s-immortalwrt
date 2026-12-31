@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -29,11 +30,28 @@ class CollectFirmware(unittest.TestCase):
                 result = self.collect(folder, image, date)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 name = f"terry-immortalwrt-{version}-x86_64_ext4_efi-{date.replace('-', '')}.img.gz"
+                self.assertEqual(result.stdout.decode(), name.removesuffix(".img.gz") + "\n")
                 artifact = folder / "artifact"
                 data = (folder / image).read_bytes()
                 self.assertEqual((artifact / name).read_bytes(), data)
                 self.assertEqual((artifact / "SHA256SUMS").read_text(),
                                  f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+
+    def test_luci_language_selects_apps_and_implicit_theme_translations(self):
+        seed = ROOT / "configs/x86-64.config"
+        self.assertIn("CONFIG_LUCI_LANG_zh_Hans=y", seed.read_text().splitlines())
+        self.assertNotIn("\nCONFIG_PACKAGE_luci-i18n-", seed.read_text())
+        verify = (ROOT / "scripts/verify-firmware.sh").read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        selected = [line.removeprefix("CONFIG_PACKAGE_").removesuffix("=y") for line in seed.read_text().splitlines()
+                    if line.startswith("CONFIG_PACKAGE_") and line.endswith("=y")]
+        translations = ["luci-i18n-" + key + "-zh-cn" for key in ("base", "adguardhome-manager", "passwall", "argon-config")]
+        with tempfile.TemporaryDirectory() as tmp:
+            config, manifest = Path(tmp, ".config"), Path(tmp, "image.manifest")
+            for missing, omit in ((None, None), ("luci-i18n-argon-config-zh-cn", None), (None, "luci-i18n-passwall-zh-cn")):
+                config.write_text("".join(f"CONFIG_PACKAGE_{n}=y\n" for n in translations if n != omit))
+                manifest.write_text("".join(f"{n} - 1\n" for n in selected + translations if n != missing))
+                result = subprocess.run([sys.executable, "-c", verify, manifest, seed, config], capture_output=True)
+                self.assertEqual(result.returncode == 0, not missing and not omit, result.stderr)
 
     def test_no_snapshot_or_incorrect_target_label(self):
         for prefix in ("immortalwrt-SNAPSHOT-x86-64-generic", "immortalwrt-25.12.2-x86-generic"):

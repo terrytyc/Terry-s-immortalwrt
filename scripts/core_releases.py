@@ -186,8 +186,6 @@ def reject_adguard_core(tree):
 
 def prepare(root):
     reject_adguard_core(root / "files")
-    if not (root / RECEIPT).exists():
-        resolve(root)
     entries = read(root, "resolved")
     for name, info in entries.items():
         if "fallback" in info:

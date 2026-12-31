@@ -22,12 +22,9 @@ class KeyTest(unittest.TestCase):
         self.root = Path(temp.name).resolve() / "source"
         self.root.mkdir()
         self.project = self.root.parent / "project"
-        for p in ["build-base-stage.sh", "compile-llvm-stage.sh", "compile-rust-stage.sh", "compile-firmware-packages.sh"]:
-            self.file(self.project / "scripts" / p, "#!/bin/sh\n: # " + p)
-        self.selection = self.project / "scripts/prefer-stable-apks.py"
-        self.file(self.selection, "def compile_packages(root): return preselect(root)\n"
-                  "def preselect(root): return official_catalog(root)\n"
-                  "def official_catalog(root): return 1\ndef prefer(root): return 3\n")
+        for name in ("build-base-stage.sh", "compile-llvm-stage.sh", "compile-rust-stage.sh",
+                     "compile-firmware-packages.sh", "compile_packages.py", "apk_catalog.py", "standalone_apks.py"):
+            self.file(self.project / "scripts" / name, "# " + name)
         self.enterContext(patch.object(keys, "PROJECT", self.project))
         self.enterContext(patch.object(keys, "runner", return_value={"compiler": "1"}))
         self.shell(["git", "init", "-q"], self.root)
@@ -123,21 +120,16 @@ buildtypes-system/apk = host
         self.assertNotEqual(changed["llvm-key"], self.orig["llvm-key"])
         self.assertEqual(changed["base-key"], self.orig["base-key"])
 
-    def test_luci_payload_changes_keep_legacy_exact_key_but_rebuild_only_one_leaf(self):
+    def test_luci_payload_changes_are_in_the_exact_key_and_rebuild_only_one_leaf(self):
         paths = ["luasrc/controller/demo.lua", "luasrc/view/demo.htm", "ucode/demo.uc",
                  "ucode/demo.ut", "root/usr/share/luci/menu.d/demo.json"]
         for path in paths:
             self.file(self.leaf + "/" + path, "old\n")
 
-        def legacy(root, target, bucket, assets):
-            return {p: h for p, h in bucket.items() if p not in assets}, assets, {}
-
-        with patch.object(keys, "luci_inputs", side_effect=legacy):
-            prior = self.get()
-            old = self.receipt
         current = self.get()
-        self.assertEqual(prior["packages-key"], current["packages-key"])
-        self.assertEqual(self.receipt["exact_inputs"], {k: old[k] for k in ("leaves", "partial_key")})
+        self.assertEqual(set(self.receipt), {"schema", "partial_key", "leaves", "standalone"})
+        self.assertEqual(current["partial-key"], self.receipt["partial_key"])
+        self.assertEqual(current["packages-key"], keys.digest(current["partial-key"], self.receipt["leaves"]))
         for path in paths:
             with self.subTest(path=path):
                 self.file(self.leaf + "/" + path, "updated\n")
@@ -197,7 +189,7 @@ buildtypes-system/apk = host
 
         old = prepare("v2.1.1", "static-binary")
         self.assertEqual(self.receipt["leaves"][target]["version"], "2.1.1-r1")
-        for version, binary in (("v2.1.1", "reissued"), ("v2.1.2", "new-version")):
+        for version, binary in (("v2.1.1", "reissued"), ("v2.1.2", "static-binary"), ("v2.1.2", "new-version")):
             changed = prepare(version, binary)
             self.assertEqual([k for k in old if old[k] != changed[k]], ["packages-key"])
         self.file(directory + "/terry-core.bin", "corrupt")
@@ -233,13 +225,16 @@ buildtypes-system/apk = host
         self.get()
         self.assertEqual(self.receipt["standalone"], {})
 
-    def test_compile_path_and_transitive_helpers_only_invalidate_package_stages(self):
-        original = self.selection.read_text()
-        for edit in ("return preselect(root)", "return official_catalog(root)", "return 1"):
-            self.file(self.selection, original.replace(edit, "return 2"))
-            self.assertEqual([k for k, value in self.get().items() if self.orig[k] != value],
-                             ["packages-key", "partial-key"])
-        self.file(self.selection, original.replace("return 3", "return 4"))
+    def test_compiler_and_catalog_invalidate_only_packages_while_assembly_is_independent(self):
+        for name in ("compile-firmware-packages.sh", "compile_packages.py", "apk_catalog.py", "standalone_apks.py"):
+            with self.subTest(script=name):
+                path = self.project / "scripts" / name
+                previous = path.read_text()
+                self.file(path, "modified")
+                self.assertEqual([k for k, value in self.get().items() if self.orig[k] != value],
+                                 ["packages-key", "partial-key"])
+                self.file(path, previous)
+        self.file(self.project / "scripts/prefer-stable-apks.py", "changed assembly policy")
         self.assertEqual(self.get(), self.orig)
 
     def add_luci(self, app):
@@ -258,41 +253,34 @@ buildtypes-system/apk = host
             self.file(path, (self.root / path).read_text() + value)
         self.commit(self.root / "feeds/luci")
         self.versions()
-        return target, folder, names
+        return target, folder
 
-    def test_real_luci_commits_track_app_and_translation_revisions_separately(self):
-        target, folder, names = self.add_luci("luci-app-page")
-        old = self.get()
-        for i, path in enumerate(("htdocs/resource.js", "po/zh_Hans/page.po")):
-            prior = self.receipt["leaves"][target]["git_versions"]
+    def test_luci_payloads_can_change_independently_only_within_one_feed_commit(self):
+        target, folder = self.add_luci("luci-app-page")
+        for path in ("htdocs/resource.js", "po/zh_Hans/page.po"):
+            prior = self.get()
+            self.assertNotIn("git_versions", self.receipt["leaves"][target])
             self.file(folder / path, "changed\n")
+            updated = self.get()
+            self.assertEqual([k for k in updated if updated[k] != prior[k]], ["packages-key"])
             self.commit(self.root / "feeds/luci")
             self.versions()
-            new = self.get()
-            self.assertEqual([k for k in new if new[k] != old[k]], ["packages-key"])
-            fresh = self.receipt["leaves"][target]["git_versions"]
-            self.assertEqual([n for n in names if fresh[n] != prior[n]], [names[i]])
-            self.assertTrue(fresh[names[i]].endswith("~" + self.shell(
-                ["git", "rev-parse", "--short=7", "HEAD"], folder)))
-            old = new
-        self.add_luci("luci-base")
-        old = self.get()
-        self.file(folder / "htdocs/resource.js", "another\n")
-        self.commit(self.root / "feeds/luci")
-        self.versions()
-        self.assertNotEqual(old["partial-key"], self.get()["partial-key"])
+            changed = self.get()
+            self.assertNotEqual(changed["partial-key"], updated["partial-key"])
+            self.assertNotEqual(changed["packages-key"], updated["packages-key"])
+            if path.startswith("htdocs/"):
+                self.add_luci("luci-base")
 
-    def test_same_luci_head_with_a_different_shallow_boundary_is_not_an_exact_hit(self):
-        target, folder, names = self.add_luci("luci-app-page")
+    def test_same_luci_head_with_a_different_shallow_boundary_invalidates_both_lookups(self):
+        _, folder = self.add_luci("luci-app-page")
         self.file("feeds/luci/README", "unrelated")
         self.commit(self.root / "feeds/luci")
         self.versions()
         initial = self.get()
-        revision = self.receipt["leaves"][target]["git_versions"]
         self.file("feeds/luci/.git/shallow", self.shell(["git", "rev-parse", "HEAD"], folder) + "\n")
         changed = self.get()
         self.assertNotEqual(initial["packages-key"], changed["packages-key"])
-        self.assertNotEqual(revision, self.receipt["leaves"][target]["git_versions"])
+        self.assertNotEqual(initial["partial-key"], changed["partial-key"])
 
     def test_unrelated_feed_commit_ui_and_delivery(self):
         self.file("feeds/packages/libs/other/Makefile", "# unrelated update\n")

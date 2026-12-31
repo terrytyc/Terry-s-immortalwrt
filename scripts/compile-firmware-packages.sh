@@ -12,4 +12,4 @@ if jq -e '.standalone | length > 0' "$source_dir/.terry-package-inputs.json" >/d
 fi
 # Keep the normal .package_compile cleanup and completion stamp. Only omit
 # verified leaf targets from the recursive make's default compile directory list.
-python3 "$(dirname -- "$0")/prefer-stable-apks.py" --compile "$source_dir"
+python3 "$(dirname -- "$0")/compile_packages.py" "$source_dir"

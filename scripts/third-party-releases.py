@@ -292,11 +292,14 @@ def save_receipt(path, receipt, index):
         scratch.replace(path)
 
 
+def read_sources(root):
+    """Validate the full release lock once before using any of its sources or assets."""
+    return validate(json.loads((root / RECEIPT).read_bytes()))["sources"]
+
+
 @retry_github
-def download(receipt, package, dest, fetch=request):
-    records = [r["assets"][package] for r in validate(receipt)["sources"].values() if package in r["assets"]]
-    require(len(records) == 1, "No unique stable APK for " + package)
-    asset = records[0]
+def download(asset, dest, fetch=request):
+    """Download one asset from read_sources(), checking its bytes as they arrive."""
     with fetch(asset["url"]) as body, tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as temp:
         scratch = Path(temp.name)
         try:
@@ -326,28 +329,18 @@ def download(receipt, package, dest, fetch=request):
 
 def run(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("resolve", "sources", "download"):
-        sub = commands.add_parser(name)
-        sub.add_argument("source_dir", type=Path)
-        if name == "download":
-            sub.add_argument("package")
-            sub.add_argument("output", type=Path)
+    parser.add_argument("command", choices=("resolve", "sources"))
+    parser.add_argument("source_dir", type=Path)
     args = parser.parse_args(argv)
-    path = args.source_dir / RECEIPT
     if args.command == "resolve":
         sources = {k: resolve_project(k) for k in PROJECTS if k != "adguardhome"}
         sources["adguardhome"], index = resolve_manager()
-        receipt = {"schema": 1, "sources": sources}
-        save_receipt(path, receipt, index)
-    else:
-        receipt = validate(json.loads(path.read_text(encoding="utf-8")))
-    if args.command == "download":
-        download(receipt, args.package, args.output)
-    else:
-        for key in PROJECTS:
-            source = receipt["sources"][key]
-            print(key, source["repo"], "refs/tags/" + source["tag"], source["commit"], sep="\t")
+        save_receipt(args.source_dir / RECEIPT, {"schema": 1, "sources": sources}, index)
+        return
+    sources = read_sources(args.source_dir)
+    for key in PROJECTS:
+        source = sources[key]
+        print(key, source["repo"], "refs/tags/" + source["tag"], source["commit"], sep="\t")
 
 
 def main(argv=None):

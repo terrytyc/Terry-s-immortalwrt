@@ -81,6 +81,32 @@ class NormalizeGPT(unittest.TestCase):
         self.assertTrue(gpt.normalize(self.path))
         self.assertEqual(gzip.decompress(self.path.read_bytes()), correct)
 
+    def test_extracts_the_verified_disk_without_decompressing_the_source_again(self):
+        backup = gpt.backup_gpt(self.data[:34 * 512])
+        for repaired in (False, True):
+            with self.subTest(repaired=repaired):
+                tail = bytes(63 * 512) if repaired else backup
+                disk = self.path.parent / "disk.img"
+                self.path.write_bytes(gzip.compress(self.data + tail))
+                with patch.object(gpt, "decompress", wraps=gpt.decompress) as streams:
+                    self.assertEqual(gpt.normalize(self.path, disk), repaired)
+                # Only a newly compressed replacement requires an additional verification pass.
+                self.assertEqual(streams.call_count, 2 if repaired else 1)
+                self.assertEqual(disk.read_bytes(), self.data + backup)
+                self.assertEqual(gzip.decompress(self.path.read_bytes()), disk.read_bytes())
+                with self.assertRaises(FileExistsError):
+                    gpt.normalize(self.path, disk)
+                disk.unlink()
+
+    def test_recompression_cannot_replace_the_image_with_a_different_payload(self):
+        original = gzip.compress(self.data + bytes(33 * 512))
+        self.path.write_bytes(original)
+        changed = self.data[:-1] + b"!" + gpt.backup_gpt(self.data[:34 * 512])
+        with patch.object(gpt.shutil, "copyfileobj", side_effect=lambda src, dst, length: dst.write(changed)):
+            with self.assertRaisesRegex(ValueError, "Recompressed image failed verification"):
+                gpt.normalize(self.path)
+        self.assertEqual(self.path.read_bytes(), original)
+
     def test_rejects_bad_checksums_or_unexpected_layout_even_with_valid_crcs(self):
         for offset in (440, 450, 454, 458, 462, 510, 528, 600, 1024):
             block = primary()

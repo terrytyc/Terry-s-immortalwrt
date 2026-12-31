@@ -183,7 +183,8 @@ class Reports(unittest.TestCase):
         for exact, partial, expected in (("true", "", "完整命中"), ("", "true", "部分命中"),
                                          ("false", "", "未通过"), ("", "false", "未通过"), ("", "", "未找到")):
             states = report.checkpoints(dict(BASE_REUSED="false", RUST_REUSED="true",
-                                              PACKAGE_EXACT=exact, PACKAGE_PARTIAL=partial))
+                                              PACKAGE_EXACT=exact, PACKAGE_PARTIAL=partial, PACKAGE_RUN="312"))
+            self.assertEqual("来源运行 312" in states["软件包"], "true" in (exact, partial))
             self.assertIn(expected, states["软件包"])
             self.assertIn("未命中", states["工具链和内核"])
             self.assertEqual(states["Rust"], "命中")

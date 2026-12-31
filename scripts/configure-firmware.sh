@@ -21,20 +21,18 @@ mkdir -p -- "$custom_packages"
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
-if [[ -f .terry-third-party-releases.json ]]; then
-    release_action=sources
-else
-    release_action=resolve
-fi
-python3 "$project/scripts/third-party-releases.py" "$release_action" "$PWD" > "$scratch/releases.tsv"
+# Use the releases already resolved for this run. Never re-resolve a missing lock.
+python3 "$project/scripts/third-party-releases.py" sources "$PWD" > "$scratch/releases.tsv"
 while IFS=$'\t' read -r name repository ref expected; do
-    git init -q "$scratch/$name"
-    git -C "$scratch/$name" fetch -q --depth=1 "https://github.com/$repository.git" "$ref"
-    if [[ $(git -C "$scratch/$name" rev-parse 'FETCH_HEAD^{commit}') != "$expected" ]]; then
+    repo="$scratch/$name.git"
+    git init -q --bare "$repo"
+    git -C "$repo" fetch -q --depth=1 "https://github.com/$repository.git" "$ref"
+    if [[ $(git -C "$repo" rev-parse 'FETCH_HEAD^{commit}') != "$expected" ]]; then
         printf 'Release tag changed since resolution: %s %s\n' "$repository" "$ref" >&2
         exit 1
     fi
-    git -C "$scratch/$name" archive "$expected" | tar -xf - -C "$scratch/$name"
+    mkdir "$scratch/$name"
+    git -C "$repo" archive "$expected" | tar -xf - -C "$scratch/$name"
     printf '%s https://github.com/%s %s %s\n' "$name" "$repository" "$ref" "$expected" >> .terry-source-versions
 done < "$scratch/releases.tsv"
 python3 "$project/scripts/core_releases.py" prepare "$PWD"
@@ -51,17 +49,13 @@ rm -f -- package/feeds/packages/open-app-filter \
     package/feeds/luci/luci-app-appfilter \
     package/feeds/luci/luci-app-adguardhome
 grep -Fxq 'PKG_NAME:=luci-app-adguardhome-manager' "$scratch/adguardhome/luci-app-adguardhome/Makefile"
+mv -- "$scratch/pushbot" "$scratch/luci-app-pushbot"
 for recipe in \
     adguardhome/luci-app-adguardhome \
-    oaf/luci-app-oaf oaf/oaf oaf/open-app-filter; do
-    test -f "$scratch/$recipe/Makefile"
-    cp -a -- "$scratch/$recipe" "$custom_packages/"
-done
-for recipe in luci-app-pushbot pushbot-bark-crypto; do
-    source_dir="$scratch/${recipe#luci-app-}"
-    test -s "$source_dir/Makefile"
-    mkdir -p -- "$custom_packages/$recipe"
-    git -C "$source_dir" archive FETCH_HEAD | tar -xf - -C "$custom_packages/$recipe"
+    oaf/luci-app-oaf oaf/oaf oaf/open-app-filter \
+    luci-app-pushbot pushbot-bark-crypto; do
+    test -s "$scratch/$recipe/Makefile"
+    mv -- "$scratch/$recipe" "$custom_packages/"
 done
 
 install -D -m 0644 "$project/files/etc/board.d/98-terry-network" files/etc/board.d/98-terry-network
@@ -104,10 +98,8 @@ sed -i 's/i2c_defaults,$(I2C_I801_MODULES),59)/i2c_defaults,$(I2C_I801_MODULES),
 sed -i 's|apk_mirror="https://mirrors.vsean.net/openwrt"|apk_mirror="https://downloads.immortalwrt.org"|' \
     package/emortal/default-settings/files/99-default-settings-chinese
 
-# Only the factory password database is edited. Sysupgrade restores the user's saved /etc/shadow.
-factory_shadow=package/base-files/files/etc/shadow
-sed -i 's/^root:[^:]*:/root::/' "$factory_shadow"
-grep -q '^root::' "$factory_shadow"
+# Verify the factory login policy without rewriting upstream credentials.
+grep -q '^root::' package/base-files/files/etc/shadow
 
 os_release=package/base-files/files/usr/lib/os-release
 openwrt_release=package/base-files/files/etc/openwrt_release

@@ -254,7 +254,7 @@ class RouterImageTest(unittest.TestCase):
                     # verifies that every inode and all other sectors are intact.
                     self.assertTrue(disk.replace(expected, self.blank, 1) == original)
 
-    def test_previous_release_accepts_only_its_exact_blank_script(self):
+    def test_previous_release_blank_script_is_rejected_before_reading_credentials(self):
         # Generic template shipped before stricter UCI reads.
         script = b"""#!/bin/sh
 [ -f /etc/.terry-network-pending ] || exit 0
@@ -287,9 +287,7 @@ echo pppoe-ready > /etc/.terry-network-pending
         legacy = script.ljust(4095, b"#") + b"\n"
         self.assertNotEqual(legacy, self.blank)
         disk = self.filesystem(block=1024, content=legacy)
-        private = self.apply(gzip.compress(disk, compresslevel=1), FIELDS)
-        self.assertTrue(gzip.decompress(private) == disk.replace(legacy, provision.image_script(FIELDS), 1))
-        self.reject(gzip.compress(disk.replace(legacy, b"!" + legacy[1:], 1), compresslevel=1))
+        self.reject(gzip.compress(disk, compresslevel=1))
 
     def reject(self, data, fields=None):
         read = Mock(return_value=FIELDS if fields is None else fields)

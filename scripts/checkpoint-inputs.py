@@ -1,7 +1,5 @@
 """Fingerprint the fresh build tree, before restoring any compiler or package artifacts."""
 
-import ast
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -14,7 +12,6 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core_releases
-import luci_cohort
 import standalone_apks
 
 
@@ -283,10 +280,10 @@ def leaf_asset(path, identity):
              or path.startswith("htdocs/") and path.endswith((".js", ".css", ".png", ".gif", ".svg", ".jpg", ".webp"))))
 
 
-def luci_inputs(root, target, bucket, assets):
+def luci_inputs(root, target, bucket):
     """Relax only payload files and literal version lines of an independent LuCI recipe."""
-    fixed = {p: h for p, h in bucket.items() if p not in assets}
-    payload = assets.copy()
+    payload = {p: h for p, h in bucket.items() if leaf_asset(p, h)}
+    fixed = {p: h for p, h in bucket.items() if p not in payload}
     for path, identity in fixed.items():
         if identity.startswith("100644:") and (
                 path.startswith("luasrc/") and path.endswith((".lua", ".htm"))
@@ -408,82 +405,15 @@ def actual_includes(root, sources, shared, files):
     return chosen
 
 
-def package_command_inputs(script):
-    """Hash --compile and the local definitions it calls, not the assembly/reporting path."""
-    definitions = {}
-    for node in ast.parse(script.read_bytes()).body:
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-            definitions[node.name] = node
-        elif isinstance(node, ast.Assign):
-            for lhs in node.targets:
-                if isinstance(lhs, ast.Name):
-                    definitions[lhs.id] = node
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            for item in node.names:
-                definitions[item.asname or item.name] = node
-    pending = {"compile_packages"}
-    inputs = {}
-    if "main" in definitions:
-        # Include CLI dispatch without following the other subcommands.
-        inputs["entry"] = ast.dump(definitions["main"])
-    while pending:
-        name = pending.pop()
-        node = definitions[name]
-        inputs[name] = ast.dump(node)
-        pending.update(n.id for n in ast.walk(node) if isinstance(n, ast.Name)
-                       and n.id in definitions and n.id not in inputs)
-    return digest(inputs)
-
-
-def luci_revision(directory, po):
-    # Match luci.mk's findrev, including the visible history of a shallow clone.
-    paths = ["po"] if po else [".", ":(exclude)po"]
-    entry = run(["git", "log", "-1", "--format=%ct %h", "--abbrev=7", "--", *paths], directory).decode().strip()
-    if not entry:
-        return "0"
-    stamp, revision = entry.split()
-    check(stamp.isdigit() and re.fullmatch("[0-9a-f]{7,40}", revision), "Invalid LuCI history")
-    moment = datetime.fromtimestamp(int(stamp), timezone.utc)
-    return f"{moment:%y.%j}.{int(stamp) % 86400:05d}~{revision}"
-
-
-def partial_history(root, selected, sources, buckets, history, leaves):
-    """Only split Git identity for plain apps. Keep runtime cohorts and custom Git users pinned."""
-    targets = sorted(s for s in selected if s.startswith("package/feeds/luci/"))
-    independent = [s for s in targets if s in leaves]
-    if not independent or "luci" not in history:
-        return history
-    # The installed LuCI runtime must identify the exact feed tip. For other
-    # non-leaves retain their own effective source and translation revisions.
-    if any(any(luci_cohort.member(n) for n in sources[s]) or git_sensitive(root, s, buckets[s]) for s in targets):
-        return history
-    revisions = {}
-    updates = {}
-    for target in targets:
-        directory = (root / target).resolve()
-        if not directory.is_relative_to(root / "feeds/luci"):
-            return history
-        src, po = luci_revision(directory, False), luci_revision(directory, True)
-        recipe = (directory / "Makefile").read_text(errors="replace")
-        if target not in independent or re.search(r"^\s*PKG_VERSION\s*:?=", recipe, re.M):
-            revisions[target] = [src, po]
-            continue
-        app = directory.name
-        if app != PurePosixPath(target).name:
-            return history
-        updates[target] = {name: src if name == app else po for name in leaves[target]["packages"]}
-    if not updates:
-        return history
-    for target, versions in updates.items():
-        leaves[target]["git_versions"] = versions
-    return history | {"luci": [history["luci"][1], revisions]}
-
-
 def stage_commands():
-    paths = ["build-base-stage.sh", "compile-llvm-stage.sh", "compile-rust-stage.sh", "compile-firmware-packages.sh"]
-    commands = [hashlib.sha256((PROJECT / "scripts" / n).read_bytes()).hexdigest() for n in paths]
-    commands[-1] = digest(commands[-1], package_command_inputs(PROJECT / "scripts/prefer-stable-apks.py"))
-    return commands
+    def script_hash(name):
+        return hashlib.sha256((PROJECT / "scripts" / name).read_bytes()).hexdigest()
+
+    # Assembly policy and reports do not affect the compiled package tree.
+    packages = digest(*(script_hash(name) for name in (
+        "compile-firmware-packages.sh", "compile_packages.py", "apk_catalog.py", "standalone_apks.py")))
+    return (script_hash("build-base-stage.sh"), script_hash("compile-llvm-stage.sh"),
+            script_hash("compile-rust-stage.sh"), packages)
 
 
 def fingerprint(root):
@@ -494,8 +424,7 @@ def fingerprint(root):
           "Missing stable core provenance.")
     files = source_files(root)
     base_cmd, llvm_cmd, rust_cmd, pkgs_cmd = stage_commands()
-    pack_format = digest("packages-v5:receipt-1:aes-gcm",
-                         hashlib.sha256(Path(standalone_apks.__file__).read_bytes()).hexdigest())
+    pack_format = "packages-v5:receipt-1:aes-gcm"
     standalone = {}
     machine = runner()
     fallback = digest(SCHEMA, release, machine, config, versions, files)
@@ -518,28 +447,22 @@ def fingerprint(root):
         selected |= rust
         options = selected_options(config)
         standalone = standalone_apks.eligible(root, sources, selected - consumers, config, options)
-        # Keep full input coverage independent of the relaxed leaf partition.
-        # Only the partial lookup may exclude audited, rebuildable inputs.
+        # The partial key omits only rebuildable payloads. The exact key adds their full identities.
         leaves, fixed = {}, {}
-        extended, stable = {}, {}
         for s in sorted(selected):
             bucket = buckets[s]
             check("Makefile" in bucket, "Missing selected source in checkout: " + s)
             outputs = sorted(options & sources[s])
-            fixed[s] = stable[s] = bucket
+            fixed[s] = bucket
             if s in consumers:
                 continue
             if s == "package/feeds/packages/xray-core" and outputs == ["xray-core"] and sources[s] == {"xray-core"}:
                 if result := xray_inputs(root, s, bucket):
-                    stable[s], extended[s] = result
+                    fixed[s], leaves[s] = result
             elif plain_luci(root, s, outputs):
-                assets = {p: h for p, h in bucket.items() if leaf_asset(p, h)}
-                if assets:
-                    leaves[s] = {"assets": digest(assets), "packages": outputs}
-                    fixed[s] = {p: h for p, h in bucket.items() if p not in assets}
-                stable[s], payload, details = luci_inputs(root, s, bucket, assets)
+                fixed[s], payload, details = luci_inputs(root, s, bucket)
                 if payload:
-                    extended[s] = {"assets": digest(payload), "packages": outputs, **details}
+                    leaves[s] = {"assets": digest(payload), "packages": outputs, **details}
         contributing = {s.split("/")[2] for s in selected if s.startswith("package/feeds/")}
         common = {p: h for p, h in shared.items()
                   if not p.startswith("feeds/") or p.split("/")[1] in contributing}
@@ -548,14 +471,9 @@ def fingerprint(root):
         history = git_context(root, selected, buckets, included)
         effective = sorted(l for l in config.splitlines() if l.startswith(("CONFIG_", "# CONFIG_KERNEL_")))
 
-        def group_key(recipes, apps, context):
-            return digest(rust_key, pkgs_cmd, pack_format, effective, common, recipes, context, standalone,
-                          {s: v["packages"] for s, v in apps.items()})
-
-        partial = group_key(fixed, leaves, history)
-        context = partial_history(root, selected, sources, buckets, history, extended)
-        relaxed = group_key(stable, extended, context) if extended != leaves else partial
-        print(f"Resolved {len(rust)} Rust host recipes, {len(selected)} package recipes and {len(extended)} eligible independent packages. "
+        partial = digest(rust_key, pkgs_cmd, pack_format, effective, common, fixed, history, standalone,
+                         {s: v["packages"] for s, v in leaves.items()})
+        print(f"Resolved {len(rust)} Rust host recipes, {len(selected)} package recipes and {len(leaves)} eligible independent packages. "
               f"Git-derived package inputs: {', '.join(sorted(history)) or 'none'}.", file=sys.stderr)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print("Using full-source checkpoint fingerprints:", exc, file=sys.stderr)
@@ -565,16 +483,13 @@ def fingerprint(root):
         partial = digest(rust_key, pkgs_cmd, pack_format, "full-source")
         standalone = {}
         leaves = {}
-        relaxed, extended = partial, leaves
     packages = digest(partial, leaves)
-    manifest = {"schema": 1, "partial_key": relaxed, "leaves": extended, "standalone": standalone}
-    if relaxed != partial:
-        manifest["exact_inputs"] = {"partial_key": partial, "leaves": leaves}
+    manifest = {"schema": 1, "partial_key": partial, "leaves": leaves, "standalone": standalone}
     dest = root / ".terry-package-inputs.json"
     tmp = dest.with_suffix(".tmp")
     tmp.write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n")
     tmp.replace(dest)
-    return {"base-key": base, "rust-key": rust_key, "llvm-key": llvm_key, "packages-key": packages, "partial-key": relaxed}
+    return {"base-key": base, "rust-key": rust_key, "llvm-key": llvm_key, "packages-key": packages, "partial-key": partial}
 
 
 if __name__ == "__main__":

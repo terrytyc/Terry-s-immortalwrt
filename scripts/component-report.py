@@ -88,6 +88,9 @@ def checkpoints(env):
         packages = "候选未通过恢复校验，已重新构建"
     elif "PACKAGE_EXACT" in env and "PACKAGE_PARTIAL" in env:
         packages = "未找到有效期内匹配的完整或部分检查点，已重新构建"
+    run = env.get("PACKAGE_RUN", "")
+    if "true" in (env.get("PACKAGE_EXACT"), env.get("PACKAGE_PARTIAL")) and re.fullmatch(r"[1-9][0-9]*", run):
+        packages += f"（来源运行 {run}）"
     return {**result, "软件包": packages}
 
 

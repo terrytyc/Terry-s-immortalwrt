@@ -30,9 +30,9 @@ sysupgrade -u -p -n "$image"
 
 ## 跟踪首启
 
-[还原程序](../restore/usr/libexec/terry-restore-worker)先恢复本地配置，待 WAN、DNS 和校时就绪后申请新证书，验证通过后依次启用 AdGuard Home 和 PassWall，清理一次性数据并再重启一次。启动就绪、网络、ACME、两个服务的等待上限分别为 3 分钟、5 分钟、40 分钟、60 秒、90 秒。另计写盘、配置复制和两次启动时间。
+[还原程序](../restore/usr/libexec/terry-restore-worker)先恢复本地配置，待 WAN、DNS 和校时就绪后申请新证书，验证通过后依次启用 AdGuard Home 和 PassWall，清理一次性数据并再重启一次。启动就绪、网络、ACME 的等待上限分别为 3 分钟、5 分钟、40 分钟。ADG 和 PassWall 的操作分别限时 60 秒、90 秒，成功返回后立即继续，不等服务健康检查。另计写盘、配置复制和两次启动时间。
 
-两个服务的启用、启动或就绪检查失败只记告警，均不阻止后续还原和重启。回连后须独立核对服务，不能从重启成功推断服务正常。身份、配置文件安装、证书和清理等关键步骤失败仍会停止。
+两个服务的启用或启动失败只记告警，均不阻止后续还原和重启。回连后须独立核对服务，不能从重启成功推断服务正常。身份、配置文件安装、证书和清理等关键步骤失败仍会停止。
 
 首启阶段 SSH 可能只在 LAN 可用。通过原跳板定期检查域名解析和管理入口，允许拨号地址变化和 DDNS 延迟。仅为验收建立新连接，重新验证两端身份及原设备标识。按[连接规则](router.md)处理主机公钥变化。不要因暂时离线就重启、修改防火墙或重复刷写。
 
@@ -44,7 +44,7 @@ sysupgrade -u -p -n "$image"
 | 自动还原 | 核对交付版本的 `terry-restore-early`、`terry-restore-files`、`terry-restore-worker` 摘要。确认 `/etc/terry-restore.bin`、`/etc/terry-restore.pending` 和 `/etc/rc.d/S99terry_restore`（包括断链）均已清除。确认新证书在刷机开始之后、本次启动之前落盘，结合启动记录核实二次重启。不要用可能回溯的证书生效时间代替落盘时间。 |
 | 登录和网络 | 核实 SSH 登录、两名预期管理员的权限和密码哈希一致性，仅在设备内比较。核对实际 LAN 地址、`br-lan` 端口、PPPoE 在线、校时和 DDNS 解析与 WAN 一致。 |
 | ACME 和 LuCI | 核对新证书落盘时间、域名、有效期、信任链、密钥匹配及 HTTPS 实际提供的证书。用域名和 LAN 地址验证 TLS。若返回 403，须同时确认 `X-LuCI-Login-Required` 和登录表单，不能将任意 403 当作成功。 |
-| DNS 和代理 | 分别核对 AdGuard Home、PassWall 的启用、运行状态及 DNS 集成。首启时先使用 `downloads.immortalwrt.org` 或 `openwrt.org` 测试。启动 PassWall 后使用 `www.cloudflare.com` 或 `www.kernel.org`，间隔 5 秒两次确认同一全局代理实例监听同一重定向端口。回连时单独报告 DNS 解析结果。允许 FakeDNS，解析成功不能证明代理出口或远端 DoH 已验证。 |
+| DNS 和代理 | 回连后分别核对 AdGuard Home、PassWall 的启用和运行状态、DNS 集成与本地解析。允许 FakeDNS，解析成功不能证明代理出口或远端 DoH 已验证。 |
 | 规则和统计 | 确认 PassWall 使用 `/usr/share/v2ray/`，其中 `geoip.dat` 和 `geosite.dat` 非空。`/usr/share/passwall/rules/` 下的 `chnroute`、`chnroute6`、`gfwlist` 和 `chnlist` 均应非空。检查 OAF 规则和 `terry_oaf_rates` 的统计更新。 |
 
 若用户指定其他镜像，只验收适用项目，不声称已自动还原。失败时保留现场，检查 `logread -e terry-restore` 和 `/etc/terry-restore.pending/failed`，早期校验失败可能只有日志。超过合理等待时间仍无法回连时报告最后可确认的阶段，必要时由 LAN 核实。不要自行重跑还原、重签或重启。

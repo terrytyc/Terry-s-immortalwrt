@@ -2,11 +2,8 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-import hashlib
 from itertools import combinations, islice
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -15,6 +12,9 @@ import tempfile
 from urllib.error import HTTPError
 from urllib.parse import quote
 
+from apk_catalog import (HEX, OFFICIAL, PKG, DownloadError, Package, digest, download, filename,
+                         official_catalog, require, run, stable_release, stable_version)
+from core_releases import github
 from luci_patch_files import PatchSet
 import argon_theme
 import core_releases
@@ -25,8 +25,6 @@ import standalone_apks
 import ucode_uloop
 
 
-OFFICIAL = "https://downloads.immortalwrt.org/releases"
-FEEDS = ("base", "luci", "packages", "routing", "telephony")
 PASSWALL_KEY_URL = "https://master.dl.sourceforge.net/project/openwrt-passwall-build/apk.pub"
 PASSWALL_KEY_SHA256 = "52802b143489214e13b78f96599a147a638205cc22d9dd6d71229504e38ddc00"
 PASSWALL_KEY = Path("etc/apk/keys/openwrt-passwall-build.pem")
@@ -46,132 +44,14 @@ PASSWALL = {
     "sing-box": ("sing-box", "usr/bin/sing-box"),
     "v2ray-plugin": ("v2ray-plugin", "usr/bin/v2ray-plugin"),
 }
-THIRD = {
-    **dict.fromkeys(core_releases.MANAGER, "adguardhome"),
-    "luci-app-oaf": "oaf", "luci-i18n-oaf-zh-cn": "oaf", "appfilter": "oaf", "kmod-oaf": "oaf",
-    "luci-app-pushbot": "pushbot", "luci-i18n-pushbot-zh-cn": "pushbot",
-    "pushbot-bark-crypto": "pushbot-bark-crypto",
-}
+THIRD = {name: project for project in github.PROJECTS for name in github.packages(project)}
+THIRD["kmod-oaf"] = "oaf"  # Always built from this project's source for the current kernel.
 PROTECTED = {"kernel", "base-files", "libc", "openwrt-keyring"}
 RELATIONS = ("provides", "replaces", "install-if", "recommends", "tags", "provider-priority", "replaces-priority", "layer")
-PKG = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_~-]*")
-HEX = re.compile(r"[0-9a-f]{64}")
-# Reserve EX_TEMPFAIL for HTTP/transport failures. A fresh compilation cannot
-# fix these. Keep local I/O, trust and package validation failures distinct.
-CURL_NETWORK_ERRORS = {5, 6, 7, 16, 18, 22, 28, 35, 52, 55, 56, 92, 95, 96, 97}
-
-
-class DownloadError(RuntimeError):
-    pass
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
-
-
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def run(args):
-    return subprocess.check_output(args, encoding="utf-8")
-
-
-def download(url, dest, expected=None, *, size=None, verify=()):
-    """Preserve the previous file until all checks on the staged download pass."""
-    options = ["curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
-               "--connect-timeout", "15", "--max-time", "120", "--retry", "3",
-               "--retry-all-errors", "--retry-max-time", "240"]
-    if size is not None:
-        require(type(size) is int and size > 0, "Invalid signed archive size: " + url)
-        options.extend(["--max-filesize", str(size)])
-    with tempfile.TemporaryDirectory(dir=dest.parent) as directory:
-        staged = Path(directory) / dest.name
-        try:
-            # A final attempt can begin just before curl's retry window closes.
-            subprocess.run([*options, "-o", staged, "--", url], check=True, timeout=370)
-        except subprocess.TimeoutExpired as error:
-            raise DownloadError("Transfer timed out: " + url) from error
-        except subprocess.CalledProcessError as error:
-            if error.returncode not in CURL_NETWORK_ERRORS:
-                raise
-            raise DownloadError(f"curl {error.returncode} downloading {url}") from error
-        actual = staged.stat().st_size
-        require(actual > 0 and (size is None or actual == size), "Download size mismatch: " + url)
-        require(expected is None or digest(staged) == expected, "SHA256 mismatch: " + url)
-        if verify:
-            subprocess.run([*verify, staged], check=True)
-        staged.replace(dest)
-
-
-def checksum_list(path):
-    result = {}
-    for line in path.read_text().splitlines():
-        parts = line.split(" ", 1)
-        require(len(parts) == 2 and HEX.fullmatch(parts[0]) and parts[1][:1] in ("*", " "), "Malformed official checksums")
-        name = parts[1][1:]
-        require(name not in result, "Ambiguous checksum: " + name)
-        result[name] = parts[0]
-    return result
 
 
 def info(apk, path):
     return json.loads(run([apk, "adbdump", "--format", "json", path]))["info"]
-
-
-def filename(meta):
-    require(PKG.fullmatch(meta["name"]) and PKG.fullmatch(meta["version"]), "Invalid APK name/version")
-    return meta["name"] + "-" + meta["version"] + ".apk"
-
-
-@dataclass
-class Package:
-    meta: dict
-    path: Path
-    kind: str
-    source: str
-    reason: str
-    sha256: str = ""
-    identity: str = ""
-
-
-def official_catalog(root, apk, work, release, *, areas=None):
-    recipe = (root / "package/system/openwrt-keyring/Makefile").read_text()
-    require("PKG_SOURCE_URL=https://github.com/immortalwrt/keyring.git" in recipe, "Unexpected release keyring repository")
-    commit = re.search(r"^PKG_SOURCE_VERSION:=([0-9a-f]{40})$", recipe, re.M)
-    signer = re.search(r"\$\(PKG_BUILD_DIR\)/usign/([0-9a-f]{16})\s", recipe)
-    series = release.rsplit(".", 1)[0]
-    require(commit and signer and f"/apk/immortalwrt-{series}.pem " in recipe, "Unknown stable release signing keys")
-    key_base = "https://raw.githubusercontent.com/immortalwrt/keyring/" + commit[1]
-    keys = work / "keys"
-    keys.mkdir()
-    usign_key = work / signer[1]
-    download(f"{key_base}/usign/{signer[1]}", usign_key)
-    download(f"{key_base}/apk/immortalwrt-{series}.pem", keys / "immortalwrt.pem")
-    catalog = {}
-    for area, feeds in areas or (("packages/x86_64", FEEDS), ("targets/x86/64", ("packages",))):
-        base = f"{OFFICIAL}/{release}/{area}"
-        sums, sig = work / "sha256sums", work / "sha256sums.sig"
-        download(base + "/sha256sums", sums)
-        download(base + "/sha256sums.sig", sig,
-                 verify=[root / "staging_dir/host/bin/usign", "-V", "-p", usign_key, "-m", sums, "-x"])
-        checksums = checksum_list(sums)
-        for feed in feeds:
-            index = work / "packages.adb"
-            index_name = feed + "/packages.adb"
-            download(base + "/" + index_name, index, checksums[index_name], verify=[apk, "--keys-dir", keys, "verify"])
-            entries = json.loads(run([apk, "adbdump", "--format", "json", index]))["packages"]
-            for entry in entries:
-                name = filename(entry)
-                relative = feed + "/" + name
-                require(HEX.fullmatch(entry["hashes"]) and relative in checksums, "Missing signed APK identity: " + relative)
-                key = (area, feed, entry["name"])
-                require(key not in catalog, "Ambiguous stable versions: " + str(key))
-                catalog[key] = Package(entry, work / name, "official", base + "/" + quote(relative),
-                                       "release-signed package index and archive SHA256", checksums[relative], entry["hashes"])
-    return catalog
 
 
 def local_packages(root, apk, third):
@@ -225,7 +105,7 @@ def command_files(package):
 def compatible(local, candidate, selected, standalone=False):
     # The release includes the native bootstrap archive. The source recipe
     # contributes its noarch replacement to the image dependency solver.
-    bootstrap = (local["name"] == core_releases.github.MANAGER_MAIN and local["arch"] == "noarch"
+    bootstrap = (local["name"] == github.MANAGER_MAIN and local["arch"] == "noarch"
                  and candidate["arch"] == "x86_64" and candidate["version"] == local["version"] + "-r1")
     if local["name"] != candidate["name"] or (not bootstrap and local["arch"] != candidate["arch"]) or local["arch"] not in ("x86_64", "noarch"):
         return "different package or target architecture"
@@ -331,15 +211,12 @@ def passwall_luci_release(root, folder, names):
     release = stable_release((root / ".config").read_text())
     if tuple(map(int, release.split(".")[:2])) < (25, 12):
         return None
-    github = core_releases.github
     try:
         latest = github.get_json(PASSWALL_REPO, "releases/latest")
     except HTTPError as error:
         if error.code == 404:
             return None
         raise
-    except github.NetworkError as error:
-        raise DownloadError(str(error)) from error
     tag = latest.get("tag_name")
     if (latest.get("draft") is not False or latest.get("prerelease") is not False
             or not latest.get("published_at") or not github.match(r"\d+\.\d+\.\d+-\d+", tag)):
@@ -459,7 +336,7 @@ def manager_index(root, apk, work, project):
     require(digest(key) == "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525",
             "Unexpected AdGuard Home Manager signing key")
     (keys / key.name).write_bytes(key.read_bytes())
-    index = root / core_releases.github.MANAGER_INDEX
+    index = root / github.MANAGER_INDEX
     require(index.is_file() and not index.is_symlink() and digest(index) == project["index_sha256"],
             "Missing or changed AdGuard Home Manager index snapshot")
     subprocess.run([apk, "--keys-dir", keys, "verify", index], check=True)
@@ -467,15 +344,15 @@ def manager_index(root, apk, work, project):
     names = core_releases.MANAGER
     require(len(entries) == len(names) and {row["name"] for row in entries} == set(project["assets"]) == names,
             "Missing or ambiguous AdGuard Home Manager APKs")
-    require(core_releases.github.belongs("adguardhome", project["tag"]), "Unexpected manager release")
+    require(github.belongs("adguardhome", project["tag"]), "Unexpected manager release")
     for row in entries:
         name, version = row["name"], project["tag"][1:]
         asset = project["assets"][name]
-        main = name == core_releases.github.MANAGER_MAIN
+        main = name == github.MANAGER_MAIN
         require(row["arch"] == ("x86_64" if main else "noarch") and
                 row["version"] == version + ("-r1" if main else "") and
                 row["file-size"] == asset["size"] and HEX.fullmatch(row["hashes"]) and
-                core_releases.github.manager_asset(name, version) == asset["name"],
+                github.manager_asset(name, version) == asset["name"],
                 "AdGuard Home Manager feed differs from the release")
     return {row["name"]: row["hashes"] for row in entries}
 
@@ -705,72 +582,14 @@ def pin_projects(root):
     patches.commit()
 
 
-def stable_release(config):
-    versions = re.findall(r'^CONFIG_VERSION_NUMBER="([^"]*)"$', config, re.M)
-    require(len(versions) == 1 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", versions[0]),
-            "Expected a stable release")
-    return versions[0]
-
-
-def stable_version(root):
-    config = (root / ".config").read_text()
-    require("CONFIG_TARGET_x86_64=y" in config.splitlines(), "Expected an x86_64 build")
-    return stable_release(config)
-
-
-def preselect(root, apk, work, planned):
-    if not planned:
-        return {}
-    require(planned.keys() <= standalone_apks.TOOLS.keys(), "Unrecognized preselection target")
-    catalog = official_catalog(root, apk, work, stable_version(root), areas=[("packages/x86_64", ("packages",))])
-    selected = {}
-    for name, version in sorted(planned.items()):
-        item = catalog.get(("packages/x86_64", "packages", name))
-        if not item or not standalone_apks.compatible(name, version, item.meta):
-            continue
-        download(item.source, item.path, item.sha256, size=item.meta["file-size"],
-                 verify=[apk, "--allow-untrusted", "verify"])
-        archive = json.loads(run([apk, "adbdump", "--format", "json", item.path]))
-        require(standalone_apks.compatible(name, version, archive["info"]), "Inconsistent signed APK: " + name)
-        if standalone_apks.single_command(name, archive):
-            selected[name] = item
-    return selected
-
-
-def compile_packages(root):
-    root = root.resolve(strict=True)
-    target, = root.glob("staging_dir/target-*")
-    apk = root / "staging_dir/host/bin/apk"
-    plan = json.loads((root / ".terry-package-inputs.json").read_bytes())["standalone"]
-    with tempfile.TemporaryDirectory(dir=root, prefix=".terry-prebuilt-") as scratch:
-        try:
-            selected = preselect(root, apk, Path(scratch), plan)
-        except DownloadError:
-            # This is only a shortcut. Authentication and content failures must
-            # still stop the build. Assembly will retry the signed repository.
-            print("::warning::Standalone download unavailable. Building the affected tools from source.")
-            selected = {}
-        subprocess.run(["make", "-C", root, "-j" + run(["nproc"]).strip(),
-                        *standalone_apks.make_flags(selected), target / "stamp/.package_compile", "V=s"], check=True)
-        used = standalone_apks.install(root, target / "pkginfo", selected)
-    message = f"独立工具预检 {len(plan)} 个，直接采用已校验的官方 APK {len(used)} 个。"
-    if used:
-        message += "、".join(used) + " 已跳过源码编译。"
-    print(message)
-    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(summary, "a", encoding="utf-8") as f:
-            print(message, file=f)
-
-
 def prefer(root):
     root = root.resolve(strict=True)
     apk = root / "staging_dir/host/bin/apk"
     release = stable_version(root)
-    receipt = json.loads((root / ".terry-third-party-releases.json").read_bytes())
-    require(receipt["schema"] == 1 and set(receipt["sources"]) == set(THIRD.values()), "Missing designated third-party releases")
+    sources = github.read_sources(root)
     requested, selected = world(root)
     require(not selected & core_releases.LEGACY, "Legacy AdGuard Home package selected")
-    local = local_packages(root, apk, receipt["sources"])
+    local = local_packages(root, apk, sources)
     mark_cores(local, core_releases.selected(root))
     standalone_apks.restored(root, local, OFFICIAL + "/" + release, digest)
     with tempfile.TemporaryDirectory(dir=root, prefix=".terry-apks-") as scratch:
@@ -778,7 +597,7 @@ def prefer(root):
         manager = {}
         if core_releases.MANAGER & selected:
             require(core_releases.MANAGER <= selected & local.keys(), "Missing AdGuard Home Manager packages")
-            manager = manager_index(root, apk, work, receipt["sources"]["adguardhome"])
+            manager = manager_index(root, apk, work, sources["adguardhome"])
         catalog = official_catalog(root, apk, work, release)
         passwall = passwall_candidates(root, apk, work, local, catalog, selected)
 
@@ -804,21 +623,14 @@ def prefer(root):
                 pkg.reason = "source-built image customization, toolchain or kernel ABI"
                 return None
             if name in THIRD:
-                asset = receipt["sources"][THIRD[name]]["assets"].get(name)
+                asset = sources[THIRD[name]]["assets"].get(name)
                 if not asset:
                     pkg.reason = "designated release has no standalone compatible APK"
                     return None
                 asset_dir = work / ("third-" + name)
                 asset_dir.mkdir()
                 dest = asset_dir / "upstream.apk"
-                try:
-                    subprocess.run([sys.executable, Path(__file__).with_name("third-party-releases.py"), "download",
-                                    root, name, dest], check=True)
-                except subprocess.CalledProcessError as error:
-                    if error.returncode != 75:
-                        raise
-                    raise DownloadError("GitHub download failed: " + name) from error
-                require(HEX.fullmatch(asset["sha256"]) and digest(dest) == asset["sha256"], "Third-party asset digest mismatch: " + name)
+                github.download(asset, dest)
                 if name in manager:
                     subprocess.run([apk, "--keys-dir", work / "manager-keys", "verify", dest], check=True)
                 meta = info(apk, dest)
@@ -870,13 +682,11 @@ def main(argv=None):
                       help="Write stable PassWall and PassWall 2 update feeds into the firmware overlay")
     mode.add_argument("--pin-projects", dest="action", action="store_const", const=pin_projects,
                       help="Validate PassWall source tags, pin OAF and keep AdGuard Home Manager unpinned")
-    mode.add_argument("--compile", dest="action", action="store_const", const=compile_packages,
-                      help="Check standalone APKs and compile the remaining packages")
     parser.set_defaults(action=prefer)
     args = parser.parse_args(argv)
     try:
         args.action(args.source)
-    except DownloadError as error:
+    except (DownloadError, github.NetworkError) as error:
         print(f"::error::{error}", file=sys.stderr)
         return 75
     return 0

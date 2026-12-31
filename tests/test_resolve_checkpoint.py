@@ -70,7 +70,7 @@ class History:
         tag = "terry-ci-" + self.artifacts.pop()["name"]
         release = {"tag_name": tag, "name": tag, "target_commitish": SHA, "author": BOT, "id": release_id,
                    "draft": False, "prerelease": True, "published_at": self.time.isoformat(), "assets": [],
-                   "body": f"terry-ci-private-payload-v1 repo={REPO} run={run_id} attempt={attempt} sha={SHA} tag={tag}"}
+                   "body": f"terry-ci-payload-v1 repo={REPO} run={run_id} attempt={attempt} sha={SHA} tag={tag}"}
         for asset_id, name in enumerate(("manifest.json", "state.tar.zst"), 1):
             release["assets"].append({"id": asset_id, "name": name, "uploader": BOT, "state": "uploaded",
                                       "size": 100, "digest": "sha256:" + "a" * 64})
@@ -110,6 +110,9 @@ class History:
         with patch.object(resolver, "api", self.api), patch.object(resolver, "compatible_revision", return_value=True):
             return resolver.select_checkpoint(REPO, REPO_ID, "99", SHA, keys, mode)
 
+    def compiler_ids(self):
+        return {k.removesuffix("-ref"): int(json.loads(v)["id"]) for k, v in self.select().items()}
+
 
 class CheckpointTest(unittest.TestCase):
     def setUp(self):
@@ -125,14 +128,13 @@ class CheckpointTest(unittest.TestCase):
         h.add("packages", 2, 21, domain=DOMAIN)
         h.artifacts[-2]["created_at"] = (h.time - timedelta(seconds=1)).isoformat()
         h.artifacts[-1]["created_at"] = (h.time + timedelta(seconds=61)).isoformat()
-        manual = h.select()
-        self.assertEqual((manual["base-id"], manual["rust-id"], manual["llvm-id"]), (10, 11, 20))
+        self.assertEqual(h.compiler_ids(), {"base": 10, "rust": 11, "llvm": 20})
         self.assertEqual(h.select("exact")["packages-id"], 21)
         with patch.dict(os.environ, GITHUB_EVENT_NAME="schedule"):
             self.assertFalse(h.select())
             self.assertFalse(h.select("exact"))
             h.add("rust", 3, 30)
-            self.assertEqual(h.select()["rust-id"], 30)
+            self.assertEqual(h.compiler_ids()["rust"], 30)
 
     def test_scheduled_compilers_require_successful_retry_and_specific_receipts(self):
         self.enterContext(patch.dict(os.environ, GITHUB_EVENT_NAME="schedule"))
@@ -148,9 +150,8 @@ class CheckpointTest(unittest.TestCase):
         job["steps"].extend(dict(job["steps"][0], name=n) for n in (
             "Restore sources and compilers", "Verify the restored Rust compiler",
             "Verified toolchain 5/1 release/51", "Verified rust 5/1 artifact/53"))
-        selected = h.select()
-        self.assertEqual([selected[key + "-id"] for key in ("base", "rust", "llvm")], [51, 53, 52])
-        self.assertEqual([selected[key] for key in ("attempt", "rust-attempt", "llvm-attempt")], [1, 1, 1])
+        self.assertEqual(h.compiler_ids(), {"base": 51, "rust": 53, "llvm": 52})
+        self.assertTrue(all(json.loads(ref)["attempt"] == "1" for ref in h.select().values()))
         for item, updates in (
                 (h.runs[5, 2], dict(conclusion="failure")), (h.runs[5, 2], dict(event="schedule")),
                 (h.runs[5, 2], dict(head_sha="b" * 40)), (h.runs[5, 2], dict(run_attempt=1)),
@@ -162,16 +163,16 @@ class CheckpointTest(unittest.TestCase):
         for wrong in ("Verified toolchain 5/1 artifact/51", "Verified toolchain 6/1 release/51",
                       "Verified toolchain 5/2 release/51", "Verified toolchain 5/1 release/99"):
             with patch.dict(job["steps"][-2], name=wrong):
-                self.assertNotIn("base-id", h.select())
+                self.assertNotIn("base-ref", h.select())
         with patch.dict(job["steps"][-1], conclusion="skipped"):
-            self.assertNotIn("llvm-id", h.select())
-            self.assertNotIn("rust-id", h.select())
+            self.assertNotIn("llvm-ref", h.select())
+            self.assertNotIn("rust-ref", h.select())
         for item, changes in ((rust["steps"][-1], dict(conclusion="skipped")),
                               (rust, dict(conclusion="failure")),
                               (h.jobs[5, 1][1], dict(conclusion="failure")),
                               (h.artifacts[0], dict(created_at=(h.time - timedelta(days=25)).isoformat()))):
             with patch.dict(item, changes):
-                self.assertNotIn("llvm-id", h.select())
+                self.assertNotIn("llvm-ref", h.select())
 
     def test_unrelated_later_failure_does_not_invalidate_a_verified_compiler(self):
         h = History()
@@ -183,7 +184,7 @@ class CheckpointTest(unittest.TestCase):
             "Restore sources and compilers", "Verify the restored Rust compiler", "Verified rust 5/1 release/51"))
         h.runs[5, 3] = dict(h.runs[5, 1], run_attempt=3)
         with patch.dict(os.environ, GITHUB_EVENT_NAME="schedule"):
-            self.assertEqual(h.select()["rust-id"], 51)
+            self.assertEqual(h.compiler_ids()["rust"], 51)
             with patch.dict(steps[-1], name="Verified rust 5/1 release/50"):
                 self.assertFalse(h.select())
             with patch.dict(h.runs[5, 2], head_sha="b" * 40):
@@ -204,15 +205,14 @@ class CheckpointTest(unittest.TestCase):
         used = h.jobs[4, 3][0]["steps"]
         used.extend(dict(used[0], name=n) for n in (
             "Restore sources and compilers", "Verify the restored Rust compiler", "Verified rust 4/2 release/102"))
-        selection = h.select()
-        self.assertEqual((selection["llvm-id"], selection["rust-id"]), (101, 102))
+        self.assertEqual(h.compiler_ids(), {"llvm": 101, "rust": 102})
         self.assertEqual(h.queries.count(f"repos/{REPO}/actions/runs/4"), 1)
         with patch.dict(h.runs[4, 2], head_sha="f" * 40):
             self.assertFalse(h.select())
         with patch.dict(rust["steps"][-1], name="Restore llvm 4/1 artifact/101"):
-            self.assertNotIn("llvm-id", h.select())
+            self.assertNotIn("llvm-ref", h.select())
         with patch.dict(h.refs[h.releases[0]["tag_name"]]["object"], sha="b" * 40):
-            self.assertNotIn("llvm-id", h.select())
+            self.assertNotIn("llvm-ref", h.select())
         with patch.dict(used[-1], name="Verified rust 4/1 release/102"):
             self.assertFalse(h.select())
         failures = {}
@@ -247,8 +247,7 @@ class CheckpointTest(unittest.TestCase):
         h.add_release("rust", 1, 12)
         h.add("packages", 1, 13, domain=DOMAIN)
         h.prebuild(1)
-        self.assertEqual({k: v for k, v in h.select().items() if k in ("base-id", "llvm-id", "rust-id")},
-                         {"base-id": 10, "llvm-id": 11, "rust-id": 12})
+        self.assertEqual(h.compiler_ids(), {"base": 10, "llvm": 11, "rust": 12})
         self.assertEqual(h.select("exact")["packages-id"], 13)
         for field, value in [("event", "workflow_dispatch"), ("path", ".github/workflows/build.yml"),
                              ("path", ".github/workflows/build-router.yml"), ("conclusion", "failure"),
@@ -289,15 +288,15 @@ class CheckpointTest(unittest.TestCase):
         h.prebuild(2)
         with patch.object(resolver, "datetime", wraps=datetime) as clock, patch.dict(os.environ, GITHUB_EVENT_NAME="schedule"):
             clock.now.return_value = h.time + timedelta(days=25, seconds=-1)
-            self.assertEqual(h.select()["llvm-id"], 11)
+            self.assertEqual(h.compiler_ids()["llvm"], 11)
             self.assertEqual(h.select("exact")["packages-id"], 20)
             clock.now.return_value += timedelta(seconds=1)
             self.assertFalse(h.select())
             self.assertFalse(h.select("exact"))
             self.assertFalse(h.select("partial"))
             with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
-                self.assertEqual(h.select()["base-id"], 10)
-                self.assertEqual(h.select()["llvm-id"], 11)
+                self.assertEqual(h.compiler_ids()["base"], 10)
+                self.assertEqual(h.compiler_ids()["llvm"], 11)
                 self.assertEqual(h.select("exact")["packages-id"], 20)
                 clock.now.return_value += timedelta(days=5)
                 self.assertFalse(h.select())
@@ -305,8 +304,8 @@ class CheckpointTest(unittest.TestCase):
                 clock.now.return_value -= timedelta(days=5)
             h.time += timedelta(days=2)
             h.add("rust", 3, 30)
-            self.assertEqual(h.select()["rust-id"], 30)
-            self.assertNotIn("llvm-id", h.select())
+            self.assertEqual(h.compiler_ids()["rust"], 30)
+            self.assertNotIn("llvm-ref", h.select())
             for bad in (None, "not-a-date", "2099-01-01T00:00:00Z"):
                 with self.subTest(created_at=bad), patch.dict(h.artifacts[-1], created_at=bad):
                     self.assertFalse(h.select())
@@ -328,8 +327,10 @@ class CheckpointTest(unittest.TestCase):
                 self.assertFalse(output.exists())
                 with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
                     resolver.main()
-                    self.assertIn("rust-id=11", output.read_text())
-                    self.assertIn("llvm-unavailable=true", output.read_text())
+                    fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    self.assertEqual(fields.keys(), {"base-ref", "rust-ref", "llvm-ref", "llvm-unavailable"})
+                    self.assertEqual(json.loads(fields["rust-ref"])["id"], "11")
+                    self.assertEqual(fields["llvm-unavailable"], "true")
                     # A confirmed miss can build LLVM. A confirmed hit can probe
                     # it even while the other backend remains unavailable.
                     for available in (False, True):
@@ -341,7 +342,8 @@ class CheckpointTest(unittest.TestCase):
                             h.unavailable.clear()
                         resolver.main()
                         self.assertIn("llvm-unavailable=false", output.read_text())
-                        self.assertIn("llvm-id=" + ("12" if available else "") + "\n", output.read_text())
+                        ref = dict(line.split("=", 1) for line in output.read_text().splitlines())["llvm-ref"]
+                        self.assertEqual(json.loads(ref)["id"] if ref else "", "12" if available else "")
 
     def test_llvm_catalog_failure_stops_before_setup_only_if_rust_probe_misses(self):
         workflows = path.parents[1] / ".github/workflows"
@@ -367,13 +369,10 @@ class CheckpointTest(unittest.TestCase):
         h.add("llvm", 4, 42, attempt=2)
         h.runs[1, 1]["conclusion"] = "failure"  # Subsequent firmware failed after the producer jobs succeeded.
         picked = h.select()
-        self.assertEqual((picked["base-id"], picked["rust-id"], picked["llvm-id"]), (11, 31, 42))
         for name, stage, item, run, attempt in [("base", "toolchain", 11, 1, 1), ("rust", "rust", 31, 3, 1),
                                                 ("llvm", "llvm", 42, 4, 2)]:
             self.assertEqual(json.loads(picked[name + "-ref"]), {"id": str(item), "run": str(run),
                              "sha": SHA, "attempt": str(attempt), "key": KEYS[stage], "stage": stage, "backend": "artifact"})
-        self.assertEqual(picked["rust-run-id"], 3)
-        self.assertEqual(picked["llvm-attempt"], 2)
 
     def test_only_unchanged_release_proven_to_be_applied_can_use_manifest_probe(self):
         for stage, name in (("toolchain", "base-ref"), ("rust", "rust-ref")):
@@ -405,14 +404,13 @@ class CheckpointTest(unittest.TestCase):
             h.add_release(stage, 9, 90 + index)
             h.add(stage, index, 10 + index)
         h.runs[9, 1]["conclusion"] = "failure"
-        picked = h.select()
-        self.assertEqual([picked[key + "-id"] for key in ("base", "rust", "llvm")], [11, 12, 13])
+        self.assertEqual(h.compiler_ids(), {"base": 11, "rust": 12, "llvm": 13})
         h.artifacts.clear()
-        self.assertEqual(h.select()["rust-id"], 92)
+        self.assertEqual(h.compiler_ids()["rust"], 92)
         h.add("rust", 10, 100)
         h.runs[10, 1]["conclusion"] = "failure"
         h.artifacts[0]["created_at"] = (h.time + timedelta(seconds=61)).isoformat()
-        self.assertEqual(h.select()["rust-id"], 92)
+        self.assertEqual(h.compiler_ids()["rust"], 92)
         h.runs[9, 1]["conclusion"] = "cancelled"
         self.assertFalse(h.select())
 
@@ -421,9 +419,9 @@ class CheckpointTest(unittest.TestCase):
         h.add("toolchain", 2, 20, key="9" * 64)
         h.add("rust", 3, 30)
         h.add("llvm", 4, 40)
-        self.assertEqual(h.select()["rust-id"], 30)
-        self.assertEqual(h.select()["llvm-id"], 40)
-        self.assertNotIn("base-id", h.select())
+        self.assertEqual(h.compiler_ids()["rust"], 30)
+        self.assertEqual(h.compiler_ids()["llvm"], 40)
+        self.assertNotIn("base-ref", h.select())
 
     def test_no_inferred_stage_key_or_unproven_producer(self):
         for stage in ("rust", "llvm"):
@@ -597,23 +595,27 @@ class CheckpointTest(unittest.TestCase):
         h.add("toolchain", 1, 10)
         h.add_release("rust", 1, 11)
         h.add_release("llvm", 2, 20)
-        self.assertEqual([(json.loads(h.select()[s + "-ref"])["backend"], h.select()[s + "-id"])
-                          for s in ("base", "rust", "llvm")], [("artifact", 10), ("release", 11), ("release", 20)])
+        refs = {k: json.loads(v) for k, v in h.select().items()}
+        self.assertEqual([(refs[k]["backend"], refs[k]["id"]) for k in ("base-ref", "rust-ref", "llvm-ref")],
+                         [("artifact", "10"), ("release", "11"), ("release", "20")])
         h.add_release("packages", 3, 31, attempt=2, domain=DOMAIN)
         self.assertEqual(h.select("exact"), {"run-id": 3, "attempt": 2, "sha": SHA, "packages-id": 31,
                                              "candidate-key": FULL, "backend": "release"})
         self.assertEqual(h.select("partial")["packages-id"], 31)
         self.assertFalse(h.select("exact", DOMAIN))
 
-    def test_public_repo_can_reuse_legacy_compilers_and_new_packages(self):
+    def test_only_current_release_marker_is_eligible_for_reuse(self):
         h = History()
         h.add_release("toolchain", 2, 20)
         h.runs[2, 1]["conclusion"] = "failure"  # The producer succeeded before a subsequent job failed.
         h.repository["private"] = False
         r = h.add_release("packages", 3, 30, domain=DOMAIN)
-        r["body"] = r["body"].replace("terry-ci-private-payload-v1", "terry-ci-payload-v1")
+        legacy = r["body"].replace("terry-ci-payload-v1", "terry-ci-private-payload-v1")
+        with patch.dict(r, body=legacy):
+            self.assertFalse(h.select("exact"))
+            self.assertFalse(h.select("partial"))
         h.runs[3, 1]["repository"]["private"] = False
-        self.assertEqual(h.select()["base-id"], 20)
+        self.assertEqual(h.compiler_ids()["base"], 20)
         self.assertEqual(h.select("exact")["packages-id"], 30)
         self.assertEqual(h.select("partial")["packages-id"], 30)
         h.runs[3, 1]["head_repository"]["id"] = 555
@@ -660,7 +662,7 @@ class CheckpointTest(unittest.TestCase):
             with self.subTest(assets=[a["name"] for a in assets]), patch.dict(r, assets=assets):
                 self.assertFalse(h.select())
         with patch.dict(r, assets=[part2, manifest, part1]):
-            self.assertEqual(h.select()["rust-id"], 30)
+            self.assertEqual(h.compiler_ids()["rust"], 30)
 
     def test_a_catalog_or_run_failure_preserves_other_valid_candidates(self):
         for failure, expected in [("releases", 10), (f"repos/{REPO}", 10), ("artifacts", 20)]:
@@ -669,20 +671,20 @@ class CheckpointTest(unittest.TestCase):
                 h.add("toolchain", 1, 10)
                 h.add_release("toolchain", 2, 20)
                 h.unavailable.add(failure)
-                self.assertEqual(h.select()["base-id"], expected)
+                self.assertEqual(h.compiler_ids()["base"], expected)
         h = History()
         h.add("toolchain", 1, 10)
         h.add_release("toolchain", 2, 20)
         h.unavailable.add(f"repos/{REPO}/actions/runs/2/attempts/1")
-        self.assertEqual(h.select()["base-id"], 10)
+        self.assertEqual(h.compiler_ids()["base"], 10)
         h = History()
         h.add("toolchain", 1, 10)
         r = h.add_release("toolchain", 1, 20)
-        self.assertEqual(h.select()["base-id"], 20)
+        self.assertEqual(h.compiler_ids()["base"], 20)
         with patch.dict(r, published_at=(h.time + timedelta(minutes=5)).isoformat()):
-            self.assertEqual(h.select()["base-id"], 10)
+            self.assertEqual(h.compiler_ids()["base"], 10)
         h.releases.append(deepcopy(r))
-        self.assertEqual(h.select()["base-id"], 10)
+        self.assertEqual(h.compiler_ids()["base"], 10)
 
     def test_missing_or_retargeted_tag_uses_artifact_and_never_downloads_bad_release(self):
         h = History()
@@ -785,8 +787,8 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(h.select("exact")["packages-id"], 14)
         self.assertEqual(h.select(), selected)
         h.add_release("rust", 3, 31)
-        self.assertEqual(h.select()["rust-id"], 31)
-        self.assertEqual(h.select()["llvm-id"], 12)
+        self.assertEqual(h.compiler_ids()["rust"], 31)
+        self.assertEqual(h.compiler_ids()["llvm"], 12)
 
     def test_same_run_compilers_require_earlier_formal_attempt_and_valid_save(self):
         self.enterContext(patch.dict(os.environ, GITHUB_RUN_ATTEMPT="3"))
@@ -796,7 +798,7 @@ class CheckpointTest(unittest.TestCase):
         job = h.jobs[99, 2][0]
         for conclusion in ("success", "failure"):
             run["conclusion"] = conclusion
-            self.assertEqual(h.select()["rust-id"], 12)
+            self.assertEqual(h.compiler_ids()["rust"], 12)
             for changes in (dict(GITHUB_EVENT_NAME="schedule"), dict(GITHUB_RUN_ATTEMPT="2"),
                             dict(GITHUB_RUN_ATTEMPT="1")):
                 with self.subTest(changes=changes), patch.dict(os.environ, changes):
@@ -939,14 +941,23 @@ class CheckpointTest(unittest.TestCase):
             self.assertFalse(resolver.api("repos/test/repo/actions/runs/4/attempts/2"))
             self.assertEqual(query.call_count, 1)
 
+    def test_retired_package_modes_cannot_bypass_the_combined_lookup(self):
+        for mode in ("--packages", "--partial-packages"):
+            with self.subTest(mode=mode), patch("sys.argv", ["resolver", mode]), patch("sys.stderr"), \
+                    patch.object(resolver, "api") as api, self.assertRaises(SystemExit) as stopped:
+                resolver.main()
+            self.assertEqual(stopped.exception.code, 2)
+            api.assert_not_called()
+
     def test_query_failure_does_not_launch_a_clean_build(self):
         with tempfile.TemporaryDirectory() as temp:
             result = Path(temp) / "output"
             summary = Path(temp) / "summary"
-            env = {"CACHE_KEY": FULL, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "test/repo",
+            env = {"PACKAGES_KEY": FULL, "PARTIAL_KEY": DOMAIN, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "test/repo",
                    "RUST_KEY": KEYS["rust"], "LLVM_KEY": KEYS["llvm"], "GITHUB_STEP_SUMMARY": str(summary),
                    "GITHUB_REPOSITORY_ID": REPO_ID, "GITHUB_RUN_ID": "99", "GITHUB_SHA": SHA, "GITHUB_OUTPUT": str(result)}
-            for mode in ([], ["--packages"], ["--partial-packages"]):
+            env["CACHE_KEY"] = KEYS["toolchain"]
+            for mode in ([], ["--package-candidate"]):
                 with self.subTest(mode=mode), patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", *mode]), \
                         patch.object(resolver.time, "sleep"), patch.object(
                             resolver.subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, ["gh"])) as api:
@@ -961,10 +972,10 @@ class CheckpointTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             result = Path(temp) / "output"
             summary = Path(temp) / "summary"
-            env = {"CACHE_KEY": FULL, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": REPO,
+            env = {"PACKAGES_KEY": FULL, "PARTIAL_KEY": DOMAIN, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": REPO,
                    "GITHUB_REPOSITORY_ID": REPO_ID, "GITHUB_RUN_ID": "99", "GITHUB_SHA": SHA,
                    "GITHUB_OUTPUT": str(result), "GITHUB_STEP_SUMMARY": str(summary)}
-            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", "--packages"]), \
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", "--package-candidate"]), \
                     patch.object(resolver, "api", h.api), patch.object(resolver, "compatible_revision", return_value=True):
                 resolver.main()
                 self.assertIn("无匹配检查点", summary.read_text(encoding="utf-8"))
@@ -993,21 +1004,22 @@ class CheckpointTest(unittest.TestCase):
         h.add("packages", 7, 70, key="8" * 64, domain="9" * 64)
         with tempfile.TemporaryDirectory() as temp:
             summary = Path(temp) / "summary"
-            env = {"CACHE_KEY": FULL, "PARTIAL_KEY": DOMAIN, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": REPO,
+            env = {"PACKAGES_KEY": FULL, "PARTIAL_KEY": DOMAIN, "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": REPO,
                    "GITHUB_REPOSITORY_ID": REPO_ID, "GITHUB_RUN_ID": "99", "GITHUB_SHA": SHA,
                    "GITHUB_OUTPUT": str(Path(temp) / "output"), "GITHUB_STEP_SUMMARY": str(summary)}
-            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", "--packages"]), \
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["resolver", "--package-candidate"]), \
                     patch.object(resolver, "api", h.api), patch.object(resolver, "compatible_revision", return_value=True):
                 resolver.main()
                 reason = summary.read_text(encoding="utf-8")
                 for text in ("产物已过期", "超过 30 天", "可尝试只重建变化的独立包", "原固件构建未成功",
                              "缺少成功的编译", "发布时间与保存步骤不符", "整包指纹不同（1）"):
                     self.assertIn(text, reason)
-                self.assertFalse(any(f"/runs/{i}/" in url for i in (1, 2, 3, 7) for url in h.queries))
+                self.assertFalse(any(f"/runs/{i}/" in url for i in (1, 2, 7) for url in h.queries))
+                self.assertEqual(dict(line.split("=", 1) for line in Path(env["GITHUB_OUTPUT"]).read_text().splitlines())["mode"],
+                                 "partial")
                 h.artifacts = h.artifacts[-1:]
                 h.releases.clear()
-                with patch("sys.argv", ["resolver", "--partial-packages"]), patch.dict(os.environ, CACHE_KEY=DOMAIN):
-                    resolver.main()
+                resolver.main()
                 self.assertIn("局部复用基础指纹不同", summary.read_text(encoding="utf-8"))
 
 

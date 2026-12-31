@@ -393,6 +393,27 @@ class FirmwareUploadTest(unittest.TestCase):
         with patch.dict(self.asset, name=NAME.removesuffix(".img.gz")), self.assertRaises(ValueError):
             upload.fetch_bundle(self.api, 17, 2, self.sha, io.BytesIO())
 
+    def test_assembly_and_delivery_agree_on_release_and_retry_names(self):
+        root = Path(__file__).resolve().parents[1]
+        action = (root / ".github/actions/assemble-firmware/action.yml").read_text()
+        naming = action[action.index("name=$(bash "):action.index('cat "$RUNNER_TEMP"/{intel-ucode,passwall-geo}')]
+        base = NAME.removesuffix(".img.gz")
+        for attempt, artifact in ((1, base), (2, self.asset["name"])):
+            with self.subTest(attempt=attempt), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                image = "immortalwrt-25.12.2-x86-64-generic-ext4-combined-efi.img.gz"
+                (folder / image).write_bytes(DATA)
+                (folder / "packages.manifest").write_text("test - 1\n")
+                (folder / ".terry-source-versions").write_text("test release\n")
+                output = folder / "env"
+                env = dict(PATH=os.environ["PATH"], GITHUB_ENV=str(output), GITHUB_RUN_ATTEMPT=str(attempt),
+                           GITHUB_WORKSPACE=str(root), SOURCE_DIR=tmp, image=image, build_date="2026-12-12",
+                           artifact="artifact")
+                subprocess.run(["bash", "-euc", "manifests=(packages.manifest)\n" + naming],
+                               cwd=tmp, env=env, check=True)
+                self.assertEqual(output.read_text().splitlines(), ["FIRMWARE_NAME=" + base, "ARTIFACT_NAME=" + artifact])
+                self.assertEqual((folder / "artifact" / NAME).read_bytes(), DATA)
+
     def test_fallback_checks_every_page_for_the_exact_attempt(self):
         others = [dict(self.asset, id=i, name=NAME.removesuffix(".img.gz")) for i in range(100, 200)]
         for records in ([self.asset, *others], [*others, self.asset], [self.asset, *others[:-1]]):

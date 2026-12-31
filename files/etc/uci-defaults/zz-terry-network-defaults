@@ -122,14 +122,8 @@ stage_dhcp() {
 		dhcp.lan.ra=disabled \
 		dhcp.lan.dhcpv6=disabled \
 		dhcp.lan.ndp=disabled \
-		dhcp.lan.start=100 \
 		dhcp.lan.limit=100 \
 		dhcp.lan.leasetime=24h \
-		'dhcp.@dnsmasq[0].authoritative=1' \
-		'dhcp.@dnsmasq[0].localservice=1' \
-		'dhcp.@dnsmasq[0].domain=lan' \
-		'dhcp.@dnsmasq[0].local=/lan/' \
-		'dhcp.@dnsmasq[0].expandhosts=1' \
 		'dhcp.@dnsmasq[0].rebind_protection=0' \
 		'dhcp.@dnsmasq[0].sequential_ip=1' \
 		'dhcp.@dnsmasq[0].cachesize=0'

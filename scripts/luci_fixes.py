@@ -119,26 +119,6 @@ def plan(name, before, after):
     return {"hashes": hashes, "optional": optional, "edits": exact + edits(before, after)}
 
 
-def undo_edits(spec, previous):
-    """Recover the package input when extending an already patched image."""
-    stock = previous
-    for old, new in reversed(spec["optional"] + spec["edits"]):
-        if new not in stock and [old, new] in spec["optional"]:
-            continue
-        if not new or stock.count(new) != 1:
-            raise ValueError("Ambiguous legacy LuCI repair plan")
-        stock = stock.replace(new, old)
-    return stock
-
-
-def renew_dashboard_plan(spec, previous, updated):
-    """Rebuild a reused legacy plan only if we can prove the exact APK input and output."""
-    stock = undo_edits(spec, previous)
-    if VIEWS["dashboard.htm"].get(digest(stock)) != digest(updated):
-        raise ValueError("Unverified OAF dashboard upgrade")
-    return plan("dashboard.htm", stock, updated)
-
-
 def read_rules(files, root):
     try:
         return json.loads(files.read_text(root / RULES))
@@ -163,12 +143,7 @@ def add_web_repairs(files, root, outputs):
         if prior and digest(original) in prior["hashes"].values():
             if original == text:
                 continue
-            # A reused tree can already contain the upgrade-list patch. The
-            # post-commit hook still needs to recognise the unmodified APK.
-            stock = undo_edits(prior, original)
-            if prior["hashes"].get(digest(stock)) != digest(original):
-                raise ValueError(f"Unverified original LuCI file: {path.name}")
-            original = stock
+            raise ValueError(f"Reinstall the original LuCI package before updating {path.name}")
         specs[path.name] = plan(path.name, original, text)
     write_rules(files, root, specs)
 
@@ -210,31 +185,13 @@ def prepare(files, root, originals, patched, *, reuse=False):
         files.write(root / DISPATCHER, fixed)
     prior = read_rules(files, root)
     if reuse:
-        # Patched HTML cannot recreate the original APK's edit contexts. Keep
-        # a matching plan on an idempotent run, never invent an identity patch.
+        # A repeated pass may retain a known plan, never invent an identity patch.
         specs = {}
         for path, text in patched.items():
             spec = prior.get(path.name)
-            if not spec:
-                continue
-            known = spec["hashes"].values()
-            if digest(text) in known:
-                specs[path.name] = spec
-            elif path.name == "dashboard.htm":
-                # A reused tree can predate the axis fix. Preserve the original
-                # APK edits and only accept the independently fitted successor.
-                previous = files.read_text(path)
-                if digest(text) == spec.get("axis_output"):
-                    specs[path.name] = spec
-                elif digest(previous) in known and fit_wan_axis(previous) == text:
-                    specs[path.name] = dict(spec, axis_output=digest(text))
-                elif "function syncDashboardPolling()" in text and (
-                        digest(previous) in known or digest(previous) == spec.get("axis_output")):
-                    # This can also be a revision of the existing poller.
-                    # Verify both the recovered input and the new full output.
-                    specs[path.name] = renew_dashboard_plan(spec, previous, text)
-        if len(specs) != len(patched):
-            raise ValueError("Already patched OAF requires its original repair plan or a clean package install")
+            if not spec or digest(text) not in spec["hashes"].values():
+                raise ValueError("Already patched OAF requires its original repair plan or a clean package install")
+            specs[path.name] = spec
     else:
         specs = {p.name: plan(p.name, text, patched[p]) for p, text in originals.items()}
     bot = root / PUSHBOT

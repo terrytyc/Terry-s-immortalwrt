@@ -27,7 +27,7 @@ def release(stage="firmware", days=32, draft=False):
     return {"id": 57, "name": tag, "tag_name": tag, "prerelease": True, "draft": draft, "target_commitish": SHA,
             "author": {"login": "github-actions[bot]", "type": "Bot", "id": 41898282},
             "created_at": created.isoformat(), "published_at": None if draft else (created + timedelta(minutes=5)).isoformat(),
-            "body": f"terry-ci-private-payload-v1 repo={storage.REPO} run=17 attempt=2 sha={SHA} tag={tag}"}
+            "body": f"terry-ci-payload-v1 repo={storage.REPO} run=17 attempt=2 sha={SHA} tag={tag}"}
 
 
 def origin(record):
@@ -173,6 +173,9 @@ class CleanupTest(unittest.TestCase):
         retention = [line.strip() for line in action.read_text().splitlines()
                      if line.strip().startswith("retention-days:")]
         self.assertEqual(retention, ["retention-days: ${{ inputs.stage == 'source' && 7 || 30 }}"])
+        firmware = path.parents[1] / ".github/workflows/firmware.yml"
+        self.assertEqual([line.strip() for line in firmware.read_text().splitlines()
+                          if line.strip().startswith("retention-days:")], ["retention-days: 7"])
 
     def test_wrong_bot_identity_marker_tag_and_release_type_are_preserved(self):
         for update in ({"prerelease": False}, {"draft": None}, {"published_at": None}, {"name": "custom"},
@@ -192,13 +195,15 @@ class CleanupTest(unittest.TestCase):
         if changes:
             ref.update(changes)
         actions = []
-        winner = {"id": 58, "expired": False}
+        winner = {"id": 58, "tag_name": "terry-ci-firmware-18-1", "target_commitish": SHA}
 
         def api(path, *, method="GET", missing_ok=False, revalidate=None):
             if path == "/git/ref/heads/main":
                 return MAIN
-            if method == "GET" and path == "/actions/artifacts/58":
+            if method == "GET" and path == "/releases/58":
                 return winner
+            if path == "/git/ref/tags/" + winner["tag_name"]:
+                return {"ref": "refs/tags/" + winner["tag_name"], "object": {"type": "commit", "sha": SHA}}
             if method == "DELETE":
                 self.assertEqual(path, "/releases/57")
                 actions.append("release")
@@ -212,7 +217,7 @@ class CleanupTest(unittest.TestCase):
 
         with patch.object(storage, "api", side_effect=api), \
                 patch.object(storage, "delete_tag", side_effect=tag_error or (lambda t, s: actions.append((t, s)))):
-            plan = {("release", r["id"]): (("artifact", winner),)} if tag.startswith("terry-ci-firmware-") else {}
+            plan = {("release", r["id"]): (("release", winner),)} if tag.startswith("terry-ci-firmware-") else {}
             storage.cleanup([r], 123, NOW, plan)
         return actions
 
@@ -226,8 +231,8 @@ class CleanupTest(unittest.TestCase):
         ordinary = release()
         expected = (ordinary["tag_name"], SHA)
         self.assertEqual(self.simulate(ordinary), [expected, "release"])
-        current = dict(ordinary, body=ordinary["body"].replace("terry-ci-private-payload-v1", "terry-ci-payload-v1"))
-        self.assertEqual(self.simulate(current), [expected, "release"])
+        legacy = dict(ordinary, body=ordinary["body"].replace("terry-ci-payload-v1", "terry-ci-private-payload-v1"))
+        self.assertEqual(self.simulate(legacy), [])
         self.assertEqual(self.simulate(dict(ordinary, immutable=True)), ["release", expected])
         self.assertEqual(self.simulate(release("source", 3, draft=True), tag_exists=False), [])
         self.assertEqual(self.simulate(release("source", 7, draft=True), tag_exists=False), ["release"])
@@ -299,31 +304,27 @@ class CleanupTest(unittest.TestCase):
         tag = f"terry-ci-firmware-{number}-{attempt}"
         identity = f"repo={storage.REPO} run={number} attempt={attempt} sha={SHA} tag={tag}"
         r.update(id=100 + number, name=tag, tag_name=tag, body="terry-ci-payload-v1 " + identity)
-        name = f"immortalwrt-x86-64-uefi-2026-12-10-{number}" + (f"-attempt-{attempt}" if attempt > 1 else "")
+        date = storage.utc(r["published_at"]).astimezone(storage.BEIJING)
+        name = f"terry-immortalwrt-25.12.3-x86_64_ext4_efi-{date:%Y%m%d}"
         r["assets"] = [{"name": n, "uploader": {"id": 41898282}, "state": "uploaded",
                         "size": 123, "digest": "sha256:" + "a" * 64} for n in ("manifest.json", name + ".zip")]
-        a = {"id": 200 + number, "expired": False, "digest": "sha256:" + "b" * 64, "size_in_bytes": 456,
-             "name": name, "created_at": r["created_at"], "workflow_run": {
-                 "id": number, "head_sha": SHA, "head_branch": "main", "repository_id": 123, "head_repository_id": 123}}
         run = dict(origin(r), id=number, run_number=number, run_attempt=attempt,
                    conclusion="success", path=".github/workflows/build-router.yml")
-        return r, a, run
+        return r, run
 
     def firmware_api(self, builds, overrides=None):
-        def api(path, **kwargs):
+        def api(path="", **kwargs):
             if overrides and path in overrides:
                 return overrides[path]
             if path == "/git/ref/heads/main":
                 return MAIN
-            for r, a, run in builds:
+            for r, run in builds:
                 if path == "/git/ref/tags/" + r["tag_name"]:
                     return {"ref": "refs/tags/" + r["tag_name"], "object": {"type": "commit", "sha": SHA}}
                 if path == f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}":
                     return run
                 if path == f"/releases/{r['id']}":
                     return r
-                if path == f"/actions/artifacts/{a['id']}":
-                    return a
             if path.startswith("/actions/runs/") and kwargs.get("missing_ok"):
                 return None
             self.fail(path)
@@ -333,60 +334,54 @@ class CleanupTest(unittest.TestCase):
         old, recent = self.firmware(1, 4), self.firmware(2, 1)
         for event in ("schedule", "workflow_dispatch"):
             with self.subTest(event=event), self.firmware_api([old, recent]):
-                recent[2].update(path=".github/workflows/prebuild.yml", event=event)
-                self.assertFalse(storage.firmware_rotation([old[0], recent[0]], [recent[1]], 123, NOW))
-                self.assertFalse(storage.firmware_rotation([recent[0]], [old[1], recent[1]], 123, NOW))
+                recent[1].update(path=".github/workflows/prebuild.yml", event=event)
+                self.assertFalse(storage.firmware_rotation([old[0], recent[0]], 123, NOW))
             r = release()
             self.assertFalse(self.simulate(r, dict(origin(r), path=".github/workflows/prebuild.yml", event=event)))
 
     def test_both_formal_workflows_share_one_durable_firmware_release(self):
         old, new, scheduled = self.firmware(1, 7), self.firmware(2, 3), self.firmware(3, 1)
-        scheduled[2].update(path=".github/workflows/prebuild.yml", event="schedule")
+        scheduled[1].update(path=".github/workflows/prebuild.yml", event="schedule")
         for paths in [("build", "build-router"), ("build-router", "build")]:
-            old[2]["path"], new[2]["path"] = [f".github/workflows/{name}.yml" for name in paths]
+            old[1]["path"], new[1]["path"] = [f".github/workflows/{name}.yml" for name in paths]
             with self.subTest(paths=paths), self.firmware_api([old, new, scheduled]):
                 releases = [new[0], scheduled[0], old[0]]
-                artifacts = [new[1], scheduled[1]]
-                self.assertEqual(storage.firmware_rotation(releases, artifacts, 123, NOW).keys(),
-                                 {("release", 101), ("artifact", 202)})
-                # With only an Actions fallback for the newer build the old Release must survive.
-                self.assertFalse(storage.firmware_rotation(releases[1:], artifacts, 123, NOW))
-                with patch.dict(new[2], conclusion="failure"):
-                    self.assertFalse(storage.firmware_rotation(releases, artifacts, 123, NOW))
+                self.assertEqual(storage.firmware_rotation(releases, 123, NOW).keys(), {("release", 101)})
+                self.assertFalse(storage.firmware_rotation(releases[1:], 123, NOW))
+                with patch.dict(new[1], conclusion="failure"):
+                    self.assertFalse(storage.firmware_rotation(releases, 123, NOW))
 
-    def test_latest_verified_version_survives_across_backends(self):
-        builds = [self.firmware(i, days) for i, days in [(1, 6), (2, 5), (3, 2), (4, 1)]]
-        old, previous, new, other = builds
+    def test_latest_verified_release_survives_a_newer_failure_or_incomplete_zip(self):
+        old, previous, new, other = builds = [self.firmware(i, days) for i, days in [(1, 6), (2, 5), (3, 2), (4, 1)]]
         with self.firmware_api(builds):
-            r, a, run = other
+            r, run = other
             run["conclusion"] = "failure"
-            # The newest success has two copies. Only its durable release survives.
-            self.assertEqual(storage.firmware_rotation([new[0], r, old[0], previous[0]], [a, new[1], old[1]], 123, NOW).keys(),
-                             {("release", 101), ("artifact", 201), ("release", 102), ("artifact", 203)})
+            self.assertEqual(storage.firmware_rotation([new[0], r, old[0], previous[0]], 123, NOW).keys(),
+                             {("release", 101), ("release", 102)})
             run["conclusion"] = "success"
             r["assets"].pop()
-            a["workflow_run"]["head_repository_id"] = 42
-            self.assertEqual(storage.firmware_rotation([old[0], previous[0], r], [a], 123, NOW).keys(), {("release", 101)})
+            self.assertEqual(storage.firmware_rotation([old[0], previous[0], r], 123, NOW).keys(), {("release", 101)})
         with patch.object(storage, "api") as unused:
             storage.cleanup([old[0], previous[0]], 123, NOW)
             unused.assert_not_called()
 
-    def test_latest_artifact_only_build_preserves_last_release_until_published(self):
-        builds = [self.firmware(i, days) for i, days in [(1, 84), (2, 5), (3, 2)]]
-        old, previous, new = builds
-        artifacts = [previous[1], new[1]]
-        with self.firmware_api(builds):
-            self.assertEqual(storage.firmware_rotation([old[0]], artifacts, 123, NOW).keys(), {("artifact", 202)})
-            self.assertEqual(storage.firmware_rotation([old[0], previous[0]], artifacts, 123, NOW).keys(),
-                             {("artifact", 202), ("release", 101)})
-            self.assertFalse(storage.firmware_rotation([old[0]], [new[1]], 123, NOW))
-            self.assertEqual(storage.firmware_rotation([old[0], new[0]], artifacts, 123, NOW).keys(),
-                             {("artifact", 202), ("artifact", 203), ("release", 101)})
-            self.assertFalse(storage.firmware_rotation([old[0]], [], 123, NOW))
-            self.assertFalse(storage.firmware_rotation([], [new[1]], 123, NOW))
-            for fields in ({"expired": True}, {"expires_at": NOW.isoformat()}, {"expires_at": "invalid"}):
-                with self.subTest(fields=fields), patch.dict(new[1], fields):
-                    self.assertFalse(storage.firmware_rotation([old[0]], [new[1]], 123, NOW))
+    def test_github_manages_temporary_firmware_without_replacing_the_last_release(self):
+        old, run = self.firmware(1, 84)
+        artifacts = [{"id": i, "name": f"terry-immortalwrt-25.12.3-x86_64_ext4_efi-20261210-attempt-{i}", "expired": False,
+                      "created_at": (NOW - timedelta(hours=i)).isoformat(),
+                      "digest": "sha256:" + "d" * 64, "size_in_bytes": 456,
+                      "workflow_run": {"id": i, "head_sha": SHA, "head_branch": "main",
+                                       "repository_id": 123, "head_repository_id": 123}} for i in (2, 3)]
+        env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
+        with patch.dict(os.environ, env), patch.object(storage, "build_active", return_value=False), \
+                patch.object(storage, "pages", side_effect=[[old], artifacts]), \
+                patch.object(storage, "datetime", wraps=datetime) as clock, \
+                self.firmware_api([(old, run)], {"": {"id": 123, "full_name": storage.REPO}}) as api:
+            clock.now.return_value = NOW
+            storage.main()
+            self.assertEqual([call.args[0] for call in api.call_args_list if call.args],
+                             ["/actions/runs/1/attempts/2", "/git/ref/tags/" + old["tag_name"]])
+            self.assertFalse(any(call.kwargs.get("method") == "DELETE" for call in api.call_args_list))
 
     def test_resume_after_tag_deletion_and_failed_release_delete(self):
         old, new = builds = [self.firmware(1, 5), self.firmware(2, 1)]
@@ -402,13 +397,13 @@ class CleanupTest(unittest.TestCase):
                 return read(path, **kwargs)
 
             mock_api.side_effect = fail_once
-            plan = storage.firmware_rotation(releases, [], 123, NOW)
+            plan = storage.firmware_rotation(releases, 123, NOW)
             with self.assertRaises(RuntimeError):
                 storage.cleanup(releases, 123, NOW, plan)
             remove_tag.assert_called_once_with(tag, SHA)
 
         with self.firmware_api(builds, missing) as mock_api, patch.object(storage, "delete_tag") as remove_tag:
-            plan = storage.firmware_rotation(releases, [], 123, NOW)
+            plan = storage.firmware_rotation(releases, 123, NOW)
             self.assertEqual(plan.keys(), {("release", 101)})
             storage.cleanup(releases, 123, NOW, plan)
             remove_tag.assert_not_called()
@@ -421,22 +416,15 @@ class CleanupTest(unittest.TestCase):
         old_tag = "/git/ref/tags/" + old[0]["tag_name"]
         new_tag = "/git/ref/tags/" + new[0]["tag_name"]
         with self.firmware_api(builds, {old_tag: None}):
-            self.assertFalse(storage.firmware_rotation([old[0]], [new[1]], 123, NOW))
+            self.assertFalse(storage.firmware_rotation([old[0]], 123, NOW))
             for fields in ({"body": "edited"}, {"assets": []}, {"immutable": True}):
                 with self.subTest(fields=fields), patch.dict(old[0], fields):
-                    self.assertFalse(storage.firmware_rotation(releases, [], 123, NOW))
+                    self.assertFalse(storage.firmware_rotation(releases, 123, NOW))
         for overrides in ({new_tag: None}, {old_tag: None, "/releases/102": None},
                           {old_tag: {"ref": "refs/tags/" + old[0]["tag_name"],
                                      "object": {"sha": "b" * 40, "type": "commit"}}}):
             with self.subTest(overrides=overrides), self.firmware_api(builds, overrides):
-                self.assertFalse(storage.firmware_rotation(releases, [], 123, NOW))
-
-    def test_rotation_revalidates_both_winners_before_deleting_anything(self):
-        builds = [self.firmware(i, days) for i, days in [(1, 9), (2, 5), (3, 1)]]
-        old, previous, new = builds
-        for path in ("/releases/102", "/actions/artifacts/203"):
-            with self.subTest(path=path), self.firmware_api(builds, {path: None}):
-                self.assertFalse(storage.firmware_rotation([old[0], previous[0]], [new[1]], 123, NOW))
+                self.assertFalse(storage.firmware_rotation(releases, 123, NOW))
 
     def test_retargeted_firmware_tag_after_listing_blocks_rotation(self):
         old, new = self.firmware(1, 4), self.firmware(2, 1)
@@ -455,66 +443,60 @@ class CleanupTest(unittest.TestCase):
                     return read(path, **kwargs)
 
                 mock_api.side_effect = changed
-                self.assertFalse(storage.firmware_rotation([old[0], new[0]], [new[1]], 123, NOW))
+                self.assertFalse(storage.firmware_rotation([old[0], new[0]], 123, NOW))
                 self.assertTrue(queried)
 
     def test_download_count_does_not_invalidate_firmware_winner(self):
         old, new = self.firmware(1, 4), self.firmware(2, 1)
         downloaded = dict(new[0], assets=[dict(a, download_count=1) for a in new[0]["assets"]])
         with self.firmware_api([old, new], {"/releases/102": downloaded}):
-            self.assertEqual(storage.firmware_rotation([old[0], new[0]], [], 123, NOW).keys(), {("release", 101)})
+            self.assertEqual(storage.firmware_rotation([old[0], new[0]], 123, NOW).keys(), {("release", 101)})
             with patch.dict(downloaded["assets"][0], size=456):
-                self.assertFalse(storage.firmware_rotation([old[0], new[0]], [], 123, NOW))
+                self.assertFalse(storage.firmware_rotation([old[0], new[0]], 123, NOW))
 
     def test_changed_or_missing_winner_prevents_firmware_rotation(self):
         old, new = self.firmware(1, 4), self.firmware(2, 1)
-        for path, releases, replacement in [
-                ("/releases/102", [old[0], new[0]], dict(new[0], assets=[])),
-                ("/actions/artifacts/202", [old[0]], dict(new[1], digest="sha256:" + "f" * 64))]:
-            for current in (None, replacement):
-                with self.subTest(path=path, missing=current is None), self.firmware_api([old, new], {path: current}):
-                    self.assertFalse(storage.firmware_rotation(releases, [new[1]], 123, NOW))
+        for current in (None, dict(new[0], assets=[])):
+            with self.subTest(missing=current is None), self.firmware_api([old, new], {"/releases/102": current}):
+                self.assertFalse(storage.firmware_rotation([old[0], new[0]], 123, NOW))
 
-    def test_last_check_protects_old_firmware_if_either_successor_disappears(self):
-        builds = [self.firmware(1, 5), self.firmware(2, 3), self.firmware(3, 1)]
-        releases = [b[0] for b in builds[:2]]
+    def test_last_check_protects_old_firmware_if_the_successor_disappears(self):
+        builds = [self.firmware(1, 5), self.firmware(2, 3)]
+        releases = [b[0] for b in builds]
         with self.firmware_api(builds):
-            plan = storage.firmware_rotation(releases, [builds[2][1]], 123, NOW)
+            plan = storage.firmware_rotation(releases, 123, NOW)
         self.assertEqual(plan.keys(), {("release", 101)})
-        for path in ("/releases/102", "/actions/artifacts/203"):
-            with self.subTest(path=path), self.firmware_api(builds, {path: None}) as api, \
-                    patch.object(storage, "delete_tag") as remove:
-                storage.cleanup(releases, 123, NOW, plan)
-                self.assertTrue(any(call.args[0] == path for call in api.call_args_list))
-                remove.assert_not_called()
-                self.assertFalse(any(call.kwargs.get("method") == "DELETE" for call in api.call_args_list))
+        with self.firmware_api(builds, {"/releases/102": None}) as api, patch.object(storage, "delete_tag") as remove:
+            storage.cleanup(releases, 123, NOW, plan)
+            self.assertTrue(any(call.args[0] == "/releases/102" for call in api.call_args_list))
+            remove.assert_not_called()
+            self.assertFalse(any(call.kwargs.get("method") == "DELETE" for call in api.call_args_list))
 
     def test_published_orphans_need_a_strictly_newer_verified_release(self):
         old, latest = self.firmware(1, 40), self.firmware(2, 1)
         builds = [old, latest]
         for status in ("failure", "cancelled"):
-            with self.subTest(status=status), patch.dict(old[2], conclusion=status), self.firmware_api(builds):
-                self.assertFalse(storage.firmware_rotation([old[0]], [], 123, NOW))
-                self.assertFalse(storage.firmware_rotation([old[0]], [latest[1]], 123, NOW))
-                candidates = storage.firmware_rotation([old[0], latest[0]], [old[1]], 123, NOW)
+            with self.subTest(status=status), patch.dict(old[1], conclusion=status), self.firmware_api(builds):
+                self.assertFalse(storage.firmware_rotation([old[0]], 123, NOW))
+                candidates = storage.firmware_rotation([old[0], latest[0]], 123, NOW)
                 self.assertEqual(candidates.keys(), {("release", old[0]["id"])})
-            with patch.dict(latest[2], conclusion=status), self.firmware_api(builds):
-                self.assertFalse(storage.firmware_rotation([old[0], latest[0]], [], 123, NOW))
+            with patch.dict(latest[1], conclusion=status), self.firmware_api(builds):
+                self.assertFalse(storage.firmware_rotation([old[0], latest[0]], 123, NOW))
         same_time = self.firmware(3, 40)
-        with patch.dict(old[2], conclusion="cancelled"), self.firmware_api([old, same_time]):
-            self.assertFalse(storage.firmware_rotation([old[0], same_time[0]], [], 123, NOW))
+        with patch.dict(old[1], conclusion="cancelled"), self.firmware_api([old, same_time]):
+            self.assertFalse(storage.firmware_rotation([old[0], same_time[0]], 123, NOW))
 
     def test_failed_release_rotation_keeps_unknown_or_edited_copies(self):
         old, latest = self.firmware(1, 10), self.firmware(2, 1)
-        old[2]["conclusion"] = "failure"
+        old[1]["conclusion"] = "failure"
         builds = [old, latest]
         def candidates():
-            return storage.firmware_rotation([old[0], latest[0]], [], 123, NOW)
+            return storage.firmware_rotation([old[0], latest[0]], 123, NOW)
 
         for obj, fields in ((old[0], {"body": "edited"}), (old[0], {"assets": []}),
-                            (old[2], {"status": "in_progress"}), (old[2], {"conclusion": "skipped"}),
-                            (old[2], {"head_branch": "other"}), (old[2], {"run_attempt": 3}),
-                            (latest[2], {"conclusion": "failure"})):
+                            (old[1], {"status": "in_progress"}), (old[1], {"conclusion": "skipped"}),
+                            (old[1], {"head_branch": "other"}), (old[1], {"run_attempt": 3}),
+                            (latest[1], {"conclusion": "failure"})):
             with self.subTest(fields=fields), patch.dict(obj, fields), self.firmware_api(builds):
                 self.assertFalse(candidates())
         with self.firmware_api(builds, {"/releases/102": None}):
@@ -525,76 +507,32 @@ class CleanupTest(unittest.TestCase):
     def test_retry_supersedes_only_a_previous_successful_attempt(self):
         first = self.firmware(8, 1, attempt=1)
         retry = self.firmware(8, 0.8, attempt=2)
-        retry[0]["id"], retry[1]["id"] = 118, 218
-        name = "terry-immortalwrt-25.12.2-x86_64_ext4_efi-20261210"
-        for r, a, run in (first, retry):
-            r["assets"][1]["name"] = name + ".zip"
-            a["name"] = name if run["run_attempt"] == 1 else name + "-attempt-2"
-        releases, artifacts = [retry[0], first[0]], [first[1], retry[1]]
+        retry[0]["id"] = 118
+        for r, _ in (first, retry):
+            r["assets"][1]["name"] = "terry-immortalwrt-25.12.2-x86_64_ext4_efi-20261210.zip"
+        releases = [retry[0], first[0]]
         with self.firmware_api([first, retry]):
-            with patch.dict(retry[2], conclusion="failure"):
-                self.assertEqual(storage.firmware_rotation(releases, artifacts, 123, NOW).keys(), {("artifact", 208)})
-            self.assertEqual(storage.firmware_rotation(releases, artifacts, 123, NOW).keys(),
-                             {("release", 108), ("artifact", 208), ("artifact", 218)})
+            with patch.dict(retry[1], conclusion="failure"):
+                self.assertFalse(storage.firmware_rotation(releases, 123, NOW))
+            self.assertEqual(storage.firmware_rotation(releases, 123, NOW).keys(), {("release", 108)})
 
-    def test_new_names_rotate_by_run_even_on_the_same_day(self):
+    def test_release_names_rotate_by_run_even_on_the_same_day(self):
         builds = [self.firmware(i, days) for i, days in [(1, 6), (2, 1), (3, 0.9), (4, 0.8)]]
-        first = builds[1]
-        name = "terry-immortalwrt-25.12.2-x86_64_ext4_efi-20261210"
-        for r, a, run in builds[1:]:
-            r["assets"][1]["name"] = name + ".zip"
-            a["name"] = name + "-attempt-2"
+        name = "terry-immortalwrt-25.12.2-x86_64_ext4_efi-20261210.zip"
+        for r, _ in builds[1:]:
+            r["assets"][1]["name"] = name
 
         def rotation():
-            return storage.firmware_rotation([b[0] for b in builds], [b[1] for b in builds], 123, NOW).keys()
+            return storage.firmware_rotation([b[0] for b in builds], 123, NOW).keys()
 
         with self.firmware_api(builds):
-            superseded = {("release", 101), ("artifact", 201), ("release", 103), ("artifact", 203), ("artifact", 204)}
-            self.assertEqual(rotation(), superseded | {("release", 102), ("artifact", 202)})
-            first[0]["assets"][1]["name"] = name + "-attempt-2.zip"
-            first[1]["name"] = name + "-attempt-3"
+            superseded = {("release", 101), ("release", 103)}
+            self.assertEqual(rotation(), superseded | {("release", 102)})
+            builds[1][0]["assets"][1]["name"] = "immortalwrt-x86-64-uefi-2026-12-10-2-attempt-2.zip"
             self.assertEqual(rotation(), superseded)
-            first[2]["run_attempt"] = 1
-            first[1]["name"] = name
-            self.assertEqual(rotation(), superseded | {("artifact", 202)})
-            for bad in ("20261209", "20261211", "20260230", "2026-12-10"):
-                first[1]["name"] = name.replace("20261210", bad)
+            for bad in ("20261210-attempt-2", "20261209", "20261211", "20260230", "2026-12-10"):
+                builds[1][0]["assets"][1]["name"] = name.replace("20261210", bad)
                 self.assertEqual(rotation(), superseded)
-
-    def test_only_unchanged_old_artifacts_are_removed(self):
-        repo = {"id": 123, "full_name": storage.REPO}
-        env = {"GITHUB_REPOSITORY": storage.REPO, "GITHUB_REPOSITORY_ID": "123"}
-        builds = [self.firmware(i, 5-i) for i in range(1, 5)]
-        artifacts = [b[1] for b in builds]
-        removed = []
-        def api(path="", *, method="GET", **kwargs):
-            if not path:
-                return repo
-            if method == "DELETE":
-                removed.append(path)
-            elif path == "/git/ref/heads/main":
-                return MAIN
-            elif "/workflows/" in path:
-                return {"total_count": 0}
-            elif path.startswith("/releases?"):
-                return []
-            elif path.startswith("/actions/artifacts?"):
-                return {"artifacts": artifacts, "total_count": len(artifacts)}
-            elif path.startswith("/actions/runs/"):
-                return builds[int(path.split("/")[3]) - 1][2]
-            elif path == "/actions/artifacts/201":
-                return artifacts[0]
-            elif path == "/actions/artifacts/202":
-                return dict(artifacts[1], digest="changed")
-            elif path == "/actions/artifacts/203":
-                return artifacts[2]
-            elif path == "/actions/artifacts/204":
-                return artifacts[3]
-            else:
-                self.fail(path)
-        with patch.dict(os.environ, env), patch.object(storage, "api", side_effect=api):
-            storage.main()
-        self.assertEqual(removed, ["/actions/artifacts/201", "/actions/artifacts/203"])
 
     def test_atomic_tag_lease_preserves_concurrent_replacement(self):
         # Redirect the production HTTPS URL to an isolated bare repository; no network traffic.

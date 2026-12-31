@@ -1,5 +1,5 @@
 import copy
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from http.client import IncompleteRead
 import importlib.util
@@ -90,6 +90,24 @@ class ThirdPartyReleases(unittest.TestCase):
                 self.assertEqual(snapshot.read_bytes(), current)
                 self.assertEqual((root / releases.RECEIPT).read_bytes(), manifest)
 
+    def test_configuration_consumes_only_a_complete_validated_lock(self):
+        with (tempfile.TemporaryDirectory() as directory, patch.object(releases, "request") as fetch,
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+            lock = Path(directory, releases.RECEIPT)
+            args = ["sources", directory]
+            self.assertEqual(releases.main(args), 1)
+            data = receipt()
+            lock.write_text(json.dumps(data))
+            self.assertEqual(releases.main(args), 0)
+            self.assertEqual(output.getvalue().splitlines(), [
+                "\t".join((key, item["repo"], "refs/tags/" + item["tag"], item["commit"]))
+                for key, item in data["sources"].items()])
+            data["sources"]["pushbot"]["repo"] = "other/project"
+            lock.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "Invalid pushbot"):
+                releases.read_sources(lock.parent)
+            fetch.assert_not_called()
+
     def test_api_retries_unreadable_json_only_and_reports_temporary_failure(self):
         with patch.object(releases.time, "sleep"), redirect_stderr(io.StringIO()), \
                 tempfile.TemporaryDirectory() as directory:
@@ -170,19 +188,17 @@ class ThirdPartyReleases(unittest.TestCase):
             releases.validate(original)
 
     def test_download_verifies_digest_size_format_and_atomic_replace(self):
-        data = receipt()
+        asset = receipt()["sources"]["pushbot"]["assets"]["luci-app-pushbot"]
         with tempfile.TemporaryDirectory() as scratch:
             dest = Path(scratch, "release.apk")
             dest.write_bytes(b"old")
             for bad in [DATA[:-1], DATA + b"x", b"ADBd" + b"changed", b"u" * len(DATA)]:
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
-                    releases.download(data, "luci-app-pushbot", dest, lambda url: io.BytesIO(bad))
+                    releases.download(asset, dest, lambda url: io.BytesIO(bad))
                 self.assertEqual(dest.read_bytes(), b"old")
                 self.assertEqual(list(dest.parent.iterdir()), [dest])
-            releases.download(data, "luci-app-pushbot", dest, lambda url: io.BytesIO(DATA))
+            releases.download(asset, dest, lambda url: io.BytesIO(DATA))
             self.assertEqual(dest.read_bytes(), DATA)
-            with self.assertRaises(ValueError):
-                releases.download(data, "luci-i18n-pushbot-zh-cn", dest)
 
     def test_retries_interrupted_responses_from_scratch_but_never_retries_a_bad_digest(self):
         class Interrupted(io.BytesIO):
@@ -191,22 +207,23 @@ class ThirdPartyReleases(unittest.TestCase):
                     raise IncompleteRead(b"partial")
                 return super().read(amount)
 
+        asset = receipt()["sources"]["pushbot"]["assets"]["luci-app-pushbot"]
         with tempfile.TemporaryDirectory() as scratch, patch.object(releases.time, "sleep") as sleep:
             dest = Path(scratch, "release.apk")
             dest.write_bytes(b"old")
             fetch = Mock(side_effect=[Interrupted(DATA[:5]), TimeoutError(), io.BytesIO(DATA)])
-            releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+            releases.download(asset, dest, fetch)
             self.assertEqual(fetch.call_count, 3)
             self.assertEqual(sleep.call_count, 2)
             self.assertEqual(dest.read_bytes(), DATA)
             partial = io.BytesIO(DATA[:-1])
             partial.headers = {"Content-Length": str(len(DATA))}
             fetch = Mock(side_effect=[partial, io.BytesIO(DATA)])
-            releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+            releases.download(asset, dest, fetch)
             self.assertEqual(fetch.call_count, 2)
             fetch = Mock(return_value=io.BytesIO(b"ADBd" + b"changed"))
             with self.assertRaisesRegex(ValueError, "digest"):
-                releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+                releases.download(asset, dest, fetch)
             self.assertEqual(fetch.call_count, 1)
             self.assertEqual(dest.read_bytes(), DATA)
             self.assertEqual(list(dest.parent.iterdir()), [dest])
@@ -218,21 +235,22 @@ class ThirdPartyReleases(unittest.TestCase):
             def read(self, amount):
                 return super().read(1)
 
+        asset = receipt()["sources"]["pushbot"]["assets"]["luci-app-pushbot"]
         with tempfile.TemporaryDirectory() as scratch, patch.object(releases.time, "sleep"):
             dest = Path(scratch, "test.apk")
             for n in range(4):
                 with self.subTest(bytes_received=n):
                     fetch = Mock(side_effect=[TinyChunks(DATA[:n]), TinyChunks(DATA)])
-                    releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+                    releases.download(asset, dest, fetch)
                     self.assertEqual(fetch.call_count, 2)
                     self.assertEqual(dest.read_bytes(), DATA)
             fetch = Mock(side_effect=[TinyChunks(DATA[:n]) for n in (1, 2, 3)])
             with self.assertRaises(releases.NetworkError):
-                releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+                releases.download(asset, dest, fetch)
             self.assertEqual(fetch.call_count, 3)
             fetch = Mock(return_value=TinyChunks(b"bad!" + DATA[4:]))
             with self.assertRaisesRegex(ValueError, "APK v3"):
-                releases.download(receipt(), "luci-app-pushbot", dest, fetch)
+                releases.download(asset, dest, fetch)
             self.assertEqual(fetch.call_count, 1)
             self.assertEqual(dest.read_bytes(), DATA)
             self.assertEqual(list(dest.parent.iterdir()), [dest])

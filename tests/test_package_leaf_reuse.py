@@ -46,6 +46,14 @@ class LeafReuseTest(unittest.TestCase):
         self.inputs = patch.dict(os.environ, self.f.env)
         self.inputs.start()
         self.addCleanup(self.inputs.stop)
+        # Each production save/restore has a fresh process and consumes its key.
+        cipher = checkpoint.checkpoint_cipher
+
+        def step_cipher():
+            os.environ.setdefault("PACKAGE_CHECKPOINT_KEY", self.f.env["PACKAGE_CHECKPOINT_KEY"])
+            return cipher()
+
+        self.enterContext(patch.object(checkpoint, "checkpoint_cipher", step_cipher))
         self.tree = checkpoint.Tree()
         # Use the real inventory, archive, signature and digest code; supply the
         # ADB metadata that the buildroot's Linux apk binary prints for these fixtures.
@@ -124,17 +132,9 @@ class LeafReuseTest(unittest.TestCase):
         self.assertTrue(checkpoint.try_restore(self.tree, self.f.archive, partial=False))
         self.assertIn("已完整恢复 7 个编译阶段 APK，独立重编 0 个", summary.read_text())
 
-    def test_previous_exact_checkpoint_survives_expanded_partial_inputs(self):
-        self.receipt["leaves"][self.target]["assets"] = "b" * 64
-        self.receipt["exact_inputs"] = {k: self.receipt[k] for k in ("partial_key", "leaves")}
-        self.receipt.update(partial_key="e" * 64, leaves={self.target: {"assets": "f" * 64, "packages": self.names}})
-        os.environ.update(PACKAGES_KEY=os.environ["PRIOR_PACKAGES_KEY"], PARTIAL_KEY=self.receipt["partial_key"])
-        self.write_receipt()
-        with patch.object(checkpoint, "rebuild_leaves", side_effect=AssertionError("unexpected rebuild")):
-            checkpoint.restore(self.tree, self.f.archive)
-        self.receipt["exact_inputs"]["leaves"][self.target]["assets"] = "f" * 64
-        self.write_receipt()
-        with self.assertRaisesRegex(ValueError, "receipt changed"):
+    def test_exact_checkpoint_requires_the_current_receipt(self):
+        os.environ["PACKAGES_KEY"] = os.environ["PRIOR_PACKAGES_KEY"]
+        with self.assertRaisesRegex(checkpoint.RejectedArchive, "receipt changed"):
             checkpoint.restore(self.tree, self.f.archive)
 
     def prepare_version_change(self, prior="1.0-r1"):
@@ -167,46 +167,16 @@ class LeafReuseTest(unittest.TestCase):
                 self.assertEqual(old, current[p])
         self.assertIn("new", (self.apks / "luci-i18n-demo-zh-cn-1.0-r1.apk").read_text())
 
-    def test_signed_git_versions_allow_only_the_expected_app_and_translation(self):
-        leaf = self.receipt["leaves"].pop(self.target)
-        self.app_origin = "feeds/luci/applications/luci-app-demo"
-        directory = self.root / self.app_origin
-        directory.mkdir(parents=True)
-        self.target = "package/feeds/luci/luci-app-demo"
-        link = self.root / self.target
-        link.parent.mkdir(parents=True)
-        link.symlink_to(directory)
-        self.receipt["leaves"][self.target] = leaf
-        versions = dict(zip(self.names, ["26.350.10000~abcfabc", "26.345.50001~fede123"]))
-        leaf.update(git_versions=versions)
-
-        def rename_outputs():
-            for name, version in versions.items():
-                (self.apks / f"{name}-1.0-r1.apk").rename(self.apks / f"{name}-{version}.apk")
-
-        rename_outputs()
+    def test_unexpected_git_versions_are_not_eligible_for_reuse(self):
+        leaf = self.receipt["leaves"][self.target]
+        versions = dict.fromkeys(self.names, "26.350.10000~abcfabc")
+        prior = json.loads(json.dumps(self.receipt))
+        prior["leaves"][self.target]["git_versions"] = versions
+        with self.assertRaisesRegex(checkpoint.RejectedArchive, "version policy"):
+            checkpoint.changed_leaves(prior, self.receipt)
+        leaf["git_versions"] = versions
         self.write_receipt()
-        os.environ["PACKAGES_KEY"] = os.environ["PRIOR_PACKAGES_KEY"]
-        self.f.run_step("baseline")
-        checkpoint.save(self.tree, self.f.archive, self.f.temp / ".terry-package-baseline.json")
-        os.environ["PACKAGES_KEY"] = "c" * 64
-        versions[self.names[1]] = "26.351.10000~bafcdef"
-        leaf["assets"] = "e" * 64
-        self.write_receipt()
-
-        def rebuild(args, **kwargs):
-            result = self.make(args, **kwargs)
-            if args[0] == "make" and args[-2].endswith("/compile"):
-                rename_outputs()
-            return result
-
-        with patch.object(subprocess, "run", side_effect=rebuild):
-            self.assertTrue(checkpoint.try_restore(self.tree, self.f.archive, partial=True))
-        current = checkpoint.apk_inventory(self.tree)
-        self.assertEqual({p["name"]: p["version"] for p in current.values() if p["name"] in self.names}, versions)
-        del versions[self.names[0]]
-        self.write_receipt()
-        with self.assertRaisesRegex(ValueError, "generated LuCI"):
+        with self.assertRaisesRegex(ValueError, "Unexpected independent"):
             checkpoint.source_receipt(self.tree)
 
     def test_stale_rebuilt_version_fails(self):
@@ -271,8 +241,7 @@ class LeafReuseTest(unittest.TestCase):
 
     def test_public_partial_rebuild_keeps_checkpoint_secret_out_of_build_tools(self):
         key = "d7" * 32
-        os.environ.update(GITHUB_REPOSITORY_VISIBILITY="public", PACKAGE_CHECKPOINT_KEY=key,
-                          PACKAGES_KEY=os.environ["PRIOR_PACKAGES_KEY"])
+        os.environ.update(PACKAGE_CHECKPOINT_KEY=key, PACKAGES_KEY=os.environ["PRIOR_PACKAGES_KEY"])
         self.receipt["leaves"][self.target]["assets"] = "b" * 64
         self.write_receipt()
         checkpoint.save(self.tree, self.f.archive, self.f.temp / ".terry-package-baseline.json")
@@ -292,9 +261,7 @@ class LeafReuseTest(unittest.TestCase):
         tool.unlink()
         removed.write_text("from clean compiler")
         baseline = self.f.temp / ".terry-package-baseline.json"
-        self.receipt["exact_inputs"] = {"partial_key": "f" * 64, "leaves": {}}
-        self.write_receipt()
-        material = json.dumps(["f" * 64, {}],
+        material = json.dumps([self.receipt["partial_key"], self.receipt["leaves"]],
                               sort_keys=True, separators=(",", ":"))
         new_key = hashlib.sha256(material.encode()).hexdigest()
         self.f.env.update(PACKAGES_KEY=new_key, PARTIAL_KEY=self.receipt["partial_key"],
@@ -306,7 +273,7 @@ class LeafReuseTest(unittest.TestCase):
         self.assertEqual(self.make_calls, [self.target + "/clean", self.target + "/compile"])
         refreshed = self.f.temp / "refreshed.tar.zst"
         key = "d7" * 32
-        os.environ.update(GITHUB_REPOSITORY_VISIBILITY="public", PACKAGE_CHECKPOINT_KEY=key)
+        os.environ.update(PACKAGE_CHECKPOINT_KEY=key)
         checkpoint.save(self.tree, refreshed, baseline, refresh=True)
         self.assertNotIn("PACKAGE_CHECKPOINT_KEY", os.environ)
         self.assertNotEqual(refreshed.read_bytes()[:4], b"\x28\xb5\x2f\xfd")
@@ -337,13 +304,12 @@ class LeafReuseTest(unittest.TestCase):
             checkpoint.save(self.tree, refreshed, baseline, refresh=True)
         self.assertFalse(refreshed.exists())
 
-    def test_refresh_rejects_modified_partial_inputs_even_when_legacy_key_is_unchanged(self):
-        self.receipt["exact_inputs"] = {"partial_key": "f" * 64, "leaves": {}}
-        self.write_receipt()
-        material = json.dumps(["f" * 64, {}], separators=(",", ":"))
+    def test_refresh_rejects_modified_receipt_with_unchanged_key(self):
+        material = json.dumps([self.receipt["partial_key"], self.receipt["leaves"]],
+                              sort_keys=True, separators=(",", ":"))
         self.f.env["PACKAGES_KEY"] = os.environ["PACKAGES_KEY"] = hashlib.sha256(material.encode()).hexdigest()
         self.f.run_step("baseline")
-        self.receipt["leaves"][self.target]["assets"] = "e" * 64
+        self.receipt["standalone"] = {}
         self.write_receipt()
         refreshed = self.f.temp / "refreshed.tar.zst"
         with self.assertRaisesRegex(ValueError, "receipt changed"):
@@ -397,7 +363,8 @@ class LeafReuseTest(unittest.TestCase):
             checkpoint.restore(self.tree, self.f.archive, partial=True)
 
     def test_invalid_signature_or_apk_fails_before_merge(self):
-        raw = self.real_output(["zstd", "-dc", self.f.archive])
+        with checkpoint.open_archive(self.f.archive) as stream:
+            raw = self.real_output(["zstd", "-dc"], stdin=stream)
         with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
             header = json.load(tar.extractfile(checkpoint.HEADER))
             apk = tar.getmember("bin/targets/x86/64/packages/root-retained-2.0-r5.apk")
@@ -408,8 +375,10 @@ class LeafReuseTest(unittest.TestCase):
         marker.write_bytes(b"fresh")
         for i, damaged in enumerate(changes):
             corrupt = self.f.temp / ("corrupt-" + str(i))
-            corrupt.write_bytes(self.real_output(["zstd", "-qc"], input=damaged))
-            with self.assertRaises((subprocess.CalledProcessError, ValueError)):
+            nonce = os.urandom(checkpoint.NONCE_SIZE)
+            compressed = self.real_output(["zstd", "-qc"], input=damaged)
+            corrupt.write_bytes(nonce + checkpoint.checkpoint_cipher().encrypt(nonce, compressed, checkpoint.ARCHIVE_CONTEXT))
+            with self.assertRaisesRegex(checkpoint.RejectedArchive, "signature verification|size or hash"):
                 checkpoint.restore(self.tree, corrupt, partial=True)
             self.assertEqual(marker.read_bytes(), b"fresh")
 

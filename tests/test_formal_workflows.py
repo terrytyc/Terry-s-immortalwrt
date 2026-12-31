@@ -1,4 +1,4 @@
-"""Check both manual entry points and the boundary between download and delivery."""
+"""Check the single manual entry point and the boundary between download and delivery."""
 import os
 from pathlib import Path
 import shutil
@@ -13,18 +13,42 @@ from test_resolve_checkpoint import resolver
 
 
 class FormalWorkflowTest(unittest.TestCase):
-    def test_direct_and_router_dispatch_share_one_lock(self):
+    def test_only_router_dispatch_enters_the_formal_build(self):
         direct = (ROOT / ".github/workflows/build.yml").read_text()
         router = (ROOT / ".github/workflows/build-router.yml").read_text()
-        self.assertIn("  workflow_dispatch:", direct)
+        self.assertNotIn("  workflow_dispatch:", direct)
+        self.assertIn("  workflow_dispatch:", router)
+        self.assertNotIn("  workflow_call:", router)
         self.assertIn("  workflow_call:", direct)
         self.assertIn("uses: ./.github/workflows/build.yml", router)
         self.assertNotIn("concurrency:", router)
+        cleanup = (ROOT / ".github/workflows/cleanup-storage.yml").read_text()
+        for workflow in (router, direct):
+            self.assertIn('"' + workflow.splitlines()[0].removeprefix("name: ") + '"', cleanup)
         preflight = direct.split("  check-request:", 1)[1].split("  check-fixes:", 1)[0]
         self.assertIn("run: python3 scripts/provision-pppoe.py --check", preflight)
         self.assertIn("needs: [check-request, check-fixes]", direct.split("  toolchain:", 1)[1].split("  rust:", 1)[0])
         self.assertIn("\nconcurrency:\n  group: immortalwrt-formal-build\n  cancel-in-progress: false\n",
                       direct.split("\njobs:")[0])
+
+    def test_direct_cloud_preflight_only_accepts_pinned_main_and_valid_settings(self):
+        workflow = (ROOT / ".github/workflows/check-fixes.yml").read_text()
+        step = workflow.split("      - name: Check the pinned cloud build settings")[1].split("      - name:")[0]
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.expected_sha != ''", step)
+        self.assertNotIn("uses: ./.github/workflows/build", workflow)
+        shell = textwrap.dedent(step.split("run: |\n")[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            event = Path(tmp, "event.json")
+            event.write_text('{"inputs":{}}')
+            env = dict(GITHUB_REPOSITORY_ID="1489333502", GITHUB_ACTOR_ID="62924565",
+                       GITHUB_REF="refs/heads/main", GITHUB_SHA="a" * 40, EXPECTED_SHA="a" * 40,
+                       GITHUB_EVENT_PATH=str(event), PACKAGE_CHECKPOINT_KEY="b" * 64)
+            for override in ({}, dict(GITHUB_SHA="c" * 40), dict(GITHUB_REF="refs/heads/topic"),
+                             dict(GITHUB_ACTOR_ID="0"), dict(GITHUB_REPOSITORY_ID="1"), dict(PACKAGE_CHECKPOINT_KEY="")):
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", shell], cwd=ROOT, env=env | override,
+                                        capture_output=True)
+                self.assertEqual(result.returncode == 0, not override)
+                self.assertNotIn(b"b" * 64, result.stdout + result.stderr)
 
     def test_formal_and_scheduled_preflight_refuse_invalid_package_keys(self):
         label = "      - name: Check package checkpoint encryption is configured"
@@ -113,7 +137,7 @@ class FormalWorkflowTest(unittest.TestCase):
         fixture = fixtures.PackageCheckpointTest()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        fixture.env.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REPOSITORY_VISIBILITY="public",
+        fixture.env.update(GITHUB_EVENT_NAME="workflow_dispatch",
                            PACKAGE_CHECKPOINT_KEY="ab" * 32, SAVE_MODE="save")
         original = fixture.temp / "original"
         shutil.copytree(fixture.root, original)

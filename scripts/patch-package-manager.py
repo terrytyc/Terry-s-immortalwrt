@@ -80,10 +80,6 @@ def inspect_helper(text, view):
     return text, False, url
 
 
-def patch_helper(text):
-    return inspect_helper(text, "")[0]
-
-
 def patch_acl(text):
     # Only the two upstream queries need new read permissions.
     def unique_fields(pairs):

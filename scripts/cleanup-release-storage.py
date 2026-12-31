@@ -31,11 +31,7 @@ ARTIFACT_FIELDS = ("id", "name", "digest", "workflow_run", "created_at", "expire
 RELEASE_FIELDS = ("id", "tag_name", "target_commitish", "published_at", "name", "draft",
                   "prerelease", "author", "body")
 BEIJING = timezone(timedelta(hours=8))
-FIRMWARE = re.compile(
-    r"(?:immortalwrt-x86-64-uefi-[0-9]{4}-[0-9]{2}-[0-9]{2}-(?P<number>[1-9][0-9]*)"
-    r"|terry-immortalwrt-[0-9]+\.[0-9]+\.[0-9]+-x86_64_ext4_efi-(?P<date>[0-9]{8}))"
-    r"(?:-attempt-(?P<attempt>[1-9][0-9]*))?"
-)
+FIRMWARE = re.compile(r"terry-immortalwrt-[0-9]+\.[0-9]+\.[0-9]+-x86_64_ext4_efi-(?P<date>[0-9]{8})")
 
 
 def read_with_retries(read, attempts=3):
@@ -106,7 +102,7 @@ def expired(release, now, *, rotate=False):
     origin = f"repo={REPO} run={run} attempt={attempt} sha={sha} tag={tag}"
     author = release.get("author") or {}
     if (author.get("login") != "github-actions[bot]" or author.get("id") != 41898282 or author.get("type") != "Bot"
-            or release.get("body") not in (f"terry-ci-payload-v1 {origin}", f"terry-ci-private-payload-v1 {origin}")
+            or release.get("body") != f"terry-ci-payload-v1 {origin}"
             or release.get("name") != tag or not re.fullmatch(r"[0-9a-f]{40}", sha)
             or release.get("prerelease") is not True or type(release.get("draft")) is not bool):
         return None
@@ -416,6 +412,8 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
             if not match or not match[1] or not resolver.positive(item.get("id")):
                 continue
             stage, _, number, attempt, key, partial = match.groups()
+            if not rotate and stage == "source":
+                continue
             stamp = item.get("published_at" if release else "created_at")
             saved = utc(stamp)
             if (not key or bool(partial) != (stage == "packages") or not saved
@@ -486,6 +484,9 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
         newest = max(successful, key=versions.get)
         kept = attempts[newest]
         backend = successful[newest]
+        if not rotate:
+            yield stage, newest, backend, kept[backend], ()
+            continue
         # A later failed run cannot evict a good checkpoint. Its successful stages
         # can themselves be retired once a newer verified replacement exists.
         older = set()
@@ -512,7 +513,7 @@ def checkpoint_winners(releases, artifacts, repo_id, now, *, rotate=False):
 
 
 def latest_checkpoints(releases, artifacts, repo_id, now):
-    """Read the actual save times of verified, unexpired stage winners without rotating anything."""
+    """Read verified save times for the four long-lived stages only."""
     return {stage: winner.saved
             for stage, _, backend, winner, _ in checkpoint_winners(releases, artifacts, repo_id, now)
             if unchanged_copy(backend, winner.item)}
@@ -533,34 +534,13 @@ def checkpoint_rotation(releases, artifacts, repo_id, now):
     return superseded
 
 
-def firmware_rotation(releases, artifacts, repo_id, now):
-    # A release and an Actions artifact for the same run/attempt are one version.
-    versions, copies, runs = {}, {}, {}
-    untagged, orphaned = {}, {}
+def firmware_rotation(releases, repo_id, now):
+    """Keep the latest verified Release. GitHub expires temporary firmware artifacts."""
+    verified, untagged, orphaned = {}, {}, {}
 
-    def verified(number, attempt, sha, stamp, *, include_failed=False):
-        key = (number, attempt)
-        if key not in runs:
-            runs[key] = api(f"/actions/runs/{number}/attempts/{attempt}", missing_ok=True)
-        run = runs[key]
-        if (run and (run.get("conclusion") == "success" or
-                     include_failed and run.get("conclusion") in ("failure", "cancelled"))
-                and matches_run(run, repo_id, (number, attempt, sha, now),
-                                {"created_at": stamp, "published_at": stamp})):
-            return run
-        return None
-
-    def matches_name(name, run, stamp, *, release=False):
+    def matches_name(name, run, stamp):
         m = FIRMWARE.fullmatch(name)
         if not m:
-            return False
-        if m["number"]:
-            return int(m["number"]) == run.get("run_number") and int(m["attempt"] or 1) == run["run_attempt"]
-        # New release ZIPs carry the attempt only in the verified tag.
-        if release:
-            if m["attempt"]:
-                return False
-        elif int(m["attempt"] or 1) != run["run_attempt"]:
             return False
         try:
             date = datetime.strptime(m["date"], "%Y%m%d").date()
@@ -576,82 +556,44 @@ def firmware_rotation(releases, artifacts, repo_id, now):
         if not identity:
             continue
         number, attempt, sha, _ = identity
-        run = verified(number, attempt, sha, r["published_at"], include_failed=True)
-        if not run:
+        run = api(f"/actions/runs/{number}/attempts/{attempt}", missing_ok=True)
+        if (not run or run.get("conclusion") not in ("success", "failure", "cancelled")
+                or not matches_run(run, repo_id, identity, r)):
             continue
         assets = r.get("assets", [])
         if (len(assets) != 2 or not any(a.get("name") == "manifest.json" for a in assets)
                 or not any(a.get("name", "").endswith(".zip")
-                           and matches_name(a["name"][:-4], run, r["published_at"], release=True) for a in assets)
+                           and matches_name(a["name"][:-4], run, r["published_at"]) for a in assets)
                 or not all(a.get("state") == "uploaded" and a.get("size", 0) > 0
                            and (a.get("uploader") or {}).get("id") == 41898282
                            and re.fullmatch("sha256:" + HEX, a.get("digest") or "") for a in assets)):
             continue
         ref = api("/git/ref/tags/" + r["tag_name"], missing_ok=True)
-        if ref is None and not r.get("immutable"):
-            # A previous cleanup may have removed the tag before its DELETE failed.
-            # Such a copy can be retired, but must never replace a working download.
-            if run["conclusion"] == "success":
-                untagged["release", r["id"]] = (utc(r["published_at"]), int(number), int(attempt))
-            else:
-                orphaned["release", r["id"]] = utc(r["published_at"])
+        # A prior cleanup may have removed the tag before its DELETE failed.
+        missing = ref is None and not r.get("immutable")
+        if not missing and not matches_tag(ref, r["tag_name"], sha):
             continue
-        if not matches_tag(ref, r["tag_name"], sha):
-            continue
+        rank = (utc(r["published_at"]), int(number), int(attempt))
         if run["conclusion"] != "success":
-            # The final steps can fail after publication. Never use such a copy as a winner.
-            orphaned["release", r["id"]] = utc(r["published_at"])
-            continue
-        key = (number, attempt)
-        versions[key] = utc(r["published_at"])
-        copies["release", r["id"]] = key
+            # Only a strictly newer success can supersede a failed publication.
+            orphaned[r["id"]] = rank[0]
+        elif missing:
+            untagged[r["id"]] = rank
+        else:
+            verified[r["id"]] = rank, r
 
-    for a in artifacts:
-        origin = a.get("workflow_run") or {}
-        match = FIRMWARE.fullmatch(a.get("name") or "")
-        expires = utc(a.get("expires_at"))
-        if (not match or a.get("expired") is not False or not utc(a.get("created_at"))
-                or ("expires_at" in a and (not expires or expires <= now))
-                or not re.fullmatch("sha256:" + HEX, a.get("digest") or "") or a.get("size_in_bytes", 0) <= 0
-                or type(a.get("id")) is not int or type(origin.get("id")) is not int
-                or origin.get("repository_id") != repo_id or origin.get("head_repository_id") != repo_id
-                or origin.get("head_branch") != "main"):
-            continue
-        key = (str(origin["id"]), match["attempt"] or "1")
-        run = verified(*key, origin.get("head_sha"), a["created_at"])
-        if not run or not matches_name(a["name"], run, a["created_at"]):
-            continue
-        versions.setdefault(key, utc(a["created_at"]))
-        copies["artifact", a["id"]] = key
-
-    if not versions:
+    if not verified:
         return {}
-    # A newer seven-day fallback must never displace the last durable ZIP.
-    # Prefer the Release if both backends contain the same run and attempt.
-    def rank(copy):
-        key = copies[copy]
-        return versions[key], int(key[0]), int(key[1]), copy[0] == "release", copy[1]
-
-    keep = {max(copies, key=rank)}
-    durable = max((c for c in copies if c[0] == "release"), key=rank, default=None)
-    superseded = set()
-    if durable:
-        keep.add(durable)
-        superseded.update(item for item, version in untagged.items() if version < rank(durable)[:3])
-        superseded.update(item for item, stamp in orphaned.items() if stamp < rank(durable)[0])
-    superseded.update(set(copies) - keep)
-    survivors = []
-    for backend, item_id in sorted(keep):
-        number, attempt = copies[backend, item_id]
-        print(f"Retaining firmware: {number}/{attempt} ({backend} {item_id})")
-        if superseded:
-            items = releases if backend == "release" else artifacts
-            winner = next(item for item in items if item.get("id") == item_id)
-            if not unchanged_copy(backend, winner):
-                print("Skipping firmware rotation: replacement changed or disappeared.")
-                return {}
-            survivors.append((backend, winner))
-    return dict.fromkeys(superseded, tuple(survivors))
+    latest = max(verified, key=lambda rid: (verified[rid][0], rid))
+    rank, winner = verified[latest]
+    print(f"Retaining firmware: {rank[1]}/{rank[2]} (release {latest})")
+    older = verified.keys() - {latest}
+    older.update(rid for rid, version in untagged.items() if version < rank)
+    older.update(rid for rid, stamp in orphaned.items() if stamp < rank[0])
+    if older and not unchanged_copy("release", winner):
+        print("Skipping firmware rotation: replacement changed or disappeared.")
+        return {}
+    return {("release", rid): (("release", winner),) for rid in older}
 
 
 def replacements_intact(survivors):
@@ -783,7 +725,7 @@ def main(*, dry_run=False):
     releases = list(pages("/releases"))
     artifacts = list(pages("/actions/artifacts", "artifacts"))
     now = datetime.now(timezone.utc)
-    superseded = firmware_rotation(releases, artifacts, repository["id"], now)
+    superseded = firmware_rotation(releases, repository["id"], now)
     superseded.update(checkpoint_rotation(releases, artifacts, repository["id"], now))
     # A build could have started while we were checking the producer jobs.
     if (superseded or any(expired(r, now) for r in releases)) and build_active():

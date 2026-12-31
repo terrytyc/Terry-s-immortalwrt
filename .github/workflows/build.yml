@@ -5,26 +5,10 @@ on:
     secrets:
       PACKAGE_CHECKPOINT_KEY:
         required: true
-  workflow_dispatch:
-    inputs:
-      pppoe_username:
-        description: PPPoE 账号（两项均可留空，填写后写入公开固件）
-        required: false
-        type: string
-      pppoe_password:
-        description: PPPoE 密码（两项均可留空，填写后写入公开固件）
-        required: false
-        type: string
-      expected_sha:
-        description: 云端请求专用的 main 提交（手动打包请留空，填写后只允许无拨号固件）
-        required: false
-        type: string
 
 permissions:
   contents: read
 
-# Both formal entry points execute this workflow. Lock only here so that
-# build-router never waits for a lock it holds itself.
 concurrency:
   group: immortalwrt-formal-build
   cancel-in-progress: false

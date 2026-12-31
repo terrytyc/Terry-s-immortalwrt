@@ -60,20 +60,9 @@ def patch_dashboard(text):
 
 def tune_dashboard(text):
     """Only replace the known polling loop. Leave the history scale and POSTs alone."""
-    helper = Path(__file__).with_name("oaf-dashboard.js").read_text(encoding="utf-8")
     if "function syncDashboardPolling()" in text:
-        # A reused installation can contain the first, today-only poller.
-        old = """    function pollDashboardReports(initial) {
-        fetchDashboardData();
-        fetchAllAppTypeStats();
-        if (!initial && !wanFlow && currentTrafficStatsType === 'today')
-            fetchHistoryTrafficData(currentTrafficStatsType);
-    }"""
-        if old not in text:
-            return text
-        start = helper.index("    function pollDashboardReports(")
-        end = helper.index("\n    }", start) + len("\n    }")
-        return change(text, old, helper[start:end])
+        return text
+    helper = Path(__file__).with_name("oaf-dashboard.js").read_text(encoding="utf-8")
     old = """    fetchDashboardCommon();
     fetchActiveUsers();
     fetchDashboardData();
@@ -303,24 +292,21 @@ def patch(root, install_hook=False):
     base = all(markers) and data[ctrl].count(MARK) == 3 and data[user].count(MARK) == 2
     if native or (base and data[ctrl].count(TRAFFIC) == 2 and 'id="traffic-source"' in data[dashboard]):
         data[dashboard] = fit_wan_axis(data[dashboard])
-        if not native and "function calculateYAxisInterval(max)" in data[dashboard]:
-            data[dashboard] = tune_dashboard(data[dashboard])
         if install_hook:
             prepare(files, root, {}, {} if native else data, reuse=not native)
         if data[dashboard] != original[dashboard]:
             files.write(dashboard, data[dashboard])
         files.commit()
         return
-    if (any(markers) and not base) or TRAFFIC in data[ctrl] or 'id="traffic-source"' in data[dashboard]:
+    if any(markers) or TRAFFIC in data[ctrl] or 'id="traffic-source"' in data[dashboard]:
         raise ValueError("Partially patched OAF installation")
-    if not base:
-        data[dashboard] = patch_dashboard(data[dashboard])
-        data[users] = patch_list(data[users])
-        data[ctrl] = hook(data[ctrl], "get_dashboard_common", "dashboard(resp_obj.data)")
-        data[ctrl] = hook(data[ctrl], "get_active_users", "active(resp_obj.data, limit)")
-        data[ctrl] = hook(data[ctrl], "get_daily_top_users", "names(resp_obj.data.users)")
-        data[user] = hook(data[user], "get_user_basic_info", "names({resp_obj.data})")
-        data[user] = hook(data[user], "get_all_users", "users(resp_obj.data.list)")
+    data[dashboard] = patch_dashboard(data[dashboard])
+    data[users] = patch_list(data[users])
+    data[ctrl] = hook(data[ctrl], "get_dashboard_common", "dashboard(resp_obj.data)")
+    data[ctrl] = hook(data[ctrl], "get_active_users", "active(resp_obj.data, limit)")
+    data[ctrl] = hook(data[ctrl], "get_daily_top_users", "names(resp_obj.data.users)")
+    data[user] = hook(data[user], "get_user_basic_info", "names({resp_obj.data})")
+    data[user] = hook(data[user], "get_all_users", "users(resp_obj.data.list)")
     data[dashboard] = tune_dashboard(fit_wan_axis(patch_traffic(data[dashboard])))
     data[ctrl] = hook(data[ctrl], "get_global_traffic_stats", "hourly(resp_obj.data)", TRAFFIC)
     data[ctrl] = hook(data[ctrl], "get_history_traffic_stats", "history(resp_obj.data)", TRAFFIC)

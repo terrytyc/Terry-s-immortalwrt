@@ -132,7 +132,10 @@ class Nlbwmon(unittest.TestCase):
             self.assertEqual(module.patch(result), result)
             self.assertEqual(module.prepare(result)[1]["aliases"], "unchanged")
             plan = fixes.plan("display.js", original, result)
-            self.assertEqual(fixes.undo_edits(plan, result), original)
+            for old, new in plan["edits"]:
+                self.assertEqual(original.count(old), 1)
+                original = original.replace(old, new)
+            self.assertEqual(original, result)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node.js")
     def test_names_and_optional_oui(self):
