@@ -107,13 +107,50 @@ class ProfilePreflight(unittest.TestCase):
 
     def test_adg_optional_server_name_and_https_port(self):
         for server in ("''", DOMAIN, DOMAIN.upper() + "."):
-            self.validate(p.YAML, self.files[p.YAML] + f"  server_name: {server}\n  port_https: 0\n".encode())
+            self.validate(p.YAML, self.files[p.YAML] + f"  server_name: {server}\n".encode())
         for field in (b"server_name: other.example.org", b"server_name: false", b"server_name: [bad]",
                       b"port_https: -1", b"port_https: 65536", b"port_https: true"):
             with self.subTest(field=field), self.assertRaises(p.ProfileError):
-                self.validate(p.YAML, self.files[p.YAML] + b"  " + field + b"\n")
+                yaml = self.files[p.YAML]
+                if field.startswith(b"port_https:"):
+                    yaml = yaml.replace(b"  port_https: 0\n", b"")
+                self.validate(p.YAML, yaml + b"  " + field + b"\n")
+
+    def test_adg_dns_ports_and_local_reachability(self):
+        def validate(dns, mode="dnsmasq-upstream"):
+            manager = "etc/config/aghmanager"
+            files = self.files | {
+                manager: self.files[manager].replace(b"dnsmasq-upstream", mode.encode()),
+                p.YAML: self.files[p.YAML].replace(b"dns:\n  port: 5353\n", dns.encode()),
+            }
+            p.validate(files, DOMAIN, access=fixture.ACCESS)
+
+        for value in ("0", "53", "65536", "-1", "true", "3000"):
+            with self.subTest(port=value), self.assertRaisesRegex(p.ProfileError, "DNS"):
+                validate(f"dns:\n  port: {value}\n")
+        with self.assertRaisesRegex(p.ProfileError, "DNS"):
+            validate("")
+        validate("dns:\n  port: 53\n", "none")
+        prefix = "dns:\n  port: 5353\n"
+        for field in ("bind_hosts: [192.0.2.1]", "bind_hosts: ['::1']", "allowed_clients: [192.0.2.0/24]",
+                      "disallowed_clients: [127.0.0.1]", "disallowed_clients: [127.0.0.0/8]"):
+            with self.subTest(field=field), self.assertRaisesRegex(p.ProfileError, "DNS"):
+                validate(prefix + "  " + field + "\n")
+        validate(prefix + "  bind_hosts: [127.0.0.1]\n  allowed_clients: [127.0.0.0/8]\n"
+                 "  disallowed_clients: [127.0.0.1]\n")
+        with self.assertRaisesRegex(p.ProfileError, "DNS"):
+            validate(prefix + "  bind_hosts: [127.0.0.1]\n", "redirect")
+        validate(prefix + "  bind_hosts: ['::']\n", "redirect")
+        validate(prefix + "  bind_hosts: [192.0.2.1]\n", "none")
 
     def test_lan_rebuild_never_steals_a_physical_port(self):
+        for other in (b"config device\n option name 'br-other'\n option type 'bridge'\n list ports 'eth0'\n",
+                      b"config bridge-vlan\n option device 'br-guest'\n list ports 'eth0:u*'\n"):
+            with self.subTest(other=other), self.assertRaisesRegex(p.ProfileError, "eth0"):
+                self.validate(p.NETWORK, self.files[p.NETWORK] + other)
+        self.validate(p.NETWORK, self.files[p.NETWORK] +
+                      b"config device\n option name 'br-other'\n option type 'bridge'\n list ports 'eth0.42'\n"
+                      b"config device\n option name 'eth0.42'\n option type '8021q'\n option ifname 'eth0'\n")
         for other in (b"config interface 'guest'\n option device 'eth2'\n",
                       b"config interface 'guest'\n option ifname 'eth2.10 eth12'\n",
                       b"config device\n option type 'bridge'\n option name 'br-guest'\n list ports 'eth2'\n",

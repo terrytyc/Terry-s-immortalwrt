@@ -43,7 +43,7 @@ sysupgrade -u -p -n "$image"
 | 登录和网络 | 核实 SSH 登录、两名预期管理员的权限和密码哈希一致性，仅在设备内比较。核对实际 LAN 地址、`br-lan` 端口、PPPoE 在线、校时和 DDNS 解析与 WAN 一致。 |
 | ACME 和 LuCI | 核对新证书落盘时间、域名、有效期、信任链、密钥匹配及 HTTPS 实际提供的证书。用域名和 LAN 地址验证 TLS。若返回 403，须同时确认 `X-LuCI-Login-Required` 和登录表单，不能将任意 403 当作成功。 |
 | DNS 和代理 | 核对 AdGuard Home、PassWall 的启用和运行状态，检查 DNS 集成。按还原程序的 `both_ready` 逻辑，间隔 5 秒两次确认同一全局代理实例监听同一重定向端口，本地 DNS 能解析 `downloads.immortalwrt.org` 和 `www.cloudflare.com`。允许 FakeDNS，解析成功不能证明代理出口或远端 DoH 已验证。 |
-| 规则和统计 | 确认 `/usr/share/v2ray/` 下的 `geoip.dat` 和 `geosite.dat` 非空，OAF 规则存在，`terry_oaf_rates` 正在更新统计。 |
+| 规则和统计 | 确认 PassWall 使用 `/usr/share/v2ray/`，其中 `geoip.dat` 和 `geosite.dat` 非空。`/usr/share/passwall/rules/` 下的 `chnroute`、`chnroute6`、`gfwlist` 和 `chnlist` 均应非空。检查 OAF 规则和 `terry_oaf_rates` 的统计更新。 |
 
 若用户指定其他镜像，只验收适用项目，不声称已自动还原。失败时保留现场，检查 `logread -e terry-restore` 和 `/etc/terry-restore.pending/failed`，早期校验失败可能只有日志。超过合理等待时间仍无法回连时报告最后可确认的阶段，必要时由 LAN 核实。不要自行重跑还原、重签或重启。
 

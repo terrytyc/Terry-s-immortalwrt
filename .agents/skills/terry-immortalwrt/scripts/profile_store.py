@@ -232,7 +232,40 @@ after=$(snapshot_dns)
     return restore_dns.clean_dhcp(data, manager)
 
 
-def verify_target(config, router, domain):
+# Keep this test in sync with prepare_network in terry-restore-files. Only
+# return whether a LAN port will be added, not the device's interface list.
+LAN_PROBE = r"""
+[ -d /sys/class/net/eth0 ] || exit 1
+has_lan=0
+for path in /sys/class/net/eth[1-9]*; do
+    [ -d "$path" ] || continue
+    port=${path##*/}
+    case "${port#eth}" in *[!0-9]*) continue ;; esac
+    has_lan=1
+    break
+done
+echo "$has_lan"
+"""
+
+
+def check_single_nic_bridge(network):
+    bridges = [opts for kind, _, opts in profile.config_sections(network)
+               if kind == "device" and opts.get("name") == "br-lan"]
+    check(len(bridges) == 1 and bridges[0].get("type") == "bridge", "LAN 网桥模板不兼容。")
+
+    # Match UCI get and shell word splitting. First boot discards every
+    # literal ethN from the template, even if it was present at import.
+    def value(key):
+        data = bridges[0].get(key, "")
+        return (" ".join(data) if isinstance(data, list) else data).rstrip("\n")
+
+    ports = re.findall(r"[^ \t\n]+", value("ports"))
+    check(any(not re.fullmatch(r"eth[0-9]+", port) for port in ports)
+          or value("bridge_empty") in profile.ON,
+          "目标没有可加入 br-lan 的物理网口，模板未保留其他端口且未启用 bridge_empty，未上传。")
+
+
+def verify_target(config, router, domain, *, network=None):
     # An explicit IP override changes the transport, not the profile identity.
     if router.lower().rstrip(".") != domain:
         try:
@@ -248,6 +281,7 @@ set -e
 [ "$(uci -q get network.wan.proto)" = pppoe ]
 [ "$(uci -q get 'acme.@cert[0].domains')" = '{domain}' ]
 [ "$(uci -q get 'ddns.@service[0].lookup_host')" = '{domain}' ]
+{LAN_PROBE if network is not None else ""}
 permanent=$(LC_ALL=C ethtool -P eth0 2>/dev/null) || permanent=
 case "$permanent" in
     'Permanent address: '??:??:??:??:??:??) printf '%s\\n' "${{permanent##* }}" ;;
@@ -255,6 +289,11 @@ case "$permanent" in
        cat /sys/class/net/eth0/address ;;
 esac
 """)
+    if network is not None:
+        has_lan, sep, result = result.partition(b"\n")
+        check(sep and has_lan in (b"0", b"1"), "不能确认目标 LAN 网口，未上传。")
+        if has_lan == b"0":
+            check_single_nic_bridge(network)
     check(re.fullmatch(rb"[0-9a-f][02468ace](?::[0-9a-f]{2}){5}\n", result)
           and result != b"00:00:00:00:00:00\n", "不能确认 WAN 设备标识。")
     return result

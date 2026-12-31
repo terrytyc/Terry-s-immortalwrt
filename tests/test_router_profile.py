@@ -60,7 +60,8 @@ def fixture(key):
         "etc/config/ttyd": b"config ttyd\n option command '/bin/login'\n option ssl '1'\n"
                            b" option ssl_cert '/etc/ssl/acme/fixture.example.org.fullchain.crt'\n"
                            b" option ssl_key '/etc/ssl/acme/fixture.example.org.key'\n",
-        p.YAML: b"tls:\n  enabled: true\n"
+        p.YAML: b"dns:\n  port: 5353\n"
+                b"tls:\n  enabled: true\n  port_https: 0\n"
                 b"  certificate_path: '/etc/ssl/acme/fixture.example.org.fullchain.crt'\n"
                 b"  private_key_path: /etc/ssl/acme/fixture.example.org.key\n",
         "etc/crontabs/root": b"10 3 * * 3 [ -x /usr/sbin/fstrim ] && /usr/sbin/fstrim -v / 2>&1 | "
@@ -180,6 +181,43 @@ class Profile(unittest.TestCase):
         untouched = b"config unrelated\n option enabled '1'\n"
         self.assertTrue(p.normalize(adg, self.original[adg] + untouched).endswith(untouched))
 
+    def test_passwall_geo_directory_matches_preinstalled_assets(self):
+        name = "etc/config/passwall"
+        records = p.items(self.files)
+        rules = b"config global_rules\n"
+        for extra in (b"", rules, rules + b" option v2ray_location_asset '/usr/share/v2ray/'\n"):
+            with self.subTest(extra=extra):
+                pw = records[name] + extra
+                self.assertEqual(p.expand(records | {name: pw}, DOMAIN, access=ACCESS)[name], pw)
+        # helper_dnsmasq.lua strips the last path component if the slash is absent.
+        # Fix only the delivery copy, leaving unrelated options and the source intact.
+        original = records[name] + b" option note '/usr/share/v2ray'\n"
+        legacy = original + rules + b" option v2ray_location_asset '/usr/share/v2ray'; option geo2rule '1'\n"
+        source = records | {name: legacy}
+        restored = p.expand(source, DOMAIN, access=ACCESS)[name]
+        self.assertEqual(source[name], legacy)
+        self.assertTrue(restored.startswith(original))
+        opts = p.config_sections(restored)[-1][2]
+        self.assertEqual(opts, {"v2ray_location_asset": "/usr/share/v2ray/", "geo2rule": "1"})
+        self.assertEqual(p.expand(records | {name: restored}, DOMAIN, access=ACCESS)[name], restored)
+        for setting in (b"option v2ray_location_asset ''", b"option v2ray_location_asset '/tmp/data'",
+                        b"option v2ray_location_asset '/usr/share/v2ray/../other'",
+                        b"list v2ray_location_asset '/usr/share/v2ray/'"):
+            with self.subTest(setting=setting), self.assertRaisesRegex(p.ProfileError, "PassWall Geo"):
+                p.expand(records | {name: records[name] + rules + setting + b"\n"}, DOMAIN, access=ACCESS)
+
+    def test_sync_rejects_incompatible_passwall_geo_directory_before_write(self):
+        name = "etc/config/passwall"
+        data = self.files[name] + b"config global_rules\n option v2ray_location_asset '/tmp/data'\n"
+        with patch.object(store, "snapshot", return_value=nullcontext((self.tmp, "rev", {"domain": (DOMAIN, b"mock")}))), \
+                patch.object(store, "directories", return_value={"fixture": DOMAIN}), \
+                patch.object(router_ssh, "connection", return_value=nullcontext(("master", self.identity, ACCESS))), \
+                patch.object(p, "open_for_sync", return_value=self.files.copy()), \
+                patch.object(store, "read_router", side_effect=[TEST_LAN, data]), \
+                patch.object(store, "update") as update, self.assertRaisesRegex(p.ProfileError, "PassWall Geo"):
+            store.sync(DOMAIN, "fixture", "common", name)
+        update.assert_not_called()
+
     def test_network_preflight_checks_the_configuration_used_after_reboot(self):
         network = self.files[p.NETWORK]
         address = b" option ipaddr '192.0.2.1'\n option netmask '255.255.255.0'\n"
@@ -240,6 +278,66 @@ class Profile(unittest.TestCase):
             with self.assertRaises(p.ProfileError) as exc:
                 p.validate(self.files | {p.YAML: data}, DOMAIN)
             self.assertNotIn("private-example", str(exc.exception))
+
+    def test_adg_and_luci_https_bindings(self):
+        web = "etc/config/uhttpd"
+
+        def candidate(address, listener, port=443):
+            http = f"http:\n  address: '{address}'\n" if address else ""
+            yaml = http.encode() + self.files[p.YAML].replace(b"port_https: 0", f"port_https: {port}".encode())
+            return self.files | {p.YAML: yaml, web: self.files[web].replace(b"0.0.0.0:443", listener.encode())}
+
+        # Both fields omitted still enable an ADG wildcard HTTPS bind on 443.
+        with self.assertRaisesRegex(p.ProfileError, "冲突"):
+            p.validate(self.files | {p.YAML: self.files[p.YAML].replace(b"  port_https: 0\n", b"")}, DOMAIN)
+        for address, listener in (
+                (None, "0.0.0.0:443"),
+                ("0.0.0.0:3000", "192.0.2.1:443"),
+                ("0.0.0.0:3000", "[::1]:443"),
+                ("[::]:3000", "127.0.0.1:443"),
+                ("192.0.2.1:3000", "443"),
+                ("192.0.2.1:3000", "0.0.0.0:443"),
+                ("192.0.2.1:3000", "192.0.2.1:443"),
+                ("[::ffff:192.0.2.1]:3000", "192.0.2.1:443"),
+                ("[::]:3000", "[2001:db8::1]:443"),
+                ("[2001:db8::1]:3000", "[::]:443"),
+                ("[2001:db8::1]:3000", "[2001:0db8::1]:443"),
+                ("[::1]:3000", "0.0.0.0:8443 [::1]:443"),
+                ("[::1]:3000", "0.0.0.0:8443'\n list listen_https '[::1]:443")):
+            with self.subTest(address=address, listener=listener), self.assertRaisesRegex(p.ProfileError, "冲突"):
+                p.validate(candidate(address, listener), DOMAIN)
+
+        for address, listener, port in (
+                ("0.0.0.0:3000", "443", 0),
+                ("0.0.0.0:3000", "443", 8443),
+                ("192.0.2.1:3000", "192.0.2.2:443", 443),
+                ("[2001:db8::1]:3000", "[2001:db8::2]:443", 443),
+                ("[::1]:3000", "0.0.0.0:443", 443),
+                ("127.0.0.1:3000", "[::]:443", 443)):
+            with self.subTest(address=address, listener=listener, port=port):
+                p.validate(candidate(address, listener, port), DOMAIN)
+        with self.assertRaises(p.ProfileError) as error:
+            p.validate(candidate("private-example:3000", "443"), DOMAIN)
+        self.assertNotIn("private-example", str(error.exception))
+        data = candidate("[::1]:3000", "8443")
+        data[web] += b"config uhttpd 'other'\n option listen_https '[::1]:443'\n"
+        with self.assertRaisesRegex(p.ProfileError, "冲突"):
+            p.validate(data, DOMAIN)
+        p.validate(data | {web: data[web] + b" option enabled 0\n"}, DOMAIN)
+
+    def test_http_and_https_share_the_same_tcp_ports(self):
+        web = "etc/config/uhttpd"
+        for address, https, http in (("0.0.0.0:443", 0, "80"), ("[::]:3000", 8080, "127.0.0.1:8080"),
+                                     ("127.0.0.1:3000", 0, "3000"), ("127.0.0.1:8080", 8080, "80")):
+            yaml = f"http:\n  address: '{address}'\n".encode() + self.files[p.YAML].replace(
+                b"port_https: 0", f"port_https: {https}".encode())
+            listeners = self.files[web].replace(
+                b"list listen_https", f"list listen_http '{http}'\n list listen_https".encode())
+            with self.subTest(address=address, https=https, http=http), self.assertRaisesRegex(p.ProfileError, "冲突"):
+                p.validate(self.files | {p.YAML: yaml, web: listeners}, DOMAIN)
+        yaml = b"http:\n  address: '127.0.0.1:3000'\n" + self.files[p.YAML]
+        listeners = self.files[web] + b"config uhttpd 'other'\n list listen_http '192.0.2.1:3000'\n"
+        p.validate(self.files | {p.YAML: yaml, web: listeners}, DOMAIN)
 
     def test_only_supported_acme_key_types(self):
         path = "etc/config/acme"

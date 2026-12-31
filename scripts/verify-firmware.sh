@@ -72,6 +72,7 @@ sudo e2fsck -fn "$loop"
 # An older overlay could ship a core outside the APK database. debugfs also
 # exits successfully for missing files, so check the actual lookup result.
 for file in /usr/bin/AdGuardHome /usr/libexec/agh-manager/AdGuardHome /etc/luci-app-adguardhome-core/active \
+    /usr/share/passwall/rules/chnroute.nft /usr/share/passwall/rules/chnroute6.nft \
     /etc/terry-restore.bin /etc/terry-restore.pending /etc/uci-defaults/98-terry-restore \
     /etc/init.d/terry_restore /etc/rc.d/S99terry_restore /usr/libexec/terry-restore-early \
     /usr/libexec/terry-restore-files /usr/libexec/terry-restore-worker; do
@@ -105,6 +106,10 @@ python3 "$project/scripts/core_releases.py" verify "${SOURCE_DIR:?}" "$work"
 for name in geoip.dat geosite.dat; do
     test -s "$geodata/$name"
     sudo debugfs -R "cat /usr/share/v2ray/$name" "$loop" | cmp - "$geodata/$name"
+done
+for name in chnroute chnroute6 gfwlist chnlist; do
+    test -s "$geodata/rules/$name"
+    sudo debugfs -R "cat /usr/share/passwall/rules/$name" "$loop" | cmp - "$geodata/rules/$name"
 done
 sudo debugfs -R "cat /usr/share/terry-passwall/packages.adb" "$loop" | cmp - "$SOURCE_DIR/.terry-passwall-luci.adb"
 sudo debugfs -R "cat /usr/share/terry-passwall/online.list" "$loop" | cmp - "$SOURCE_DIR/files/etc/apk/repositories.d/passwall.list"

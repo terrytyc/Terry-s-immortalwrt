@@ -22,7 +22,10 @@
 
 公开通用镜像不含还原程序或私人配置。已登记设备可在上传前由本地工具另行生成专用副本。**请备份原配置，只在对应设备刷入专用副本，并取消「保留配置」。**
 
-1. **上传前**，工具按唯一短名或完整域名匹配私库中的完整域名目录，核对设备身份、WAN 永久 MAC、UCI 语法、DDNS、HTTPS、DNS 和 PassWall 全局节点。首个 DDNS 服务须明确启用。首启会把 `eth1` 及后续网口加入 `br-lan`，若模板已将这些物理网口分给其他接口或网桥，交付会停止。显式 VLAN 的下层接口可以与网桥共用。仅当内核确认当前 MAC 为永久地址时，才允许用它代替网卡查询结果。专用副本单独计算 SHA-256，默认上传后停止。
+1. **上传前**，工具按唯一短名或完整域名匹配私库中的完整域名目录，核对设备身份、WAN 永久 MAC、UCI 语法、DDNS、HTTPS、DNS 和 PassWall 全局节点。专用副本单独计算 SHA-256，默认上传后停止。
+   - 首个 DDNS 服务须明确启用。AdGuard Home 与 uHTTPd 的 HTTP、HTTPS 监听不得冲突。AdGuard Home 省略 `port_https` 时使用 443，设为 0 可关闭该监听。接管 DNS 时应避开 53 端口。作为 dnsmasq 上游时须允许本机通过 `127.0.0.1` 访问，重定向模式须监听通配地址。
+   - PassWall 使用默认 Geo 目录 `/usr/share/v2ray/`。为兼容 DNS 分流脚本，交付副本会自动补齐该路径末尾的斜杠。
+   - 其他网桥不能占用 WAN 网口 `eth0`。首启会把 `eth1` 及后续网口加入 `br-lan`，若模板已将这些网口分给其他接口或网桥，交付会停止。显式 VLAN 的下层接口可以与网桥共用。单网口设备重建网桥后若无保留端口，模板须明确启用 `bridge_empty`。仅当内核确认当前 MAC 为永久地址时，才允许用它代替网卡查询结果。
 2. **首次启动**，系统核对全新安装标记、数据摘要和网卡身份，再恢复管理员登录、拨号和本地配置。还原版的两个管理员账户均拥有 root 权限，沿用原设备的管理密码。SSH 登录策略、端口和公钥取自还原配置，重启后按该配置连接。
 3. **网络就绪后**，系统确认 WAN 在线、DNS 可用且校时完成，重新申请 ACME 证书。首次申请和最多两次重试共用 40 分钟，含重试前的等待。只有本轮留下的申请文件可以继续使用，遇到旧签发目录、残留证书或异常链接时停止。
 4. **证书验证通过后**，系统写入 Web 服务配置，依次启用 AdGuard Home 和 PassWall。两阶段各有 60 秒和 90 秒，包含启用、启动和检查时间。后者须间隔 5 秒两次确认同一代理进程监听同一 TCP 重定向端口、AdGuard Home 集成正常，且 DNS 返回与查询名或 CNAME 链匹配的地址。支持 FakeDNS、Xray、sing-box 和 Shadowsocks-Rust 直接监听。此检查不能证明代理出口或远端 DoH 可用。
@@ -33,7 +36,7 @@
 ## 软件更新
 
 - **PassWall** 预装主包和简体中文包，两者都使用 `@passwall` 来源标签。主包和中文包都有更新时，在 LuCI 升级主包并保留默认勾选的翻译包即可。`apk upgrade --available` 可能造成降级。
-- **Geo 数据** 取自 Loyalsoldier 的 [GeoIP](https://github.com/Loyalsoldier/geoip/releases/latest) 和 [GeoSite](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest)。每次正式组装都会重新获取并校验，文件位于 `/usr/share/v2ray/`。
+- **Geo 数据** 取自 Loyalsoldier 的 [GeoIP](https://github.com/Loyalsoldier/geoip/releases/latest) 和 [GeoSite](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest)。每次正式组装都会重新获取并校验，文件位于 `/usr/share/v2ray/`。组装时用同一份数据重建 PassWall 的中国 IPv4、IPv6、GFW 和中国域名列表，再从最终镜像逐一读回比对。个人规则目录 `/etc/passwall/rules/` 保持不变。
 - **AdGuard Home** 在通用固件首启时离线安装核心，默认停用。首次启用前，在「服务 → AdGuard Home → 核心管理」确认核心、修改初始密码并设置 DNS 集成方式。管理器和中文包可从 LuCI 升级，核心单独更新。
 - **OpenAppFilter** 的应用、内核模块和翻译包随固件更新。首页的总流量来自 WAN，分设备统计来自 LAN 网桥，两个口径不能直接相加。突然断电可能丢失最近 15 分钟的统计。
 - **LuCI** 的「系统 → 软件包」根据 APK 模拟升级结果展示可更新项。APK 安装后会自动检查已知的页面兼容问题，无法识别的新版本会保留上游文件并记录原因。

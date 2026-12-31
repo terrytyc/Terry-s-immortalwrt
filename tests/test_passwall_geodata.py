@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
     import passwall_geodata as geo
+    import passwall_rules as rules
 
 
 class PassWallGeo(unittest.TestCase):
@@ -104,33 +105,112 @@ class PassWallGeo(unittest.TestCase):
             geo.prepare(self.out)
         self.assertEqual(list(self.base.iterdir()), [])
 
-    def test_assembly_refreshes_both_files_and_readback_rejects_stale_or_missing_data(self):
+    def installed_passwall(self, image):
+        store = image / "usr/share/passwall/rules"
+        store.mkdir(parents=True)
+        (store.parent / "rule_update.lua").write_text(
+            'local excluded_domain = {"example.org", "other.cn"}\n')
+        for name in (*rules.RULES, "chnroute.nft", "chnroute6.nft"):
+            (store / name).write_bytes(b"stale")
+        custom = image / "etc/passwall/rules"
+        custom.mkdir(parents=True)
+        (custom / "chnlist").write_bytes(b"personal")
+        binary = image / "usr/bin/geoview"
+        binary.parent.mkdir(parents=True)
+        binary.write_text(r"""#!/bin/sh
+set -eu
+image_root=${0%/usr/bin/geoview}
+[ "$1 $3 $5 $7" = "-input -type -list -lowmem=true" ]
+[ "$2" = "$image_root/usr/share/v2ray/$4.dat" ]
+[ "$(wc -c < "$2")" -gt 1 ]
+case "$4/$6/${8-}" in
+    geoip/cn/-ipv6=false) printf '%s\n' 192.0.2.0/24 0.0.0.0/0 192.0.2.0/24 2001:db8::/32 ;;
+    geoip/cn/-ipv4=false) printf '%s\n' 2001:db8::/32 ::/0 :: 192.0.2.0/24 ;;
+    geosite/gfw/) printf '%s\n' full:z.net test.EXAMPLE.org example.org other.cn notexample.org \
+        192.0.2.1 '#skip.org' '@ad.net' '[skip.net]' 'regexp:^foo.net' z.net ;;
+    geosite/cn/) printf '%s\n' full:example.org a.cn a.cn 1.1.1.1 plain ;;
+    *) exit 1 ;;
+esac
+""")
+        binary.chmod(0o755)
+        return store
+
+    def test_rule_failures_do_not_publish_partial_lists(self):
+        geo.prepare(self.out)
+        image = self.base / "root"
+        store = self.installed_passwall(image)
+        self.enterContext(patch("builtins.print"))
+        for last in ([], ["#nothing.example", "127.0.0.1"], subprocess.CalledProcessError(1, "geoview")):
+            with self.subTest(last=last), patch.object(rules, "extract", side_effect=[
+                    ["192.0.2.0/24"], ["2001:db8::/32"], ["example.invalid"], last]), \
+                    self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                rules.install(image, self.out)
+            self.assertFalse((self.out / "rules").exists())
+            self.assertTrue(all(p.read_bytes() == b"stale" for p in store.iterdir()))
+        for content in ("", "local excluded_domain = {variable}", 'local excluded_domain = {"example.org",fn()}'):
+            with self.subTest(source=content), self.assertRaises(ValueError):
+                rules.exclusions(content)
+        real = store.rename(store.parent / "elsewhere")
+        store.symlink_to(real, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "redirected"):
+            rules.install(image, self.out)
+
+    def test_musl_target_uses_its_own_loader_when_unavailable_on_runner(self):
+        root = self.base / "root"
+        self.installed_passwall(root)
+        geo.prepare(root / "usr/share/v2ray")
+        with patch.object(subprocess, "check_output", side_effect=[FileNotFoundError(), b"example.org\n"]) as run:
+            self.assertEqual(rules.extract(root, *rules.RULES["chnlist"]), ["example.org"])
+        self.assertEqual(run.call_args.args[0][:4],
+                         [root / "lib/ld-musl-x86_64.so.1", "--library-path",
+                          f"{root}/lib:{root}/usr/lib", root / "usr/bin/geoview"])
+        self.assertEqual(run.call_args.kwargs["env"], {"LC_ALL": "C"})
+
+    def test_assembly_refreshes_data_and_rules_and_checks_delivered_bytes(self):
         action = (ROOT / ".github/actions/assemble-firmware/action.yml").read_text()
-        steps = ["scripts/passwall_geodata.py", " package/install ", "geo_dir=", " target/install ",
+        steps = ["scripts/passwall_geodata.py", " package/install ", "geo_dir=",
+                 "scripts/passwall_rules.py", " target/install ",
                  "scripts/verify-firmware.sh", "scripts/collect-firmware.sh"]
         offsets = [action.index(s) for s in steps]
         self.assertEqual(offsets, sorted(offsets))
         geo.prepare(self.out)
         image = self.base / "build_dir/target-test/root-x86"
+        store = self.installed_passwall(image)
         dest = image / "usr/share/v2ray"
         dest.mkdir(parents=True)
         (dest / "geoip.dat").write_bytes(b"stale")
         env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=str(self.base), SOURCE_DIR=str(self.base),
                    image=str(image), geodata=str(self.out), loop="test")
         install = action[action.index("roots=("):action.index("python3 scripts/component-report.py --snapshot")]
-        subprocess.run(["bash", "-euc", install], env=env, check=True)
+        subprocess.run(["bash", "-euc", install], env=env, check=True, cwd=ROOT)
+        expected = {"chnroute": "192.0.2.0/24\n", "chnroute6": "2001:db8::/32\n",
+                    "gfwlist": "notexample.org\nz.net\n", "chnlist": "a.cn\nexample.org\n"}
+        for name, content in expected.items():
+            self.assertEqual((store / name).read_text(), content)
+            self.assertEqual((store / name).stat().st_mode & 0o777, 0o644)
+        self.assertFalse(list(store.glob("*.nft")))
+        self.assertEqual((image / "etc/passwall/rules/chnlist").read_bytes(), b"personal")
         for name in ("geoip.dat", "geosite.dat"):
             self.assertEqual((dest / name).read_bytes(), (self.out / name).read_bytes())
             self.assertEqual((dest / name).stat().st_mode & 0o777, 0o644)
         verify = (ROOT / "scripts/verify-firmware.sh").read_text()
         # Like debugfs, the stub exits successfully even for a missing file.
         probe = 'sudo() { cat "$image${3#cat }" || :; }\n' + verify[verify.index("for name in geoip.dat"):]
-        probe = probe.split("\ndone\n", 1)[0] + "\ndone\n"
+        probe = probe.split('sudo debugfs -R "cat /usr/share/terry-passwall/', 1)[0]
 
         def accepted():
             result = subprocess.run(["bash", "-euo", "pipefail", "-c", probe], env=env, capture_output=True)
             return result.returncode == 0
 
+        self.assertTrue(accepted())
+        for name, content in expected.items():
+            with self.subTest(rule=name):
+                path = store / name
+                path.write_bytes(b"stale")
+                self.assertFalse(accepted())
+                path.unlink()
+                self.assertFalse(accepted())
+                path.write_text(content)
         self.assertTrue(accepted())
         (dest / "geoip.dat").write_bytes(b"stale")
         self.assertFalse(accepted())
@@ -199,9 +279,9 @@ timeout() {
 }
 ''' + function.replace("/usr/share/v2ray", '"$assets"').replace("/tmp/terry-geo.", '"$testdir"/terry-geo.') + "\npasswall_geodata\n"
 
-        def check(ports, configured=None, status=0, fault=""):
+        def check(ports, configured=None, status=0, fault="", slash="/"):
             env = dict(PATH=os.environ["PATH"], ports=str(ports), assets=str(self.out),
-                       configured=str(configured or self.out) + "/", status=str(status), fault=fault,
+                       configured=str(configured or self.out) + slash, status=str(status), fault=fault,
                        testdir=str(self.base), LUA_PATH=str(self.base / "?.lua"))
             result = subprocess.run([os.environ.get("BUSYBOX", "busybox"), "ash", "-c", script],
                                     env=env, capture_output=True)
@@ -219,6 +299,7 @@ timeout() {
                 self.assertNotEqual(check(2, fault=fault).returncode, 0)
         self.assertNotEqual(check(2, status=1).returncode, 0)
         self.assertNotEqual(check(2, configured=self.base).returncode, 0)
+        self.assertNotEqual(check(2, slash="").returncode, 0)
         self.assertEqual(check(1, status=1).returncode, 0)
         (self.out / "geoip.dat").write_bytes(b"")
         self.assertNotEqual(check(4).returncode, 0)

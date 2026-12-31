@@ -118,7 +118,8 @@ class FirmwareUploadTest(unittest.TestCase):
         host = "edge.example.invalid"
         rev = "1234567890abcdef" + "b" * 24
         records = {"domain": (directory, b"synthetic-ciphertext")}
-        files = {"domain": (host + "\n").encode(), "etc/config/ddns": b"private-setting"}
+        files = {"domain": (host + "\n").encode(), "etc/config/ddns": b"private-setting",
+                 upload.router_profile.NETWORK: b"private-network"}
         fields = {"username": "mock-subscriber", "password": "mock-sensitive"}
         device = b"02:00:00:00:00:01\n"
         payload = b"synthetic-private-archive"
@@ -174,7 +175,7 @@ class FirmwareUploadTest(unittest.TestCase):
         self.assertFalse(connected)
         visible = output.getvalue() + errors.getvalue() + str(ops.send.call_args_list) + str(self.api.mock_calls)
         for value in (*fields.values(), ACCESS.admin_name, "private-identity", "private-setting", "synthetic-ciphertext",
-                      device.decode().strip(), payload.decode(), "private-stderr"):
+                      device.decode().strip(), payload.decode(), "private-stderr", "private-network"):
             self.assertNotIn(value, visible)
 
     def test_profile_upload_pins_revision_target_and_session(self):
@@ -190,7 +191,7 @@ class FirmwareUploadTest(unittest.TestCase):
                                                     profile_revision="1234567890abcdef" + "b" * 24)
                 ops.unseal.assert_called_once_with(host, {"domain": (host, b"synthetic-ciphertext")},
                                                    "private-identity", access=ACCESS)
-                ops.verify.assert_called_once_with("master-only", target, host)
+                ops.verify.assert_called_once_with("master-only", target, host, network=b"private-network")
                 ops.wan.assert_called_once_with("master-only")
                 ops.delivery.assert_called_once_with(ops.unseal.return_value, "master-only", ops.verify.return_value, ACCESS)
                 self.assertIn("edge @ 1234567890ab", output.getvalue())
@@ -233,7 +234,7 @@ class FirmwareUploadTest(unittest.TestCase):
                     self.settings.return_value.target = hashlib.sha256(pinned.encode()).hexdigest()
                     upload.deliver(self.api, 17, 2, self.sha, host, restore_profile=explicit)
                     ops.snapshot.assert_called_once_with("edge")
-                    ops.verify.assert_called_once_with("master-only", host, host)
+                    ops.verify.assert_called_once_with("master-only", host, host, network=b"private-network")
                     ops.delivery.assert_called_once()
                     ops.send.assert_called_once()
 

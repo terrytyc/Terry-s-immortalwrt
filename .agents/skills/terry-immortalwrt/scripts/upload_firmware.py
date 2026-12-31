@@ -226,7 +226,8 @@ def deliver(api, run, attempt, sha, router, *, as_published=False, restore_profi
             config, identity, access = stack.enter_context(
                 router_ssh.connection(host, router_arch="x86_64", with_identity=True, profile_revision=rev))
             files = router_profile.unseal(directory, records, identity, access=access)
-            mac = profile_store.verify_target(config, host, files["domain"].decode().strip())
+            mac = profile_store.verify_target(config, host, files["domain"].decode().strip(),
+                                              network=files[router_profile.NETWORK])
             print(f"已核对自动还原配置 {label} @ {rev[:12]}", flush=True)
             return config, files, mac, rev, access
 

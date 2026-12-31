@@ -63,6 +63,7 @@ runs:
         [[ ! -L "$geo_dir" && "$(realpath -m "$geo_dir")" == "$(realpath "${roots[0]}")/usr/share/v2ray" ]]
         install -d -m 0755 "$geo_dir"
         install -m 0644 -t "$geo_dir" "$RUNNER_TEMP/passwall-geo"/{geoip,geosite}.dat
+        python3 scripts/passwall_rules.py "${roots[0]}" "$RUNNER_TEMP/passwall-geo"
         python3 scripts/component-report.py --snapshot "${roots[0]}"
         python3 scripts/passwall_pair.py "$SOURCE_DIR" --recovery "${roots[0]}"
         python3 scripts/patch-oaf.py --install-hook "${roots[0]}"

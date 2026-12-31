@@ -17,7 +17,7 @@ eq() { [ "$(uci -q get "$1")" = "$2" ]; }
 passwall_geodata() {
     local dir
     dir=$(uci -q get 'passwall.@global_rules[0].v2ray_location_asset') || return 1
-    [ "${dir%/}" = /usr/share/v2ray ] && [ -s "$dir/geoip.dat" ] && [ -s "$dir/geosite.dat" ] || return 1
+    [ "$dir" = /usr/share/v2ray/ ] && [ -s "${dir}geoip.dat" ] && [ -s "${dir}geosite.dat" ] || return 1
     [ "$ports" = 2 ] || return 0
     # Exercise the installed generator inside this disposable guest. Use
     # only synthetic settings and Xray's config test, never start a proxy.
@@ -798,6 +798,9 @@ if [ "$ports" = 2 ]; then
     check passwall-recovery-list cmp -s /usr/share/terry-passwall/online.list /etc/apk/repositories.d/passwall.list
 fi
 check passwall-geodata passwall_geodata
+for name in chnroute chnroute6 gfwlist chnlist; do
+    check "passwall-$name" test -s "/usr/share/passwall/rules/$name"
+done
 check adguardhome-manager adguardhome_manager
 check project-version-locks project_pins
 check luci-apk-repairs luci_repairs

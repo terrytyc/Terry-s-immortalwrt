@@ -268,11 +268,15 @@ def validate_services(files):
     sections = config_sections(files["etc/config/passwall"])
     global_settings = [opts for kind, _, opts in sections if kind == "global"]
     check(len(global_settings) == 1, "PassWall 全局配置缺失或重复。")
+    check(all(opts.get("v2ray_location_asset") in (None, "/usr/share/v2ray", "/usr/share/v2ray/")
+              for kind, _, opts in sections if kind == "global_rules"),
+          "PassWall Geo 目录与固件预置的 /usr/share/v2ray/ 不符。")
     selected = global_settings[0].get("node")
     nodes = [opts for kind, name, opts in sections if kind == "nodes" and name == selected]
     check(isinstance(selected, str) and re.fullmatch(r"[A-Za-z0-9_]+", selected) and len(nodes) == 1
           and str(nodes[0].get("type", "")).lower() in ("xray", "sing-box", "ss-rust"),
           "PassWall 全局节点缺失或不受首启检查支持。")
+    return luci[0]["redirect"]
 
 
 def lan_addresses(options):
@@ -341,6 +345,11 @@ def network_template(data):
             if isinstance(bindings, str):
                 bindings = [bindings]
             for binding in bindings:
+                # br-lan is rebuilt, but other bridges keep every port. Do
+                # not let them enslave the WAN or mistake eth0.42 for eth0.
+                if key == "ports" or (kind == "device" and options.get("type") == "bridge"):
+                    check(not any(re.fullmatch(r"eth0(?::[tu*]+)?", port) for port in binding.split()),
+                          "其他网桥占用了 PPPoE 所需的 WAN 网口 eth0。")
                 check(not any(re.fullmatch(r"eth[1-9][0-9]*(?::[tu*]+)?", port) for port in binding.split()),
                       "其他接口或网桥占用了首启将加入 br-lan 的物理网口。")
     return template
@@ -399,7 +408,7 @@ def normalize(path, data):
     return data
 
 
-def adg_tls(data):
+def adg_config(data):
     # Import lazily so plain transfers and SSH checks do not depend on YAML.
     try:
         import yaml
@@ -431,47 +440,113 @@ def adg_tls(data):
         # The parser diagnostic may include a line from the private template.
         raise ProfileError("无法解析 ADG 配置。") from None
     check(isinstance(config, dict) and isinstance(config.get("tls"), dict), "ADG 缺少 TLS 配置段。")
-    return config["tls"]
+    return config
 
 
-def https_listener(value):
-    # uHTTPd supports a bare port, an IPv4 address:port, or [IPv6]:port.
+def web_listener(value, *, adg=False):
+    # Both accept IPv4:port and [IPv6]:port. Only uHTTPd accepts a bare port.
+    error = "ADG 的 HTTP 监听地址或端口无效。" if adg else "uHTTPd 的监听地址或端口无效。"
+    check(isinstance(value, str), error)
     host, sep, port = value.rpartition(":")
-    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
-        return False
-    if not sep:
-        return True
+    check(re.fullmatch(r"[0-9]{1,5}", port) and (0 if adg else 1) <= int(port) <= 65535, error)
+    if not sep and not adg:
+        return None, int(port)
     try:
         if host.startswith("[") and host.endswith("]"):
-            ipaddress.IPv6Address(host[1:-1])
+            ip = ipaddress.IPv6Address(host[1:-1])
+            ip = ip.ipv4_mapped or ip
         else:
-            ipaddress.IPv4Address(host)
+            ip = ipaddress.IPv4Address(host)
     except ValueError:
-        return False
-    return True
+        raise ProfileError(error) from None
+    return ip, int(port)
 
 
-def check_tls(files, domain):
+def web_binds_overlap(adg, web):
+    # Go ListenAndServeTLS uses dual-stack wildcard TCP (even for 0.0.0.0).
+    # uHTTPd sets IPV6_V6ONLY and binds both families only for a bare port.
+    if web is None or adg.is_unspecified:
+        return True
+    return adg == web or (web.is_unspecified and adg.version == web.version)
+
+
+def check_adg_dns(dns, mode, http_port):
+    # Match the manager's activation checks and its install_check probe.
+    port = dns.get("port") if isinstance(dns, dict) else None
+    check(type(port) is int and 1 <= port <= 65535, "ADG 缺少有效的 DNS 端口。")
+    check(port != http_port and (port != 53 or mode == "none"), "ADG 的 DNS 端口与 HTTP 或 DNS 接管模式冲突。")
+    if mode == "none":
+        return
+    hosts = dns.get("bind_hosts", ["0.0.0.0"])
+    check(isinstance(hosts, list) and all(isinstance(h, str) for h in hosts), "ADG 的 DNS 监听地址无效。")
+    try:
+        # With an explicit empty list the core falls back to localhost.
+        addresses = [ipaddress.ip_address(h) for h in hosts or ["127.0.0.1"]]
+    except ValueError:
+        raise ProfileError("ADG 的 DNS 监听地址无效。") from None
+    wildcard = any(addr.is_unspecified for addr in addresses)
+    if mode == "redirect":
+        check(wildcard, "ADG 的 DNS 重定向模式需要通配监听地址。")
+        return
+
+    local = ipaddress.IPv4Address("127.0.0.1")
+    check(wildcard or local in addresses, "dnsmasq 无法通过 127.0.0.1 访问 ADG 的 DNS 端口。")
+    # A nonempty allow list takes priority. Defer non-IP client identifiers
+    # to the core instead of treating them as proof of a blocked resolver.
+    allowed = dns.get("allowed_clients") or []
+    clients = allowed or dns.get("disallowed_clients") or []
+    check(isinstance(clients, list), "ADG 的 DNS 客户端列表无效。")
+    for client in clients:
+        try:
+            subnet = ipaddress.ip_network(client, strict=False)
+        except ValueError:
+            if allowed:
+                return
+            continue
+        if local in subnet:
+            check(allowed, "ADG 的 DNS 客户端黑名单阻止了 dnsmasq。")
+            return
+    check(not allowed, "ADG 的 DNS 客户端白名单未允许 dnsmasq。")
+
+
+def check_tls(files, domain, mode):
     base = "/etc/ssl/acme/" + domain
     cert, key = base + ".fullchain.crt", base + ".key"
-    tls = adg_tls(files[YAML])
+    config = adg_config(files[YAML])
+    tls = config["tls"]
     check(tls.get("enabled") is True and tls.get("certificate_path") == cert
           and tls.get("private_key_path") == key, "ADG 的 TLS 配置与证书不匹配。")
     server = tls.get("server_name")
     check(server in (None, "") or (isinstance(server, str) and server.lower().removesuffix(".") == domain),
           "ADG 的 TLS 服务域名与证书不匹配。")
-    # Zero disables ADG's HTTPS listener while other TLS protocols remain usable.
-    port = tls.get("port_https", 0)
+    # AdGuard Home initializes port_https before unmarshalling the YAML.
+    # Only an explicit zero disables HTTPS without disabling other TLS services.
+    port = tls.get("port_https", 443)
     check(type(port) is int and 0 <= port <= 65535, "ADG 的 HTTPS 端口无效。")
+    http = config.get("http", {})
+    check(isinstance(http, dict), "ADG 的 HTTP 配置无效。")
+    adg, http_port = web_listener(http.get("address", "0.0.0.0:3000"), adg=True)
+    check(not port or port != http_port, "ADG 的 HTTP 和 HTTPS 端口冲突。")
+    check_adg_dns(config.get("dns"), mode, http_port)
 
-    main = next((opts for kind, name, opts in config_sections(files["etc/config/uhttpd"])
-                 if (kind, name) == ("uhttpd", "main")), {})
-    listeners = main.get("listen_https", [])
-    if isinstance(listeners, str):
-        listeners = [listeners]
-    check(listeners and all(map(https_listener, listeners)), "uHTTPd 的 HTTPS 监听地址或端口无效。")
-    check(main.get("enabled", "1") in ON
-          and main.get("cert") == cert and main.get("key") == key, "uHTTPd 的 HTTPS 配置与证书不匹配。")
+    instances = [(name, opts) for kind, name, opts in config_sections(files["etc/config/uhttpd"])
+                 if kind == "uhttpd" and opts.get("enabled", "1") in ON]
+    main = next((opts for name, opts in instances if name == "main"), {})
+    check(main.get("cert") == cert and main.get("key") == key, "uHTTPd 的 HTTPS 配置与证书不匹配。")
+    check(main.get("listen_https"), "uHTTPd 缺少 HTTPS 监听。")
+    # Both protocols bind TCP. Check every enabled instance, including
+    # additional HTTP-only sites and lists with several addresses per entry.
+    for _, opts in instances:
+        for protocol in ("listen_http", "listen_https"):
+            listeners = opts.get(protocol) or []
+            if isinstance(listeners, str):
+                listeners = [listeners]
+            for value in listeners:
+                check(value.strip(), "uHTTPd 的监听地址或端口无效。")
+                for listener in value.split():
+                    web, number = web_listener(listener)
+                    if number in (http_port, port):
+                        check(not web_binds_overlap(adg, web), "ADG 与 uHTTPd 的监听地址和端口冲突。")
     # The uHTTPd service uses config_list_foreach for ucode_prefix.
     prefix = "/cgi-bin/luci"
     mappings = main.get("ucode_prefix", [])
@@ -539,9 +614,9 @@ def validate(files, domain, *, access=None):
     # ddns-scripts defaults an absent enabled option to numeric zero.
     check(first.get("lookup_host") == domain and first.get("enabled") == "1"
           and first.get("disabled", "0") in OFF, "首个 DDNS 服务未启用或与目标设备不匹配。")
-    check_tls(files, domain)
+    mode = validate_services(files)
+    check_tls(files, domain, mode)
     check_dropbear(files["etc/config/dropbear"], access)
-    validate_services(files)
     # Include USTAR headers, padding and all delivery records in the limit.
     archive(files | {"admin": bytes(128), "admin_name": bytes(32), "device": bytes(18)})
 
@@ -615,6 +690,16 @@ def _unpack(records, profile):
 
 def expand(records, profile, *, access=None):
     files = _unpack(records, profile)
+    # PassWall's DNS helper takes everything before the last slash.
+    # Canonicalize legacy templates in memory, never rewrite the private source.
+    output, rules = [], False
+    for line, words in uci_lines(files["etc/config/passwall"]):
+        if words and words[0] == "config":
+            rules = words[1] == "global_rules"
+        elif rules and words == ["option", "v2ray_location_asset", "/usr/share/v2ray"]:
+            line = "\toption v2ray_location_asset '/usr/share/v2ray/'\n"
+        output.append(line)
+    files["etc/config/passwall"] = "".join(output).encode()
     validate(files, profile, access=access)
     return files
 
