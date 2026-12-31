@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from test_third_party_releases import receipt as release_lock
+from test_third_party_releases import manager_recipe, receipt as release_lock
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -195,6 +195,112 @@ class Transfers(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "digest mismatch"):
                     stable.main([directory])
             self.assertEqual(list(root.glob(".terry-apks-*")), [])
+
+
+class PublishedManager(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.summary = self.root / "summary"
+        self.enterContext(patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.summary)))
+        self.target = self.root / "staging_dir/target-x86_64"
+        self.pkginfo = self.target / "pkginfo"
+        self.pkginfo.mkdir(parents=True)
+        self.dest = self.root / "bin/targets/x86/64/packages"
+        self.dest.mkdir(parents=True)
+        for name in ("base-files", "libc", "kernel"):
+            (self.target / (name + ".version")).write_text("1")
+        self.main, self.zh = stable.github.packages("adguardhome")
+        self.names = {self.main, self.zh}
+        recipe = stable.core_releases.MANAGER_TARGET
+        (self.root / recipe).mkdir(parents=True)
+        (self.root / recipe / "Makefile").write_text(manager_recipe("4.0.2"))
+        config = 'CONFIG_VERSION_NUMBER="25.12.3"\nCONFIG_TARGET_x86_64=y\n' + "".join(f"CONFIG_PACKAGE_{n}=y\n" for n in self.names)
+        (self.root / ".config").write_text(config)
+        (self.root / stable.github.RECEIPT).write_text(json.dumps(release_lock()))
+        self.inputs = self.root / ".terry-package-inputs.json"
+        self.inputs.write_text(json.dumps({"standalone": {}, "published": {
+            recipe: {self.main: ["!luci-app-adguardhome", "curl", "libc", "luci-base"], self.zh: ["libc", self.main]}}}))
+        self.meta = {n: pkg(n, "4.0.2-r1" if n == self.main else "4.0.2", "x86_64" if n == self.main else "noarch",
+                            origin="feeds/base/feeds/local/luci-app-adguardhome", provides=[n + "-any"],
+                            depends=["libc", "curl", "!luci-app-adguardhome", "luci-base"] if n == self.main
+                            else ["libc", self.main]) for n in self.names}
+        with patch.object(compiler, "run", return_value="2"), patch.object(subprocess, "run") as make:
+            compiler.compile_packages(self.root)
+        self.assertIn("filter-out terry/luci-app-adguardhome,", str(make.call_args.args[0]))
+        self.selector = self.pkginfo / "luci-app-adguardhome.default.install"
+        self.assertEqual(set(self.selector.read_text().splitlines()), self.names)
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.enterContext(patch.object(stable, "local_packages", return_value={}))
+        self.enterContext(patch.object(stable, "official_catalog", return_value={}))
+        self.enterContext(patch.object(stable, "manager_index", return_value=dict.fromkeys(self.names, "a" * 64)))
+        self.enterContext(patch.object(stable.github, "download", side_effect=lambda asset, p: p.write_bytes(b"release")))
+        self.enterContext(patch.object(stable, "info", side_effect=lambda apk, p: self.meta[p.parent.name[6:]]))
+        self.verify = self.enterContext(patch.object(subprocess, "run"))
+        self.solve = self.enterContext(patch.object(stable, "solve", return_value=subprocess.CompletedProcess("", 0)))
+        self.index = self.enterContext(patch.object(stable, "run", return_value=json.dumps(
+            {"packages": [dict(m, hashes="a" * 64) for m in self.meta.values()]})))
+
+    def test_direct_pair_is_required_in_the_final_solver_and_origins(self):
+        stable.prefer(self.root)
+        self.assertIn(self.main + " 4.0.2-r1", self.summary.read_text())
+        self.assertIn(self.zh + " 4.0.2", self.summary.read_text())
+        self.assertEqual(self.verify.call_count, 2)
+        self.assertTrue(all(c.args[0][-2] == "verify" and c.kwargs["check"] for c in self.verify.call_args_list))
+        self.assertEqual(set(self.solve.call_args.args[2]), self.names)
+        self.assertLessEqual(self.names, set(self.solve.call_args.args[3]))
+        rows = json.loads((self.root / ".terry-apk-origins.json").read_text())["packages"]
+        self.assertEqual({p["name"] for p in rows}, self.names)
+        for row in rows:
+            self.assertEqual(row["kind"], "third-party")
+            self.assertEqual(row["index_hash"], "a" * 64)
+            self.assertEqual(self.root / row["path"], self.dest / stable.filename(self.meta[row["name"]]))
+            self.assertEqual((self.root / row["path"]).read_bytes(), b"release")
+
+    def test_rejects_incompatible_signed_pair_or_unplanned_absence(self):
+        for name, change in ((self.main, {"version": "4.0.1-r1"}), (self.zh, {"version": "4.0.1"}),
+                             (self.main, {"arch": "noarch"}), (self.main, {"origin": "other"}),
+                             (self.zh, {"depends": ["libc"]}), (self.main, {"replaces": ["demo"]}),
+                             (self.main, {"depends": ["libc", "extra"]})):
+            with self.subTest(change=change), patch.dict(self.meta[name], change), self.assertRaisesRegex(
+                    ValueError, "Incompatible signed"):
+                stable.prefer(self.root)
+        self.inputs.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "published APK plan"):
+            stable.prefer(self.root)
+        self.selector.write_text(self.main + "\n")
+        with self.assertRaisesRegex(ValueError, "Missing AdGuard"):
+            stable.prefer(self.root)
+        self.solve.assert_not_called()
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_no_partial_install_on_bad_signature_solver_failure_or_wrong_identity(self):
+        self.verify.side_effect = [None, subprocess.CalledProcessError(1, "verify")]
+        with self.assertRaises(subprocess.CalledProcessError):
+            stable.prefer(self.root)
+        self.solve.assert_not_called()
+        self.verify.side_effect = None
+        self.solve.return_value = subprocess.CompletedProcess("", 1, stderr="conflict")
+        with self.assertRaisesRegex(ValueError, "Unsatisfied signed"):
+            stable.prefer(self.root)
+        self.solve.return_value = subprocess.CompletedProcess("", 0)
+        self.index.return_value = self.index.return_value.replace("a" * 64, "b" * 64)
+        with self.assertRaisesRegex(ValueError, "identity mismatch"):
+            stable.prefer(self.root)
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.assertFalse((self.root / ".terry-apk-origins.json").exists())
+
+    def test_failure_moving_the_second_new_apk_removes_the_first(self):
+        replace = Path.replace
+
+        def move(path, dest):
+            if dest.parent == self.dest and dest.name.startswith(self.zh + "-"):
+                raise OSError("fixture failure")
+            return replace(path, dest)
+
+        with patch.object(Path, "replace", move), self.assertRaisesRegex(OSError, "fixture failure"):
+            stable.prefer(self.root)
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.assertFalse((self.root / ".terry-apk-origins.json").exists())
 
 
 class Policy(unittest.TestCase):

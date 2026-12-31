@@ -137,6 +137,31 @@ class LeafReuseTest(unittest.TestCase):
         with self.assertRaisesRegex(checkpoint.RejectedArchive, "receipt changed"):
             checkpoint.restore(self.tree, self.f.archive)
 
+    def test_published_pair_restores_only_selectors_and_checks_the_plan_before_merge(self):
+        names = ["luci-app-adguardhome-manager", "luci-i18n-adguardhome-manager-zh-cn"]
+        target = "package/terry/luci-app-adguardhome"
+        selector = self.pkginfo / "luci-app-adguardhome.default.install"
+        selector.write_text("\n".join(names) + "\n")
+        with (self.root / ".config").open("a") as stream:
+            stream.writelines("CONFIG_PACKAGE_" + n + "=y\n" for n in names)
+        self.receipt["published"] = {target: {names[0]: ["curl", "libc"], names[1]: ["libc", names[0]]}}
+        self.write_receipt()
+        os.environ["PACKAGES_KEY"] = os.environ["PRIOR_PACKAGES_KEY"]
+        self.f.run_step("baseline")
+        checkpoint.save(self.tree, self.f.archive, self.f.temp / ".terry-package-baseline.json")
+        (self.root / ".terry-source-versions").write_text("adguardhome v4.0.7")
+        selector.unlink()
+        self.assertTrue(checkpoint.try_restore(self.tree, self.f.archive, partial=False))
+        self.assertEqual(selector.read_text().splitlines(), names)
+        self.assertEqual(checkpoint.apk_inventory(self.tree), self.old_inventory)
+        selector.unlink()
+        self.receipt["published"][target][names[0]].append("new-dependency")
+        self.receipt["leaves"][self.target]["assets"] = "e" * 64
+        self.write_receipt()
+        os.environ["PACKAGES_KEY"] = "c" * 64
+        self.assertFalse(checkpoint.try_restore(self.tree, self.f.archive, partial=True))
+        self.assertFalse(selector.exists())
+
     def prepare_version_change(self, prior="1.0-r1"):
         self.receipt["leaves"][self.target].update(version=prior, assets="b" * 64)
         self.write_receipt()

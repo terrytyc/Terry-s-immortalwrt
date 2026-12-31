@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 from apk_catalog import DownloadError, download, official_catalog, require, run, stable_version
+import core_releases
 import standalone_apks
 
 
@@ -34,7 +35,11 @@ def compile_packages(root):
     root = root.resolve(strict=True)
     target, = root.glob("staging_dir/target-*")
     apk = root / "staging_dir/host/bin/apk"
-    plan = json.loads((root / ".terry-package-inputs.json").read_bytes())["standalone"]
+    inputs = json.loads((root / ".terry-package-inputs.json").read_bytes())
+    plan = inputs["standalone"]
+    published = inputs.get("published", {})
+    if published:
+        core_releases.check_published(root, published)
     with tempfile.TemporaryDirectory(dir=root, prefix=".terry-prebuilt-") as scratch:
         try:
             selected = preselect(root, apk, Path(scratch), plan)
@@ -44,8 +49,13 @@ def compile_packages(root):
             print("::warning::Standalone download unavailable. Building the affected tools from source.")
             selected = {}
         subprocess.run(["make", "-C", root, "-j" + run(["nproc"]).strip(),
-                        *standalone_apks.make_flags(selected), target / "stamp/.package_compile", "V=s"], check=True)
+                        *standalone_apks.make_flags(selected, published=published),
+                        target / "stamp/.package_compile", "V=s"], check=True)
         used = standalone_apks.install(root, target / "pkginfo", selected)
+        for source, packages in published.items():
+            selector = target / "pkginfo" / (Path(source).name + ".default.install")
+            with selector.open("x") as stream:
+                stream.writelines(name + "\n" for name in sorted(packages))
     message = f"独立工具预检 {len(plan)} 个，直接采用已校验的官方 APK {len(used)} 个。"
     if used:
         message += "、".join(used) + " 已跳过源码编译。"

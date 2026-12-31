@@ -65,12 +65,13 @@ def single_command(name, archive):
     return paths == {TOOLS[name][1]}
 
 
-def make_flags(names):
-    if not names:
+def make_flags(names, *, published=()):
+    if not names and not published:
         return []
     if not set(names) <= TOOLS.keys():
         raise ValueError("Unknown standalone package target")
-    skip = " ".join("feeds/packages/" + n for n in sorted(names))
+    skip = " ".join(["feeds/packages/" + n for n in sorted(names)] +
+                    [target.removeprefix("package/") for target in sorted(published)])
     return ["package/builddirs-compile=$(filter-out " + skip + ",$(package/builddirs-default))"]
 
 

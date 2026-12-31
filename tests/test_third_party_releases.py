@@ -23,6 +23,22 @@ SHA = "e" * 40
 DATA = b"ADBd" + b"fixture"
 
 
+def manager_recipe(version):
+    return f"""include $(TOPDIR)/rules.mk
+PKG_NAME:=luci-app-adguardhome-manager
+PKG_VERSION:={version}
+PKG_RELEASE:=
+PKG_PO_VERSION:=$(PKG_VERSION)
+LUCI_PKGARCH:=all
+LUCI_DEPENDS:=+luci-base +curl
+define Package/$(PKG_NAME)/preinst
+   grep -Fxq -e 4.0.1 -e {version} /usr/share/luci-app-adguardhome/version &&
+endef
+Package/$(PKG_NAME)/DEPENDS += $(comma) !luci-app-adguardhome
+include $(TOPDIR)/feeds/luci/luci.mk
+"""
+
+
 def release(key, tag, *names):
     repo = releases.PROJECTS[key][0]
     return {"id": 1, "draft": False, "prerelease": False, "published_at": "2026-12-01T00:00:00Z",

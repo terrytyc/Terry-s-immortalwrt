@@ -191,7 +191,7 @@ def source_receipt(tree):
     if not path.exists():
         return None
     receipt = json.loads(path.read_bytes())
-    require(receipt.keys() <= {"schema", "partial_key", "leaves", "standalone"} and receipt["schema"] == 1
+    require(receipt.keys() <= {"schema", "partial_key", "leaves", "standalone", "published"} and receipt["schema"] == 1
             and HEX_KEY.fullmatch(receipt["partial_key"]), "Invalid package input receipt.")
     require(os.environ.get("PARTIAL_KEY", receipt["partial_key"]) == receipt["partial_key"], "Wrong partial key.")
     selected = set((tree.root / ".config").read_text().splitlines())
@@ -293,6 +293,7 @@ def produced_by(tree, target, packages, inventory, *, check=require):
 def changed_leaves(old, fresh):
     check_archive(fresh and old.keys() == fresh.keys() and old["schema"] == fresh["schema"]
                   and old["partial_key"] == fresh["partial_key"]
+                  and old.get("published") == fresh.get("published") and old.get("standalone") == fresh.get("standalone")
                   and old["leaves"].keys() == fresh["leaves"].keys(), "Incompatible package inputs or leaf set.")
     changed = {}
     for target, leaf in fresh["leaves"].items():

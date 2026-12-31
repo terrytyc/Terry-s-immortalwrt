@@ -164,6 +164,72 @@ buildtypes-system/apk = host
         self.assertNotEqual(self.get()["partial-key"], original["partial-key"])
         self.assertNotIn(self.leaf, self.receipt["leaves"])
 
+    def test_existing_luci_runtime_files_are_local_to_their_recipe(self):
+        service = self.leaf + "/root/etc/init.d/demo"
+        rpc = self.leaf + "/root/usr/share/rpcd/ucode/luci.demo"
+        self.file(service, "start")
+        (self.root / service).chmod(0o755)
+        self.file(rpc, "rpc")
+        previous = self.get()
+        for path in (service, rpc):
+            self.file(path, "updated")
+            current = self.get()
+            self.assertEqual([k for k in previous if previous[k] != current[k]], ["packages-key"])
+            previous = current
+        (self.root / service).chmod(0o644)
+        self.assertNotEqual(self.get()["partial-key"], previous["partial-key"])
+
+    def add_manager(self, recipe):
+        target = keys.core_releases.MANAGER_TARGET
+        names = sorted(keys.core_releases.MANAGER)
+        self.file(target + "/Makefile", recipe)
+        for path, content in ((".config", "".join(f"CONFIG_PACKAGE_{n}=y\n" for n in names)),
+                              ("tmp/.packageinfo", f"Source-Makefile: {target}/Makefile\n" +
+                               "".join(f"Package: {n}\n" for n in names)),
+                              ("tmp/.packagedeps", "package-y += terry/luci-app-adguardhome\n")):
+            self.file(path, (self.root / path).read_text() + content)
+        return target
+
+    def test_signed_manager_update_needs_no_compile_or_checkpoint_refresh(self):
+        from test_third_party_releases import manager_recipe
+        target = self.add_manager(manager_recipe("4.0.6"))
+        previous = self.get()
+        receipt = self.receipt
+        self.assertNotIn(target, receipt["leaves"])
+        self.assertEqual(set(receipt["published"][target]), keys.core_releases.MANAGER)
+        self.file(target + "/Makefile", manager_recipe("4.0.7"))
+        for name in ("root/etc/init.d/AdGuardHome", "root/usr/share/rpcd/ucode/luci.adguardhome",
+                     "root/usr/share/luci-app-adguardhome/querylog.uc", "tests/rpc_memory_layout.test.js"):
+            self.file(target + "/" + name, "new release")
+        self.file(".terry-source-versions", (self.root / ".terry-source-versions").read_text() + "adguardhome v4.0.7\n")
+        self.assertEqual(previous, self.get())
+        self.assertEqual(self.receipt, receipt)
+        self.file(self.leaf + "/htdocs/demo.js", "unrelated UI update")
+        self.assertEqual(self.get()["partial-key"], previous["partial-key"])
+        self.assertNotEqual(self.receipt["leaves"], receipt["leaves"])
+        self.file(target + "/Makefile", manager_recipe("4.0.7").replace("+curl", "+curl +rsync"))
+        self.assertNotEqual(self.get()["partial-key"], previous["partial-key"])
+
+    def test_manager_unsupported_graph_and_metadata_keep_the_source_build(self):
+        from test_third_party_releases import manager_recipe
+        recipe = manager_recipe("4.0.7")
+        target = self.add_manager(recipe)
+        for change in ("PKG_BUILD_DEPENDS:=tool", "LUCI_DEPENDS+=+extra", "define Build/InstallDev",
+                       "BUILD_VARIANT:=tiny"):
+            self.file(target + "/Makefile", recipe + change + "\n")
+            self.get()
+            self.assertNotIn("published", self.receipt)
+        self.file(target + "/Makefile", recipe)
+        graph = (self.root / "tmp/.packagedeps").read_text()
+        self.file("tmp/.packagedeps", graph + f"$(curdir)/kernel/linux/compile += {target}/compile\n")
+        self.get()
+        self.assertNotIn("published", self.receipt)
+        self.file("tmp/.packagedeps", graph)
+        self.file(".config", (self.root / ".config").read_text().replace(
+            "CONFIG_PACKAGE_luci-i18n-adguardhome-manager-zh-cn=y", "CONFIG_PACKAGE_luci-i18n-adguardhome-manager-zh-cn=m"))
+        self.get()
+        self.assertNotIn("published", self.receipt)
+
     def test_only_verified_static_xray_without_consumers_can_change_independently(self):
         from test_core_releases import release, recipe
         core = keys.core_releases

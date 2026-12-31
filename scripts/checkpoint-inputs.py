@@ -281,18 +281,19 @@ def leaf_asset(path, identity):
 
 
 def luci_inputs(root, target, bucket):
-    """Relax only payload files and literal version lines of an independent LuCI recipe."""
+    """Separate independently rebuildable LuCI files from shared build inputs."""
     payload = {p: h for p, h in bucket.items() if leaf_asset(p, h)}
     fixed = {p: h for p, h in bucket.items() if p not in payload}
     for path, identity in fixed.items():
-        if identity.startswith("100644:") and (
-                path.startswith("luasrc/") and path.endswith((".lua", ".htm"))
-                or path.startswith("ucode/") and path.endswith((".uc", ".ut"))
-                or path.startswith("root/usr/share/luci/menu.d/") and path.endswith(".json")):
-            # Keep the path and mode in the compatibility key. Adding or removing
-            # a directory may change LuCI's implicit dependencies.
+        runtime = (path.startswith(("root/etc/init.d/", "root/usr/share/rpcd/ucode/"))
+                   or path.startswith("root/usr/share/") and path.endswith((".uc", ".json", ".sh")))
+        view = (path.startswith("luasrc/") and path.endswith((".lua", ".htm"))
+                or path.startswith("ucode/") and path.endswith((".uc", ".ut")))
+        if (runtime and identity.startswith(("100644:", "100755:"))
+                or view and identity.startswith("100644:")):
+            # Keep path and mode fixed. A new directory may change implicit dependencies.
             payload[path] = identity
-            fixed[path] = "100644:payload"
+            fixed[path] = identity.split(":")[0] + ":payload"
     details = {}
     if target.startswith("package/terry/") and fixed["Makefile"].startswith("100644:"):
         recipe = (root / target / "Makefile").read_bytes()
@@ -425,7 +426,7 @@ def fingerprint(root):
     files = source_files(root)
     base_cmd, llvm_cmd, rust_cmd, pkgs_cmd = stage_commands()
     pack_format = "packages-v5:receipt-1:aes-gcm"
-    standalone = {}
+    published = {}
     machine = runner()
     fallback = digest(SCHEMA, release, machine, config, versions, files)
     try:
@@ -454,11 +455,17 @@ def fingerprint(root):
             check("Makefile" in bucket, "Missing selected source in checkout: " + s)
             outputs = sorted(options & sources[s])
             fixed[s] = bucket
-            if s in consumers:
+            if s in consumers or s in rust:
                 continue
             if s == "package/feeds/packages/xray-core" and outputs == ["xray-core"] and sources[s] == {"xray-core"}:
                 if result := xray_inputs(root, s, bucket):
                     fixed[s], leaves[s] = result
+            elif s == core_releases.MANAGER_TARGET and outputs == sorted(core_releases.MANAGER):
+                # Neither APK enters the checkpoint. Keep their dependency contract,
+                # but resolve the actual pair from this run's release at assembly.
+                if deps := core_releases.manager_dependencies(root, config):
+                    published[s] = deps
+                    fixed[s] = {"published": deps}
             elif plain_luci(root, s, outputs):
                 fixed[s], payload, details = luci_inputs(root, s, bucket)
                 if payload:
@@ -481,10 +488,11 @@ def fingerprint(root):
         llvm_key = digest(base, llvm_cmd)
         rust_key = digest(llvm_key, rust_cmd)
         partial = digest(rust_key, pkgs_cmd, pack_format, "full-source")
-        standalone = {}
-        leaves = {}
+        standalone, published, leaves = {}, {}, {}
     packages = digest(partial, leaves)
     manifest = {"schema": 1, "partial_key": partial, "leaves": leaves, "standalone": standalone}
+    if published:
+        manifest["published"] = published
     dest = root / ".terry-package-inputs.json"
     tmp = dest.with_suffix(".tmp")
     tmp.write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n")

@@ -25,11 +25,40 @@ VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
 LIMIT = 96 * 1024**2
 MARKER = "# Terry upstream core "
 MANAGER = set(github.packages("adguardhome"))
+MANAGER_TARGET = "package/terry/luci-app-adguardhome"
 LEGACY = {"adguardhome", "luci-app-adguardhome", "luci-i18n-adguardhome-zh-cn"}
 ACTIVE = "etc/luci-app-adguardhome-core/active"
 MANAGED_BIN = "usr/libexec/agh-manager/AdGuardHome"
 ADGUARD_FILES = {MANAGED_BIN, ACTIVE, "usr/bin/AdGuardHome"}
 require = github.require
+
+
+def manager_dependencies(root, config, *, tag=None):
+    """Only bypass the independent, noarch recipe with literal LuCI dependencies."""
+    path = root / MANAGER_TARGET
+    if (not all(f"CONFIG_PACKAGE_{name}=y" in config.splitlines() for name in MANAGER)
+            or path.is_symlink() or (path / "src").exists()):
+        return None
+    recipe = (path / "Makefile").read_text()
+    if tag is not None:
+        require(re.findall(r"^PKG_VERSION:=(.+)$", recipe, re.M) == [tag[1:]],
+                "AdGuard Home Manager recipe and release versions differ")
+    deps = re.findall(r"^[ \t]*LUCI_DEPENDS\s*[:?+]?=.*$", recipe, re.M)
+    if (len(deps) != 1 or not re.fullmatch(r"LUCI_DEPENDS:=\+[\w.-]+(?: +\+[\w.-]+)*", deps[0])
+            or "PKG_NAME:=" + github.MANAGER_MAIN not in recipe.splitlines()
+            or "LUCI_PKGARCH:=all" not in recipe.splitlines()
+            or "Package/$(PKG_NAME)/DEPENDS += $(comma) !luci-app-adguardhome" not in recipe
+            or re.search(r"Build/InstallDev|HostBuild|PKG_BUILD_DEPENDS|ABI_VERSION|VARIANT", recipe)):
+        return None
+    runtime = {item[1:] for item in deps[0].split(":=")[1].split()}
+    return {github.MANAGER_MAIN: sorted(runtime | {"libc", "!luci-app-adguardhome"}),
+            github.MANAGER_ZH: ["libc", github.MANAGER_MAIN]}
+
+
+def check_published(root, published, *, tag=None):
+    deps = manager_dependencies(root, (root / ".config").read_text(), tag=tag)
+    require(deps and published == {MANAGER_TARGET: deps}, "Unexpected published APK plan")
+    return deps
 
 
 def sha(data):

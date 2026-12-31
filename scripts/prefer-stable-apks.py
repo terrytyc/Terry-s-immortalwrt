@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations, islice
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -357,6 +358,43 @@ def manager_index(root, apk, work, project):
     return {row["name"]: row["hashes"] for row in entries}
 
 
+def release_apk(apk, work, name, asset, manager):
+    folder = work / ("third-" + name)
+    folder.mkdir()
+    dest = folder / "upstream.apk"
+    github.download(asset, dest)
+    if name in manager:
+        subprocess.run([apk, "--keys-dir", work / "manager-keys", "verify", dest], check=True)
+    meta = info(apk, dest)
+    require(meta["name"] == name, "Wrong release APK: " + name)
+    dest = dest.rename(folder / filename(meta))
+    package = Package(meta, dest, "third-party", asset["url"], "designated release asset SHA256", asset["sha256"])
+    if name in manager:
+        package.identity = manager[name]
+        package.reason = "signed AdGuard Home firmware index, APK signature and release SHA256"
+    return package
+
+
+def published_manager(root, apk, work, project, manager):
+    """Use the locked, signed pair directly, without compiling a comparison APK."""
+    inputs = json.loads((root / ".terry-package-inputs.json").read_bytes())
+    deps = core_releases.check_published(root, inputs.get("published"), tag=project["tag"])
+    result = {}
+    for name, expected in deps.items():
+        item = release_apk(apk, work, name, project["assets"][name], manager)
+        meta = item.meta
+        main = name == github.MANAGER_MAIN
+        require(meta["version"] == project["tag"][1:] + ("-r1" if main else "")
+                and meta["arch"] == ("x86_64" if main else "noarch")
+                and meta["origin"].endswith("/luci-app-adguardhome")
+                and sorted(meta.get("depends", ())) == expected
+                and meta.get("provides") == [name + "-any"]
+                and not any(abi_field(meta, k) for k in RELATIONS if k != "provides"),
+                "Incompatible signed AdGuard Home Manager package: " + name)
+        result[name] = item
+    return result
+
+
 def world(root):
     target, = root.glob("staging_dir/target-*")
     pkginfo = target / "pkginfo"
@@ -479,7 +517,9 @@ def apply(root, apk, work, local, candidates, requested):
         file.parent.mkdir(parents=True)
         file.touch()
     required = {n for n, p in candidates.items() if n in PASSWALL and p.kind == "third-party"}
-    manager = core_releases.MANAGER & local.keys()
+    manager = core_releases.MANAGER & (set(requested) | local.keys())
+    added = candidates.keys() - local.keys()
+    require(not added or added == manager == core_releases.MANAGER, "Unexpected APK without a local build")
     # solve() replaces image.adb. Reuse only the most recent successful
     # simulation for precisely these package objects, never a stale index.
     solved = None
@@ -501,13 +541,16 @@ def apply(root, apk, work, local, candidates, requested):
         require(result.returncode == 0, "Final APK solver failure: " + result.stderr[-1400:])
     metadata = json.loads(run([apk, "adbdump", "--format", "json", work / "image.adb"]))["packages"]
     identities = {(p["name"], p["version"]): p["hashes"] for p in metadata}
-    rows = []
+    rows, destinations = [], {}
     for name, package in sorted(final.items()):
-        dest = local[name].path.with_name(filename(package.meta))
+        folder = local[name].path.parent if name in local else root / "bin/targets/x86/64/packages"
+        dest = folder / filename(package.meta)
         identity = identities[name, package.meta["version"]]
         require(HEX.fullmatch(identity) and (not package.identity or package.identity == identity),
                 "APK identity mismatch: " + name)
-        require(dest == local[name].path or not dest.exists(), "Destination already exists: " + str(dest))
+        require((name in local and dest == local[name].path) or not (dest.exists() or dest.is_symlink()),
+                "Destination already exists: " + str(dest))
+        destinations[name] = dest
         rows.append(dict(name=name, version=package.meta["version"], arch=package.meta["arch"], kind=package.kind,
                          source=package.source, reason=package.reason, sha256=package.sha256 or digest(package.path),
                          index_hash=identity, path=dest.relative_to(root).as_posix()))
@@ -519,16 +562,18 @@ def apply(root, apk, work, local, candidates, requested):
     moved = []
     try:
         for name, candidate in chosen.items():
-            previous = local[name].path
-            destination = previous.with_name(filename(candidate.meta))
-            previous.replace(old / previous.name)
+            previous = local[name].path if name in local else None
+            destination = destinations[name]
+            if previous:
+                previous.replace(old / previous.name)
             moved.append((previous, destination))
             candidate.path.replace(destination)
         report.replace(root / ".terry-apk-origins.json")
     except BaseException:
         for previous, destination in reversed(moved):
             destination.unlink(missing_ok=True)
-            (old / previous.name).replace(previous)
+            if previous:
+                (old / previous.name).replace(previous)
         raise
     print(f"Selected {sum(p.kind == 'official' for p in final.values())} official APKs and "
           f"{sum(p.kind == 'upstream-core' for p in final.values())} repackaged upstream cores.")
@@ -593,10 +638,16 @@ def prefer(root):
     standalone_apks.restored(root, local, OFFICIAL + "/" + release, digest)
     with tempfile.TemporaryDirectory(dir=root, prefix=".terry-apks-") as scratch:
         work = Path(scratch)
-        manager = {}
-        if core_releases.MANAGER & selected:
-            require(core_releases.MANAGER <= selected & local.keys(), "Missing AdGuard Home Manager packages")
+        manager, direct = {}, {}
+        config = set((root / ".config").read_text().splitlines())
+        if core_releases.MANAGER & (selected | local.keys()) or any(
+                f"CONFIG_PACKAGE_{n}=y" in config for n in core_releases.MANAGER):
+            require(core_releases.MANAGER <= selected, "Missing AdGuard Home Manager packages")
             manager = manager_index(root, apk, work, sources["adguardhome"])
+            if core_releases.MANAGER.isdisjoint(local):
+                direct = published_manager(root, apk, work, sources["adguardhome"], manager)
+            else:
+                require(core_releases.MANAGER <= local.keys(), "Incomplete local AdGuard Home Manager pair")
         catalog = official_catalog(root, apk, work, release)
         passwall = passwall_candidates(root, apk, work, local, catalog, selected)
 
@@ -626,19 +677,7 @@ def prefer(root):
                 if not asset:
                     pkg.reason = "designated release has no standalone compatible APK"
                     return None
-                asset_dir = work / ("third-" + name)
-                asset_dir.mkdir()
-                dest = asset_dir / "upstream.apk"
-                github.download(asset, dest)
-                if name in manager:
-                    subprocess.run([apk, "--keys-dir", work / "manager-keys", "verify", dest], check=True)
-                meta = info(apk, dest)
-                require(meta["name"] == name, "Wrong release APK: " + name)
-                dest = dest.rename(asset_dir / filename(meta))
-                candidate = Package(meta, dest, "third-party", asset["url"], "designated release asset SHA256", asset["sha256"])
-                if name in manager:
-                    candidate.identity = manager[name]
-                    candidate.reason = "signed AdGuard Home firmware index, APK signature and release SHA256"
+                candidate = release_apk(apk, work, name, asset, manager)
             else:
                 area = "targets/x86/64" if pkg.path.is_relative_to(root / "bin/targets") else "packages/x86_64"
                 candidate = catalog.get((area, pkg.path.parent.name, name))
@@ -670,7 +709,14 @@ def prefer(root):
 
         with ThreadPoolExecutor(max_workers=6) as pool:
             candidates = {name: candidate for name, candidate in zip(local, pool.map(lookup, local.values())) if candidate}
-        apply(root, apk, work, local, candidates, requested)
+        apply(root, apk, work, local, candidates | direct, requested)
+        if direct:
+            versions = "、".join(name + " " + p.meta["version"] for name, p in direct.items())
+            message = f"直接采用本次发布的签名 APK，跳过本地编译的包有 {versions}。"
+            print(message)
+            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+                with Path(summary).open("a", encoding="utf-8") as stream:
+                    print(message, file=stream)
 
 
 def main(argv=None):
