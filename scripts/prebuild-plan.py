@@ -9,8 +9,8 @@ spec = importlib.util.spec_from_file_location("storage", Path(__file__).with_nam
 storage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(storage)
 STAGES = ("toolchain", "llvm", "rust", "packages")
-WEEKLY = "17 19 * * 4"
-DAILY = "17 19 * * 0-3,5-6"
+WEEKLY = "17 19 * * THU"
+DAILY = "17 19 * * SUN-WED,FRI-SAT"
 
 
 def week_start(now):

@@ -1,10 +1,10 @@
-name: Precompile ImmortalWrt checkpoints
+name: 周五预编译与每日检查点盘点
 
 on:
   schedule:
     # Thursday 19:17 UTC is Friday 03:17 in Beijing. Other days check for gaps.
-    - cron: '17 19 * * 4'
-    - cron: '17 19 * * 0-3,5-6'
+    - cron: '17 19 * * THU'
+    - cron: '17 19 * * SUN-WED,FRI-SAT'
 
 permissions:
   contents: read

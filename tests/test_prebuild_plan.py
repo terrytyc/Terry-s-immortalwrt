@@ -185,8 +185,8 @@ class PlanTest(unittest.TestCase):
         self.assertTrue(plan.plan(plan.WEEKLY, NOW)[0])
         self.latest.assert_called_once()
         schedule = (ROOT / ".github/workflows/prebuild.yml").read_text()
-        self.assertEqual(plan.WEEKLY, "17 19 * * 4")
-        self.assertEqual(plan.DAILY, "17 19 * * 0-3,5-6")
+        self.assertEqual(plan.WEEKLY, "17 19 * * THU")
+        self.assertEqual(plan.DAILY, "17 19 * * SUN-WED,FRI-SAT")
         self.assertEqual(schedule.count("- cron:"), 2)
         for value in (plan.DAILY, plan.WEEKLY):
             self.assertIn(f"- cron: '{value}'", schedule)
